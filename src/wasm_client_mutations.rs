@@ -1392,12 +1392,9 @@ impl WasmMlsClient {
             }
             pending.kv_batch.apply(tx)?;
             let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
-            let group = MlsGroup::load(
-                provider.storage(),
-                &GroupId::from_slice(&pending.group_id),
-            )
-            .map_err(|e| MLSError::Internal(format!("load journaled genesis group: {e:?}")))?
-            .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
+            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&pending.group_id))
+                .map_err(|e| MLSError::Internal(format!("load journaled genesis group: {e:?}")))?
+                .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
             chat_wire::require_coordinate_names_group(&signed_next, &group, &provider)?;
             if pending.title.is_some() || pending.description.is_some() {
                 let metadata = GroupMetadataV1 {
@@ -2836,32 +2833,20 @@ impl WasmMlsClient {
         let Some(convo) = db.backend().get_conversation(conversation_id)? else {
             return Ok(Vec::new());
         };
-        let provider = db.openmls_provider()?;
-        let Some(group) = MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for m in group.members() {
-            if let Ok((did, _)) =
-                chat_wire::parse_scoped_credential_did_device(m.credential.serialized_content())
-            {
-                if seen.insert(did.clone()) {
-                    let role = if did == self.account_did {
-                        "admin"
-                    } else {
-                        "member"
-                    };
-                    out.push(json!({
-                        "did": did.clone(),
-                        "handle": did,
-                        "displayName": Value::Null,
-                        "role": role,
-                    }));
-                }
-            }
+        let roster = self.cached_epoch_roster(&convo.group_id, convo.epoch)?;
+        let mut out = Vec::with_capacity(roster.member_dids.len());
+        for did in roster.member_dids {
+            let role = if did == self.account_did {
+                "admin"
+            } else {
+                "member"
+            };
+            out.push(json!({
+                "did": did.clone(),
+                "handle": did,
+                "displayName": Value::Null,
+                "role": role,
+            }));
         }
         Ok(out)
     }
@@ -3142,6 +3127,26 @@ impl WasmMlsClient {
         auth_gen: i64,
         conversation_id: &str,
     ) -> Result<u32, MLSError> {
+        self.fulfill_pending_group_leave_for_conversation_with_state(
+            session_token,
+            canonical_dev_id,
+            signer,
+            auth_gen,
+            conversation_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn fulfill_pending_group_leave_for_conversation_with_state(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        conversation_id: &str,
+        cached_state_resp: Option<Value>,
+    ) -> Result<u32, MLSError> {
         let Ok(convo_uuid) = uuid_v4(conversation_id, "conversationId") else {
             return Ok(0);
         };
@@ -3149,21 +3154,24 @@ impl WasmMlsClient {
         if self.is_conversation_closed(&canonical_cid)? {
             return Ok(0);
         }
-        let resp = match self
-            .ds_signed_get(
-                session_token,
-                canonical_dev_id,
-                "blue.catbird.chat.getConversationState",
-                &[
-                    ("actorDeviceId", canonical_dev_id),
-                    ("conversationId", &canonical_cid),
-                ],
-                signer,
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err(_) => return Ok(0),
+        let resp = match cached_state_resp {
+            Some(resp) => resp,
+            None => match self
+                .ds_signed_get(
+                    session_token,
+                    canonical_dev_id,
+                    "blue.catbird.chat.getConversationState",
+                    &[
+                        ("actorDeviceId", canonical_dev_id),
+                        ("conversationId", &canonical_cid),
+                    ],
+                    signer,
+                )
+                .await
+            {
+                Ok(resp) => resp,
+                Err(_) => return Ok(0),
+            },
         };
         let Some(requests) = resp
             .get("pendingLeaveRequests")
@@ -3329,18 +3337,17 @@ impl WasmMlsClient {
                 let next_epoch = group.epoch().as_u64();
                 let (next_gch, next_ctag) =
                     chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
-                let carried_snap =
-                    wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
-                        prior_metadata,
-                        &mut group,
-                        &provider,
-                        &convo.group_id,
-                        &convo_uuid,
-                        prior_gen,
-                        next_epoch,
-                        &next_gch,
-                        &next_ctag,
-                    )?;
+                let carried_snap = wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
+                    prior_metadata,
+                    &mut group,
+                    &provider,
+                    &convo.group_id,
+                    &convo_uuid,
+                    prior_gen,
+                    next_epoch,
+                    &next_gch,
+                    &next_ctag,
+                )?;
                 (
                     commit_aad_val,
                     commit_bytes,
@@ -3494,10 +3501,7 @@ impl WasmMlsClient {
                     } else {
                         let prior_metadata =
                             wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
-                                backend,
-                                cid,
-                                &mut group,
-                                &provider,
+                                backend, cid, &mut group, &provider,
                             )?;
                         let aad_prior = chat_wire::build_aad_prior_coordinate(
                             &convo_uuid,

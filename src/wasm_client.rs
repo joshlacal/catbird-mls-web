@@ -68,6 +68,28 @@ pub(crate) struct CachedEpochRoster {
     pub(crate) member_dids: Vec<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WarmSendServiceAuth {
+    pub(crate) scope_key: String,
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) minted_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedSpaceCredential {
+    pub(crate) jwt: Zeroizing<String>,
+    pub(crate) key_bytes: Zeroizing<[u8; 32]>,
+    pub(crate) expires_at: u64,
+}
+
+pub(crate) type SpaceCredentialCacheKey = (String, String, bool);
+
+#[derive(Clone)]
+pub(crate) struct CachedPdsDeviceKeys {
+    pub(crate) pairs: Vec<(String, Vec<u8>)>,
+    pub(crate) verified_at_ms: i64,
+}
+
 /// Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
 #[wasm_bindgen]
 pub struct WasmMlsClient {
@@ -86,6 +108,11 @@ pub struct WasmMlsClient {
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
+    pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
+    pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) space_credential_cache:
+        Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
+    pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
 }
 
 #[wasm_bindgen]
@@ -147,6 +174,10 @@ impl WasmMlsClient {
     fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
+        *self.warm_send_auth.borrow_mut() = None;
+        self.warming_send_auth.set(false);
+        self.space_credential_cache.borrow_mut().clear();
+        self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
@@ -165,6 +196,11 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setAuthToken)]
     pub fn set_auth_token(&self, token: Option<String>) {
         let cleaned = token.filter(|s| !s.trim().is_empty());
+        let changed = *self.auth_token.borrow() != cleaned;
+        if changed || cleaned.is_none() {
+            *self.warm_send_auth.borrow_mut() = None;
+            self.space_credential_cache.borrow_mut().clear();
+        }
         if cleaned.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
@@ -180,6 +216,8 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setPetrelAuth)]
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
@@ -189,12 +227,23 @@ impl WasmMlsClient {
     /// Attach Petrel's direct DPoP-bound OAuth session by reference (without consuming the JS handle).
     #[wasm_bindgen(js_name = bindPetrelAuth)]
     pub fn bind_petrel_auth(&self, auth: &crate::wasm_auth::WasmAuthClient) {
+        let same = self
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        if !same {
+            *self.warm_send_auth.borrow_mut() = None;
+            self.space_credential_cache.borrow_mut().clear();
+        }
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
     #[wasm_bindgen(js_name = clearPetrelAuth)]
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
     }
 
@@ -442,9 +491,17 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = approveDevice)]
     pub async fn approve_device(&self, target_device_id: String) -> Result<(), JsValue> {
-        self.approve_device_impl(&target_device_id)
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        let res = self
+            .approve_device_impl(&target_device_id)
             .await
-            .map_err(mls_to_js_err)
+            .map_err(mls_to_js_err);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        res
     }
 
     #[wasm_bindgen(js_name = approveDeviceWithKey)]
@@ -454,13 +511,21 @@ impl WasmMlsClient {
         target_signature_public_key: &[u8],
         target_auth_generation: i64,
     ) -> Result<(), JsValue> {
-        self.approve_device_with_key_impl(
-            &target_device_id,
-            target_signature_public_key,
-            target_auth_generation,
-        )
-        .await
-        .map_err(mls_to_js_err)
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        let res = self
+            .approve_device_with_key_impl(
+                &target_device_id,
+                target_signature_public_key,
+                target_auth_generation,
+            )
+            .await
+            .map_err(mls_to_js_err);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        res
     }
 
     #[wasm_bindgen(js_name = listDevices)]
@@ -471,10 +536,16 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = revokeDevice)]
     pub async fn revoke_device(&self, target_device_id: String) -> Result<JsValue, JsValue> {
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         let report = self
             .revoke_device_impl(&target_device_id)
             .await
             .map_err(mls_to_js_err)?;
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         to_js_val(&report)
     }
 
@@ -883,6 +954,39 @@ impl WasmMlsClient {
         self.sync_conversation_impl(&conversation_id)
             .await
             .map_err(mls_to_js_err)
+    }
+
+    /// Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+    /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token so the next live
+    /// `sendMessage` executes in 1 WAN RTT instead of 2 WAN RTTs (`WP-4`).
+    #[wasm_bindgen(js_name = warmSendServiceAuth)]
+    pub async fn warm_send_service_auth(&self) -> Result<bool, JsValue> {
+        self.warm_send_service_auth_impl()
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    /// Consume a live `subscribeEvents` frame (`WP-1`): when `messageAvailableEvent` carries an
+    /// inline `#applicationEntry` (`<= 32 KiB`) at `local_synced_seq + 1`, verifies the outer
+    /// `CATBIRD-CHAT-MESSAGE\0` Ed25519 signature + `I13` sequencer receipt and decrypts/persists
+    /// in **0 HTTP RTTs** (falling back to `getEntries` on sequence gap or omitted entry).
+    #[wasm_bindgen(js_name = ingestLiveEvent)]
+    pub async fn ingest_live_event(&self, event_json: String) -> Result<JsValue, JsValue> {
+        let out = self
+            .ingest_live_event_impl(&event_json)
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&out)
+    }
+
+    /// Mint an account-scoped `blue.catbird.chat.getSubscriptionTicket` ticket for `subscribeEvents`.
+    #[wasm_bindgen(js_name = prepareSubscriptionTicket)]
+    pub async fn prepare_subscription_ticket(&self) -> Result<JsValue, JsValue> {
+        let out = self
+            .prepare_subscription_ticket_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&out)
     }
 
     #[wasm_bindgen(js_name = acknowledgeEntriesUpTo)]
@@ -1323,6 +1427,10 @@ impl WasmMlsClient {
 
     #[wasm_bindgen]
     pub fn close(&mut self) {
+        *self.warm_send_auth.borrow_mut() = None;
+        self.warming_send_auth.set(false);
+        self.space_credential_cache.borrow_mut().clear();
+        self.pds_device_key_cache.borrow_mut().clear();
         self.epoch_roster_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
         self.db = None;
@@ -1433,6 +1541,10 @@ impl WasmMlsClient {
             pending_otc_offer_digits: RefCell::new(None),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
         })
     }
 

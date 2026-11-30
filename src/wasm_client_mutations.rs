@@ -1772,8 +1772,18 @@ impl WasmMlsClient {
             .pointer("/entry/entryId")
             .and_then(|v| v.as_str())
             .unwrap_or(&canonical_msg_id);
-        let (final_row, gap_convo_opt) =
-            self.finish_application_send(pending, receipt_val, expected_entry_id, &sec1_key, None)?;
+        let acknowledged_seq = resp_val
+            .get("acknowledgedSeq")
+            .and_then(Value::as_i64)
+            .filter(|s| *s >= 1);
+        let (final_row, gap_convo_opt) = self.finish_application_send(
+            pending,
+            receipt_val,
+            expected_entry_id,
+            &sec1_key,
+            None,
+            acknowledged_seq,
+        )?;
 
         if let Some(gap_convo) = gap_convo_opt {
             let _ = self
@@ -1781,13 +1791,18 @@ impl WasmMlsClient {
                 .await;
         }
 
-        let _ = self.flush_labyrinth_queue_impl().await;
+        if self.is_auto_labyrinth_flush_enabled()? {
+            let _ = self.flush_labyrinth_queue_impl().await;
+        }
         Ok(final_row)
     }
 
     /// POST one journaled send (`I6`: strictly outside `write_tx`). `mls-ds` refuses an
     /// out-of-order send with protocol error `StaleSend`, surfaced as
     /// `MLSError::InvalidState("StaleSend")` whatever the HTTP status.
+    ///
+    /// When `convo.last_seq > acked_seq` (`WP-3`), attaches a signed `piggybackedEntryAck`
+    /// (`"acknowledge"`) so replies acknowledge prior peer entries in **0 extra WAN RTTs**.
     async fn submit_application_send(
         &self,
         session_token: &str,
@@ -1796,16 +1811,91 @@ impl WasmMlsClient {
         auth_gen: i64,
         pending: &PendingApplicationSend,
     ) -> Result<Value, MLSError> {
-        self.submit_signed_chat_op(
-            session_token,
-            canonical_dev_id,
-            Some(auth_gen),
-            CanonicalOperation::SendMessage,
-            &pending.body,
-            signer,
-        )
-        .await
-        .map_err(|error| match &error {
+        let cid = pending.archive.conversation_id.as_str();
+        let piggybacked_ack = self
+            .clamp_ack_up_to_for_archive_durability(cid, i64::MAX, true)
+            .ok()
+            .flatten()
+            .and_then(|(safe_seq, generation)| {
+                let ack_bytes = chat_wire::build_acknowledge_entries_request(
+                    cid,
+                    generation,
+                    canonical_dev_id,
+                    auth_gen,
+                    safe_seq,
+                    signer,
+                )
+                .ok()?;
+                serde_json::from_slice::<Value>(&ack_bytes).ok()
+            });
+
+        let send_fut = async {
+            if let Some(ack_val) = piggybacked_ack {
+                let prepared = chat_wire::sign_clean_chat_mutation(
+                    &self.account_did,
+                    canonical_dev_id,
+                    Some(auth_gen),
+                    CanonicalOperation::SendMessage,
+                    &pending.body,
+                    signer,
+                )?;
+                let nsid = prepared
+                    .path
+                    .strip_prefix("/xrpc/")
+                    .unwrap_or(&prepared.path)
+                    .to_string();
+                let mut wire_val: Value =
+                    serde_json::from_slice(&prepared.body.unwrap_or_default()).map_err(|e| {
+                        MLSError::Internal(format!("parse prepared SendMessage JSON: {e}"))
+                    })?;
+                if let Some(obj) = wire_val.as_object_mut() {
+                    obj.insert("acknowledge".to_string(), ack_val);
+                }
+                let wire_bytes = serde_json::to_vec(&wire_val).map_err(|e| {
+                    MLSError::Internal(format!("serialize SendMessage + acknowledge: {e}"))
+                })?;
+                let res = self
+                    .submit_prepared_signed_chat_op_for_authority(
+                        session_token,
+                        CanonicalOperation::SendMessage,
+                        &nsid,
+                        wire_bytes,
+                        signer.public(),
+                        None,
+                    )
+                    .await;
+                match res {
+                    Err(MLSError::Internal(ref msg))
+                        if msg.contains("returned HTTP 400:")
+                            && msg.contains("acknowledge")
+                            && msg.contains("unknown field") =>
+                    {
+                        self.submit_signed_chat_op(
+                            session_token,
+                            canonical_dev_id,
+                            Some(auth_gen),
+                            CanonicalOperation::SendMessage,
+                            &pending.body,
+                            signer,
+                        )
+                        .await
+                    }
+                    other => other,
+                }
+            } else {
+                self.submit_signed_chat_op(
+                    session_token,
+                    canonical_dev_id,
+                    Some(auth_gen),
+                    CanonicalOperation::SendMessage,
+                    &pending.body,
+                    signer,
+                )
+                .await
+            }
+        };
+
+        send_fut.await.map_err(|error| match &error {
             // `ds_post_json` failure: "POST <nsid> returned HTTP <status>: <protocol error JSON>".
             MLSError::Internal(message)
                 if message
@@ -2022,6 +2112,7 @@ impl WasmMlsClient {
         entry_id: &str,
         receipt_key_sec1: &[u8],
         ordered_seq: Option<i64>,
+        acknowledged_seq: Option<i64>,
     ) -> Result<(MessageRow, Option<ConversationRow>), MLSError> {
         let send_counter = pending.body["sendCounter"]
             .as_u64()
@@ -2074,6 +2165,9 @@ impl WasmMlsClient {
         }
         queued.seq = authoritative_seq;
         queued.sequencer_receipt_json = Some(archived_json);
+        let unflushed_ack_cap = self
+            .min_unflushed_labyrinth_queue_seq(&queued.conversation_id)?
+            .map(|min_q_seq| min_q_seq - 1);
         let ts = now_ms();
         let journal_key = pending_send_key(&queued.conversation_id, &queued.message_id);
 
@@ -2108,6 +2202,32 @@ impl WasmMlsClient {
                 send_counter,
             )?;
             tx.put_account_meta(&counter_key, &confirmed.to_string(), ts)?;
+            if let Some(acked_seq) = acknowledged_seq.filter(|s| *s >= 1) {
+                let prior_durable_seq = tx
+                    .get_conversation(&queued.conversation_id)?
+                    .map(|c| {
+                        if c.last_seq == authoritative_seq {
+                            authoritative_seq.saturating_sub(1)
+                        } else {
+                            c.last_seq
+                        }
+                    })
+                    .unwrap_or(0);
+                let mut clamped_ack = acked_seq.min(prior_durable_seq);
+                if let Some(cap) = unflushed_ack_cap {
+                    clamped_ack = clamped_ack.min(cap);
+                }
+                if clamped_ack >= 1 {
+                    let ack_key = format!("acked_seq:{}", queued.conversation_id);
+                    let prev_acked = tx
+                        .get_account_meta(&ack_key)?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if clamped_ack > prev_acked {
+                        tx.put_account_meta(&ack_key, &clamped_ack.to_string(), ts)?;
+                    }
+                }
+            }
             // Reconciliation of an old send can follow an archive-verified deletion.
             if tx.archive_frame_covered(&queued)? {
                 wasm_archive_policy::observe_frame(tx, &queued)?;

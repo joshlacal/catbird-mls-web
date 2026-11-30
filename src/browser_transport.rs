@@ -188,7 +188,14 @@ fn read_query_whitelist(operation: CanonicalOperation) -> &'static [&'static str
         CanonicalOperation::GetConversationState => &["actorDeviceId", "conversationId"],
         CanonicalOperation::GetDevices => &["actorDeviceId", "userDids"],
         CanonicalOperation::GetDeviceKey => &["actorDeviceId", "ownerDid", "deviceId", "keyId"],
-        CanonicalOperation::GetEntries => &["actorDeviceId", "afterSeq", "conversationId", "limit"],
+        CanonicalOperation::GetEntries => &[
+            "actorDeviceId",
+            "afterSeq",
+            "conversationId",
+            "deletionsAfter",
+            "includeState",
+            "limit",
+        ],
         CanonicalOperation::GetLeafRecoveryInbox => &[
             "actorDeviceId",
             "inventorySessionId",

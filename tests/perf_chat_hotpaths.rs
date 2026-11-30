@@ -46,7 +46,8 @@ const compare = (a, b) => {
 };
 
 function sequence(text) {
-  const signedRequest = JSON.parse(text).signedRequest;
+  const parsed = JSON.parse(text);
+  const signedRequest = parsed.signedRequest;
   const b = signedRequest.body;
   const cid = b.prior.conversationId;
   const done = ds.accepted[`${cid} ${b.messageId}`];
@@ -71,8 +72,15 @@ function sequence(text) {
     receivedAt: new Date().toISOString()
   };
   ds.entries[cid].push(entry);
-  ds.accepted[`${cid} ${b.messageId}`] = {text, response: {entry}};
-  return [200, {entry}];
+  const response = {entry};
+  if (parsed.acknowledge && typeof parsed.acknowledge.upToSeq === 'number') {
+    const ack = parsed.acknowledge;
+    ds.acked[`${ack.conversationId} ${ack.actorDeviceId}`] = ack.upToSeq;
+    response.acknowledgedSeq = ack.upToSeq;
+    response.prunedCount = 1;
+  }
+  ds.accepted[`${cid} ${b.messageId}`] = {text, response};
+  return [200, response];
 }
 
 export function installPerfDs(receipt, repoOp, didDoc) {
@@ -82,7 +90,7 @@ export function installPerfDs(receipt, repoOp, didDoc) {
   ds = {
     records: {}, accepted: {}, order: {}, seq: {}, entries: {},
     kps: {}, coords: {}, recoveries: {}, acked: {},
-    counts: {}
+    counts: {}, jtiSeq: 0, usedJtis: new Set(), omitInlineState: false
   };
   const bump = (k) => { ds.counts[k] = (ds.counts[k] || 0) + 1; };
   globalThis.fetch = async (request) => {
@@ -103,10 +111,24 @@ export function installPerfDs(receipt, repoOp, didDoc) {
     }
     const nsid = url.pathname.replace('/xrpc/', '');
     bump(nsid);
+    if (nsid.startsWith('blue.catbird.chat.')) {
+      const authHeader = request.headers.get('authorization') || '';
+      if (authHeader.startsWith('Bearer service-auth-')) {
+        if (ds.usedJtis.has(authHeader)) {
+          return reply({error: 'InvalidToken', message: 'ENFORCE_JTI replay rejected'}, 401);
+        }
+        ds.usedJtis.add(authHeader);
+      }
+    }
     const text = request.method === 'POST' ? await request.clone().text() : '';
     const b = text ? JSON.parse(text).signedRequest?.body : undefined;
     switch (nsid) {
-      case 'com.atproto.server.getServiceAuth': return reply({token: 'service-auth'});
+      case 'com.atproto.server.getServiceAuth': {
+        const lxm = url.searchParams.get('lxm') || 'unknown';
+        bump(`getServiceAuth:${lxm}`);
+        ds.jtiSeq += 1;
+        return reply({token: `service-auth-${ds.jtiSeq}`});
+      }
       case 'com.atproto.repo.createRecord':
       case 'com.atproto.repo.putRecord': {
         const r = JSON.parse(text);
@@ -149,7 +171,20 @@ export function installPerfDs(receipt, repoOp, didDoc) {
       case 'blue.catbird.chat.getEntries': {
         const after = Number(url.searchParams.get('afterSeq'));
         const cid = url.searchParams.get('conversationId');
-        return reply({entries: (ds.entries[cid] || []).filter((e) => e.seq > after), hasMore: false});
+        const body = {entries: (ds.entries[cid] || []).filter((e) => e.seq > after), hasMore: false};
+        if (!ds.omitInlineState && url.searchParams.get('includeState') === 'true') {
+          if (url.searchParams.get('deletionsAfter') === null) {
+            return reply({error: 'InvalidRequest', message: 'PaginationRequired: deletionsAfter required with includeState'}, 400);
+          }
+          body.conversationState = {
+            state: {conversationId: cid, kind: 'group', coordinates: ds.coords[cid], participants: []},
+            pendingResetRequests: [],
+            pendingLeaveRequests: [],
+            accountDeletions: [],
+            pendingLeafRecoveryRequests: []
+          };
+        }
+        return reply(body);
       }
       case 'blue.catbird.chat.acknowledgeEntries': {
         const a = JSON.parse(text);
@@ -191,6 +226,19 @@ export function getPerfCountsJson() {
   return JSON.stringify(ds.counts);
 }
 
+export function getLatestEntryJson(cid) {
+  const arr = ds.entries[cid] || [];
+  return JSON.stringify(arr[arr.length - 1] || null);
+}
+
+export function getAckedSeq(cid, devId) {
+  return ds.acked[`${cid} ${devId}`] || 0;
+}
+
+export function setOmitInlineState(flag) {
+  ds.omitInlineState = Boolean(flag);
+}
+
 export function perfNowMs() {
   return globalThis.performance.now();
 }
@@ -209,6 +257,9 @@ extern "C" {
     fn openPerfConvo(cid: &str, coords_json: &str);
     fn resetPerfCounts();
     fn getPerfCountsJson() -> String;
+    fn getLatestEntryJson(cid: &str) -> String;
+    fn getAckedSeq(cid: &str, dev_id: &str) -> i32;
+    fn setOmitInlineState(flag: bool);
     fn perfNowMs() -> f64;
     fn plainRoundtrip(v: JsValue) -> JsValue;
 }
@@ -878,4 +929,325 @@ async fn list_conversations_detailed_picks_newest_message_on_groupless_fallback(
     let members_arr = js_sys::Array::from(&js_sys::Reflect::get(&item, &"members".into()).unwrap());
     let inferred: Vec<String> = members_arr.iter().filter_map(|v| v.as_string()).collect();
     assert!(inferred.contains(&peer_did) && inferred.contains(&owner_did));
+}
+
+#[wasm_bindgen_test]
+async fn round2_wire_protocol_speedups_and_jti_invariants() {
+    let _guard = install_perf_ds();
+    let alice_did = fresh_plc_did("r2alice");
+    let bob_did = fresh_plc_did("r2bob");
+
+    enroll(&alice_did, ALICE_DEVICE).await;
+    enroll(&bob_did, BOB_DEVICE).await;
+
+    let cid = uuid::Uuid::new_v4().to_string();
+    {
+        let alice_db = account_db(&alice_did);
+        let bob_db = account_db(&bob_did);
+        seed_one_group(&alice_did, &alice_db, &bob_did, &bob_db, &cid, "WP Room");
+    }
+
+    let alice = open_client(&alice_did, ALICE_DEVICE).await;
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+
+    // Warm peer/receipt caches with initial message + sync (also verifies WP-2 `includeState=true`).
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "hello-1".into(),
+        )
+        .await
+        .unwrap();
+    resetPerfCounts();
+    assert_eq!(bob.sync().await.unwrap(), 1);
+    let wp2_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        wp2_counts.get("blue.catbird.chat.getConversationState"),
+        None,
+        "WP-2: includeState=true must eliminate separate getConversationState HTTP calls"
+    );
+
+    // Verify WP-2 backward-compatible fallback when a server omits `conversationState`.
+    setOmitInlineState(true);
+    resetPerfCounts();
+    assert_eq!(bob.sync().await.unwrap(), 0);
+    let fallback_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        fallback_counts["blue.catbird.chat.getConversationState"].as_u64(),
+        Some(1),
+        "WP-2 fallback must query getConversationState when omitted from getEntries"
+    );
+    setOmitInlineState(false);
+
+    // WP-4: Pre-warm send service-auth token -> 1st send makes 0 getServiceAuth calls,
+    // 2nd send without re-warming mints a fresh token (0 jti reuse under ENFORCE_JTI=true).
+    resetPerfCounts();
+    assert!(alice.warm_send_service_auth().await.unwrap());
+    // Repeated warm within <30s threshold must coalesce to 0 extra getServiceAuth calls.
+    assert!(alice.warm_send_service_auth().await.unwrap());
+    let warm_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        warm_counts["getServiceAuth:blue.catbird.chat.sendMessage"].as_u64(),
+        Some(1)
+    );
+
+    resetPerfCounts();
+    let t_warm_send = perfNowMs();
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "wp1-inline-push-seq-3".into(),
+        )
+        .await
+        .unwrap();
+    let warm_send_ms = perfNowMs() - t_warm_send;
+    let first_send_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        first_send_counts.get("getServiceAuth:blue.catbird.chat.sendMessage"),
+        None,
+        "WP-4: pre-warmed sendMessage must execute in 0 getServiceAuth RTTs"
+    );
+    assert_eq!(
+        first_send_counts["blue.catbird.chat.sendMessage"].as_u64(),
+        Some(1)
+    );
+
+    // WP-1: Bob ingests seq=3 directly from `messageAvailableEvent.entry` in 0 HTTP RTTs!
+    let latest_entry: Value = serde_json::from_str(&getLatestEntryJson(&cid)).unwrap();
+    assert_eq!(latest_entry["seq"].as_i64(), Some(3));
+    let live_envelope = json!({
+        "previousCursor": "10",
+        "cursor": "11",
+        "createdAt": "2026-11-30T12:00:00.000Z",
+        "payload": {
+            "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+            "conversationId": cid,
+            "seq": 3,
+            "entry": latest_entry,
+            "sequencerReceipt": latest_entry["sequencerReceipt"],
+        }
+    });
+    resetPerfCounts();
+    let t_wp1 = perfNowMs();
+    let wp1_out: Value = serde_wasm_bindgen::from_value(
+        bob.ingest_live_event(live_envelope.to_string())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let wp1_ms = perfNowMs() - t_wp1;
+    let wp1_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(wp1_out["applied"].as_u64(), Some(1));
+    assert_eq!(wp1_out["usedInlineEntry"].as_bool(), Some(true));
+    assert_eq!(
+        wp1_counts,
+        json!({}),
+        "WP-1: inline messageAvailableEvent push must make 0 HTTP calls"
+    );
+
+    // WP-3: Bob has unacked seq=3 (`last_seq=3 > acked_seq=2`). Bob warms send auth and replies:
+    // `sendMessage` piggybacks `acknowledge` (upToSeq=3) and advances `acked_seq` in 0 extra RTTs!
+    assert!(bob.warm_send_service_auth().await.unwrap());
+    resetPerfCounts();
+    let t_wp3 = perfNowMs();
+    bob.send_message(
+        cid.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        "bob-reply-piggybacks-ack".into(),
+    )
+    .await
+    .unwrap();
+    let wp3_reply_ms = perfNowMs() - t_wp3;
+    let wp3_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        wp3_counts,
+        json!({ "blue.catbird.chat.sendMessage": 1 }),
+        "WP-3 + WP-4: pre-warmed reply with piggybacked ack must execute in 1 HTTP call total"
+    );
+    assert_eq!(getAckedSeq(&cid, BOB_DEVICE), 3);
+
+    // Confirm Bob's local `acked_seq` watermark advanced so acknowledgeEntriesUpTo(3) is a 0-RTT no-op.
+    resetPerfCounts();
+    bob.acknowledge_entries_up_to(cid.clone(), 3).await.unwrap();
+    assert_eq!(getPerfCountsJson(), "{}");
+
+    // Security check 1 (WP-4): Auth rotation must immediately evict any staged warm token.
+    assert!(alice.warm_send_service_auth().await.unwrap());
+    alice.set_auth_token(Some("rotated-session".into()));
+    resetPerfCounts();
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "after-rotate".into(),
+        )
+        .await
+        .unwrap();
+    let rotated_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        rotated_counts["getServiceAuth:blue.catbird.chat.sendMessage"].as_u64(),
+        Some(1),
+        "WP-4: session rotation must evict stale pre-warmed token"
+    );
+
+    // Alice catches up on Bob's reply (seq=4) + own seq=5, then sends seq=6 for forged + gap tests.
+    let _ = alice.sync_conversation(cid.clone()).await.unwrap();
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "gap-seq-6".into(),
+        )
+        .await
+        .unwrap();
+    let seq6_entry: Value = serde_json::from_str(&getLatestEntryJson(&cid)).unwrap();
+    assert_eq!(seq6_entry["seq"].as_i64(), Some(6));
+
+    // Security check 2 (WP-1): Sequence gap (Bob is at seq=4, receives event for seq=6)
+    // must fall back to `getEntries` and reconcile seq=5 + seq=6 cleanly.
+    resetPerfCounts();
+    let gap_out: Value = serde_wasm_bindgen::from_value(
+        bob.ingest_live_event(
+            json!({
+                "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                "conversationId": cid,
+                "seq": 6,
+                "entry": seq6_entry,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gap_out["usedInlineEntry"].as_bool(), Some(false));
+    assert_eq!(gap_out["applied"].as_u64(), Some(2));
+
+    // Security check 3 (WP-1): Forged outer Ed25519 signature at `local_synced_seq + 1`
+    // must fail closed with 0 DB state mutation!
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "forged-target-seq-7".into(),
+        )
+        .await
+        .unwrap();
+    let mut forged_entry: Value = serde_json::from_str(&getLatestEntryJson(&cid)).unwrap();
+    forged_entry["signedRequest"]["signature"] = json!(STANDARD.encode([0xAAu8; 64]));
+    let forged_err = bob
+        .ingest_live_event(
+            json!({
+                "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                "conversationId": cid,
+                "seq": 7,
+                "entry": forged_entry,
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(
+        forged_err.is_err(),
+        "WP-1: forged outer Ed25519 signature must fail closed"
+    );
+
+    // Security check 4 (WP-3 + I14): When `backup_enabled && archive_established` is active and
+    // `labyrinth_queue` holds an unflushed item (e.g. witness copy of valid seq=7 ingested via WP-1),
+    // NEITHER `acknowledge_entries_up_to` NOR `send_message` piggybacked ack may advance `acked_seq`
+    // to seq=7 before Spaces archive upload completes!
+    let valid_seq7: Value = serde_json::from_str(&getLatestEntryJson(&cid)).unwrap();
+    let seq7_out: Value = serde_wasm_bindgen::from_value(
+        bob.ingest_live_event(
+            json!({
+                "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                "conversationId": cid,
+                "seq": 7,
+                "entry": valid_seq7,
+                "sequencerReceipt": valid_seq7["sequencerReceipt"],
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seq7_out["usedInlineEntry"].as_bool(), Some(true));
+    assert_eq!(seq7_out["applied"].as_u64(), Some(1));
+    assert_eq!(
+        getAckedSeq(&cid, BOB_DEVICE),
+        6,
+        "before seq=7 ack, Bob acked up to seq=6"
+    );
+
+    // Mark Bob's Labyrinth archive as established while keeping seq=7 queued in `labyrinth_queue`.
+    drop(bob);
+    {
+        let bob_db = account_db(&bob_did);
+        let status = catbird_mls::client::LabyrinthBackupStatus {
+            backup_enabled: true,
+            archive_established: true,
+            mailbox_space_uri: format!("at:space/{bob_did}/blue.catbird.labyrinth.mailbox/self"),
+            has_recovery_code: false,
+            has_passkey_prf: false,
+            recovery_needs_attention: false,
+            recovery_generation: 0,
+            epoch_seq: 1,
+            active_device_ids: vec![BOB_DEVICE.to_string()],
+            recovery_method_stale: false,
+            rotation_exclusions: Vec::new(),
+            pending_directory_epoch: None,
+            directory_publication_stalled: false,
+            directory_publication_retry_count: 0,
+            directory_publication_error: None,
+        };
+        let status_bytes = serde_json::to_vec(&status).unwrap();
+        bob_db
+            .write_tx(|tx| tx.put_account_meta("dummy_flush_gate", "1", 1))
+            .unwrap();
+        bob_db
+            .write_tx(|tx| tx.put_labyrinth_state("status_json", &status_bytes, 1))
+            .unwrap();
+        let queued = bob_db
+            .backend()
+            .list_labyrinth_queue(Some(&cid), 100)
+            .unwrap();
+        assert!(
+            queued.iter().any(|r| r.seq == 7),
+            "WP-1 witness copy at seq=7 must be queued in labyrinth_queue"
+        );
+    }
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+
+    // 4a. `acknowledge_entries_up_to(cid, 7)` must clamp below unflushed seq=7 (`<= 6` == already acked -> 0 HTTP calls).
+    resetPerfCounts();
+    bob.acknowledge_entries_up_to(cid.clone(), 7).await.unwrap();
+    assert_eq!(
+        getAckedSeq(&cid, BOB_DEVICE),
+        6,
+        "I14: acknowledgeEntriesUpTo must clamp strictly below unflushed labyrinth_queue seq=7"
+    );
+    assert_eq!(getPerfCountsJson(), "{}");
+
+    // 4b. `bob.send_message` (WP-3) must ALSO clamp piggybacked `acknowledge` strictly below unflushed seq=7!
+    bob.send_message(
+        cid.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        "reply-while-seq7-unflushed".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        getAckedSeq(&cid, BOB_DEVICE),
+        6,
+        "I14: WP-3 piggybacked sendMessage.acknowledge must never advance acked_seq past unflushed seq=7"
+    );
+
+    console_log!(
+        "[PERF_WASM_R2] wp1_0rtt_push_decrypt_ms={:.2} (0 HTTP calls) | wp4_prewarmed_send_ms={:.2} (1 HTTP call) | wp3_wp4_reply_with_piggybacked_ack_ms={:.2} (1 HTTP call total)",
+        wp1_ms,
+        warm_send_ms,
+        wp3_reply_ms,
+    );
 }

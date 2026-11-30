@@ -353,8 +353,11 @@ impl WebArchiveGateway {
             let pds = writer_doc.pds_endpoint().ok().map(str::to_owned);
             (writer_doc.atproto_kem_did_key, pds)
         };
-        let credential = match self.space_credential(&space, personal, authority).await? {
-            Ok(credential) => credential,
+        let (credential, from_cache) = match self
+            .space_credential(&space, personal, authority.clone())
+            .await?
+        {
+            Ok(pair) => pair,
             Err(denied) => return Ok(denied),
         };
         let mut context = ReadContext {
@@ -369,8 +372,27 @@ impl WebArchiveGateway {
             && matches!(request.nsid.as_str(), GET_RECORD | LIST_RECORDS)
         {
             if request.nsid == LIST_RECORDS && !self.inventory_verified(&context.space) {
-                self.verify_space_inventory(&mut context, authority_kem)
-                    .await?;
+                if let Err(err) = self
+                    .verify_space_inventory(&mut context, authority_kem.clone())
+                    .await
+                {
+                    if from_cache {
+                        self.evict_space_credential(&context.space, personal);
+                        match self
+                            .space_credential_fresh(&context.space, personal, authority.clone())
+                            .await?
+                        {
+                            Ok(fresh_cred) => {
+                                context.credential = fresh_cred;
+                                self.verify_space_inventory(&mut context, authority_kem.clone())
+                                    .await?;
+                            }
+                            Err(denied) => return Ok(denied),
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
             if self.inventory_verified(&context.space) {
                 let mut cached = LabyrinthSpaceResponse {
@@ -395,15 +417,59 @@ impl WebArchiveGateway {
             }
             _ => None,
         };
-        let (mut response, negotiated) = self
+        let req_headers = request.headers;
+        let (mut response, negotiated) = match self
             .space_read(
                 &context,
                 &request.nsid,
                 &request.path,
-                request.headers,
+                req_headers.clone(),
                 mac_profile,
             )
-            .await?;
+            .await
+        {
+            Ok((resp, _neg)) if from_cache && matches!(resp.status, 401 | 403) => {
+                self.evict_space_credential(&context.space, personal);
+                match self
+                    .space_credential_fresh(&context.space, personal, authority)
+                    .await?
+                {
+                    Ok(fresh_cred) => {
+                        context.credential = fresh_cred;
+                        self.space_read(
+                            &context,
+                            &request.nsid,
+                            &request.path,
+                            req_headers,
+                            mac_profile,
+                        )
+                        .await?
+                    }
+                    Err(denied) => return Ok(denied),
+                }
+            }
+            Err(_) if from_cache => {
+                self.evict_space_credential(&context.space, personal);
+                match self
+                    .space_credential_fresh(&context.space, personal, authority)
+                    .await?
+                {
+                    Ok(fresh_cred) => {
+                        context.credential = fresh_cred;
+                        self.space_read(
+                            &context,
+                            &request.nsid,
+                            &request.path,
+                            req_headers,
+                            mac_profile,
+                        )
+                        .await?
+                    }
+                    Err(denied) => return Ok(denied),
+                }
+            }
+            other => other?,
+        };
         if !(200..300).contains(&response.status) {
             return Ok(response);
         }
@@ -501,8 +567,8 @@ impl WebArchiveGateway {
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         if !has_auth {
             if let Some(auth) = self.client.petrel_auth.borrow().clone() {
-                let http_method = http::Method::from_bytes(method.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                let http_method =
+                    http::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
                 let (nsid, params) = crate::wasm_auth::split_xrpc_path(path)?;
                 let mut header_map = http::HeaderMap::new();
                 let mut content_type = None;
@@ -773,16 +839,33 @@ impl WebArchiveGateway {
         DidDocument::parse_json(did, &bytes).map_err(|e| format!("wasm_space_did_document: {e}"))
     }
 
-    fn space_key() -> Result<P256SecretKey, String> {
+    fn space_key() -> Result<(P256SecretKey, Zeroizing<[u8; 32]>), String> {
         for _ in 0..128 {
             let mut bytes = Zeroizing::new([0u8; 32]);
             getrandom::getrandom(bytes.as_mut())
                 .map_err(|e| format!("wasm_space_getrandom: {e}"))?;
             if let Ok(key) = P256SecretKey::from_slice(bytes.as_ref()) {
-                return Ok(key);
+                return Ok((key, bytes));
             }
         }
         Err("wasm_space_invalid_entropy".into())
+    }
+
+    fn space_credential_cache_key(
+        &self,
+        space: &SpaceUri,
+        personal: bool,
+    ) -> crate::wasm_client::SpaceCredentialCacheKey {
+        (
+            self.client.send_auth_scope_key(&self.session_token),
+            space.raw.clone(),
+            personal,
+        )
+    }
+
+    fn evict_space_credential(&self, space: &SpaceUri, personal: bool) {
+        let key = self.space_credential_cache_key(space, personal);
+        self.client.space_credential_cache.borrow_mut().remove(&key);
     }
 
     async fn space_credential(
@@ -790,8 +873,48 @@ impl WebArchiveGateway {
         space: &SpaceUri,
         personal: bool,
         authority: DidDocument,
+    ) -> Result<Result<(Credential, bool), LabyrinthSpaceResponse>, String> {
+        const CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
+        let cache_key = self.space_credential_cache_key(space, personal);
+        let now = now_secs();
+        if let Some(cached) = self
+            .client
+            .space_credential_cache
+            .borrow()
+            .get(&cache_key)
+            .cloned()
+        {
+            if now.saturating_add(CREDENTIAL_SAFETY_MARGIN_SECS) < cached.expires_at {
+                if let Ok(key) = P256SecretKey::from_slice(cached.key_bytes.as_ref()) {
+                    return Ok(Ok((
+                        Credential {
+                            jwt: cached.jwt,
+                            key,
+                            expires_at: cached.expires_at,
+                        },
+                        true,
+                    )));
+                }
+            }
+        }
+        match self
+            .space_credential_fresh(space, personal, authority)
+            .await?
+        {
+            Ok(cred) => Ok(Ok((cred, false))),
+            Err(denied) => Ok(Err(denied)),
+        }
+    }
+
+    async fn space_credential_fresh(
+        &self,
+        space: &SpaceUri,
+        personal: bool,
+        authority: DidDocument,
     ) -> Result<Result<Credential, LabyrinthSpaceResponse>, String> {
-        let key = Self::space_key()?;
+        const CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
+        const MAX_CACHED_SPACE_CREDENTIALS: usize = 128;
+        let (key, key_bytes) = Self::space_key()?;
         let kid = encode_p256_did_key(&key.public_key());
         let delegation_path = format!(
             "/xrpc/com.atproto.space.getDelegationToken?space={}",
@@ -839,6 +962,7 @@ impl WebArchiveGateway {
             )?
         };
         if response.status == 403 {
+            self.evict_space_credential(space, personal);
             if !personal {
                 self.verify_space_denial(space, &kid, &authority, &response.body)
                     .await
@@ -878,6 +1002,26 @@ impl WebArchiveGateway {
         }
         if claims.exp <= now {
             return Err("wasm_space_credential_expired".into());
+        }
+        if now.saturating_add(CREDENTIAL_SAFETY_MARGIN_SECS) < claims.exp {
+            let cache_key = self.space_credential_cache_key(space, personal);
+            let mut cache = self.client.space_credential_cache.borrow_mut();
+            if cache.len() >= MAX_CACHED_SPACE_CREDENTIALS {
+                cache.retain(|_, entry| {
+                    now.saturating_add(CREDENTIAL_SAFETY_MARGIN_SECS) < entry.expires_at
+                });
+                if cache.len() >= MAX_CACHED_SPACE_CREDENTIALS {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                cache_key,
+                crate::wasm_client::CachedSpaceCredential {
+                    jwt: jwt.clone(),
+                    key_bytes,
+                    expires_at: claims.exp,
+                },
+            );
         }
         Ok(Ok(Credential {
             jwt,
@@ -1031,7 +1175,7 @@ impl WebArchiveGateway {
                 .kem_key
                 .as_deref()
                 .ok_or("wasm_space_writer_missing_atproto_kem")?;
-            let ephemeral = Self::space_key()?;
+            let (ephemeral, _) = Self::space_key()?;
             let encap = encapsulate_p256_deterministic(kem, &ephemeral)
                 .map_err(|e| format!("wasm_space_request_kem: {e}"))?;
             let accept = format_accept_signature(profile, &encap.key_share_did_key)
@@ -1311,10 +1455,45 @@ impl WebArchiveGateway {
             return Err("wasm_space_inventory_commitment_mismatch".into());
         }
 
+        // Validate all writer revisions up front and coalesce floor updates into at most ONE
+        // OPFS `write_tx` instead of `N` per-writer transactions.
+        if !active_repos.is_empty() {
+            let mut floors = self.load_persisted_writer_rev_floors()?;
+            let mut dirty = false;
+            for row in &active_repos {
+                labyrinth::store::validate_writer_rev_floor(
+                    &context.space.raw,
+                    &row.did,
+                    &row.repo_rev,
+                )
+                .map_err(|e| format!("wasm_space_invalid_writer_rev: {e}"))?;
+                let key = (context.space.raw.clone(), row.did.clone());
+                if let Some(floor) = floors.get(&key) {
+                    if row.repo_rev.as_str() < floor.as_str() {
+                        return Err(format!(
+                            "WriterRollback: space={} writer={} offered={} floor={floor}",
+                            context.space.raw, row.did, row.repo_rev
+                        ));
+                    }
+                    if row.repo_rev.as_str() == floor.as_str() {
+                        continue;
+                    }
+                }
+                if floors.len() < labyrinth::store::MAX_WRITER_FLOOR_ENTRIES
+                    || floors.contains_key(&key)
+                {
+                    floors.insert(key, row.repo_rev.clone());
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.persist_writer_rev_floors(&floors)?;
+            }
+        }
+
         let mut verified = VerifiedArchiveInventory::default();
         let mut verified_bytes = 0usize;
         for row in &active_repos {
-            self.observe_writer_rev(&context.space.raw, &row.did, &row.repo_rev)?;
             context.writer = row.did.clone();
             context.kem_key = if row.did == authority {
                 authority_kem.clone()

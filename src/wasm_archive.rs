@@ -3745,9 +3745,20 @@ impl WasmMlsClient {
             groups.entry(key).or_default().push((item_id, payload));
         }
         let mut flushed = 0;
+        let mut verified_peer_cache: BTreeMap<
+            String,
+            (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
+        > = BTreeMap::new();
         for ((_, space, ..), items) in groups {
             match self
-                .archive_group(&session_token, &directory, &signer, &space, &items)
+                .archive_group(
+                    &session_token,
+                    &directory,
+                    &signer,
+                    &space,
+                    &items,
+                    &mut verified_peer_cache,
+                )
                 .await
             {
                 Ok(count) => flushed += count,
@@ -3766,6 +3777,7 @@ impl WasmMlsClient {
         signer: &Arc<WebArchiveSigner>,
         space: &str,
         items: &[(String, QueuedLabyrinthArchivePayload)],
+        verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
     ) -> Result<u32, MLSError> {
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
@@ -3784,7 +3796,20 @@ impl WasmMlsClient {
             if db.backend().get_labyrinth_state(&deletion)?.is_some() {
                 continue;
             }
-            let Some(epoch) = directory.latest(did).await.map_err(lab)? else {
+            let (epoch_opt, devices) = if let Some(cached) = verified_peer_cache.get(did) {
+                cached.clone()
+            } else {
+                let epoch_opt = directory.latest(did).await.map_err(lab)?;
+                let devices = if epoch_opt.is_some() {
+                    self.verify_peer_device_keys_via_pds(session_token, did)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                verified_peer_cache.insert(did.clone(), (epoch_opt.clone(), devices.clone()));
+                (epoch_opt, devices)
+            };
+            let Some(epoch) = epoch_opt else {
                 tracing::warn!(
                     conversation_id = cid,
                     did = %did,
@@ -3792,9 +3817,6 @@ impl WasmMlsClient {
                 );
                 continue;
             };
-            let devices = self
-                .verify_peer_device_keys_via_pds(session_token, did)
-                .await?;
             if !devices
                 .iter()
                 .any(|(_, key)| *key == epoch.attestation.transport_public_key)
@@ -3873,11 +3895,12 @@ impl WasmMlsClient {
             }
         };
 
-        let mut flushed = 0;
+        let mut prepared_writes: Vec<(&str, Vec<u8>, Value)> = Vec::with_capacity(items.len());
+        let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
             // A concurrent sync may have erased this item while recipient keys were fetched.
             if db.backend().archive_frame_covered(payload)? {
-                db.write_tx(|tx| tx.dequeue_labyrinth_item(item_id))?;
+                covered_item_ids.push(item_id.as_str());
                 continue;
             }
             let (batch_space, body) = chat_wire::build_space_apply_writes_for_queue_payload(
@@ -3891,21 +3914,83 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let (status, response) = self
-                .pds_post_json(session_token, APPLY_WRITES, body)
-                .await?;
-            let exists = status == 409
-                || (status == 400
-                    && serde_json::from_slice::<Value>(&response)
-                        .is_ok_and(|v| v["error"] == "RecordAlreadyExists"));
-            if !(200..300).contains(&status) && !exists {
-                return Err(MLSError::Internal(format!(
-                    "batch applyWrites returned HTTP {status}: {}",
-                    String::from_utf8_lossy(&response)
-                )));
+            let parsed_body: Value = serde_json::from_slice(&body)
+                .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+            let write_item = parsed_body
+                .get("writes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .cloned()
+                .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
+            prepared_writes.push((item_id.as_str(), body, write_item));
+        }
+        if !covered_item_ids.is_empty() {
+            db.write_tx(|tx| {
+                for item_id in &covered_item_ids {
+                    tx.dequeue_labyrinth_item(item_id)?;
+                }
+                Ok(())
+            })?;
+        }
+
+        const MAX_ITEMS_PER_APPLY_WRITES: usize = 25;
+        let mut flushed = 0u32;
+        for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
+            if chunk.len() > 1 {
+                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, w)| w).collect();
+                let combined_body = serde_json::to_vec(&json!({
+                    "space": space,
+                    "repo": self.account_did,
+                    "validate": false,
+                    "writes": combined_writes,
+                }))
+                .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let (status, _) = self
+                    .pds_post_json(session_token, APPLY_WRITES, combined_body)
+                    .await?;
+                if (200..300).contains(&status) {
+                    db.write_tx(|tx| {
+                        for (item_id, _, _) in chunk {
+                            tx.dequeue_labyrinth_item(item_id)?;
+                        }
+                        Ok(())
+                    })?;
+                    flushed = flushed.saturating_add(chunk.len() as u32);
+                    continue;
+                }
             }
-            db.write_tx(|tx| tx.dequeue_labyrinth_item(item_id))?;
-            flushed += 1;
+            // Single-item path or per-item fallback (e.g. partial 409 RecordAlreadyExists).
+            let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
+            let mut chunk_err = None;
+            for (item_id, single_body, _) in chunk {
+                let (status, response) = self
+                    .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
+                    .await?;
+                let exists = status == 409
+                    || (status == 400
+                        && serde_json::from_slice::<Value>(&response)
+                            .is_ok_and(|v| v["error"] == "RecordAlreadyExists"));
+                if !(200..300).contains(&status) && !exists {
+                    chunk_err = Some(MLSError::Internal(format!(
+                        "batch applyWrites returned HTTP {status}: {}",
+                        String::from_utf8_lossy(&response)
+                    )));
+                    break;
+                }
+                succeeded_ids.push(*item_id);
+                flushed = flushed.saturating_add(1);
+            }
+            if !succeeded_ids.is_empty() {
+                db.write_tx(|tx| {
+                    for item_id in &succeeded_ids {
+                        tx.dequeue_labyrinth_item(item_id)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if let Some(err) = chunk_err {
+                return Err(err);
+            }
         }
         Ok(flushed)
     }
@@ -3930,6 +4015,10 @@ impl WasmMlsClient {
             pending_otc_offer_digits: RefCell::new(None),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
             last_read_states: RefCell::new(std::collections::HashMap::new()),
+            warm_send_auth: Rc::clone(&self.warm_send_auth),
+            warming_send_auth: Rc::clone(&self.warming_send_auth),
+            space_credential_cache: Rc::clone(&self.space_credential_cache),
+            pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
         }
     }
 }

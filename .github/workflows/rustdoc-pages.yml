@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: e4a23dc510b20c027e7c0dbabc752ae96bf51e8b
+          ref: e413ad287bce20eab478592526c75c8e67155e24
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 060d9e59249ef6f4f4b3b2cf50bf2eed2154f4f7
+          ref: c1885b97e26b6309ed33a8de3481c8a88d983c9c
           path: labyrinth
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

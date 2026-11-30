@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceRevision": "322a3302ec5835e45109391c691c114c69bc858b",
-    "sourceSha256": "331dfccd668b27487571cb9453564f237fccc312d3c365852b5594daad1bcc2b",
-    "sourceTree": "abb53025be9a1e7b3ae52e6c310fa1f03d355fe2"
+    "sourceRevision": "517014dc51bab44dc5e6db959269205ca1bf8612",
+    "sourceSha256": "fa061b47c7591e9b2c36748e30000a995855382bc63e9c2f22e3ac5a0b9fd2c0",
+    "sourceTree": "78226279e0b0bafba4af1253cd3fc6377be873a6"
   },
   "defs": {
     "accessEndedEvent": {
@@ -1500,6 +1500,63 @@
         "leaves",
         "metadataSnapshot",
         "snapshotSeq"
+      ],
+      "type": "object"
+    },
+    "conversationStateSnapshot": {
+      "description": "Inline conversation state snapshot matching blue.catbird.chat.getConversationState output, returned by getEntries when includeState is true.",
+      "properties": {
+        "accountDeletions": {
+          "items": {
+            "ref": "#accountDeletedEntry",
+            "type": "ref"
+          },
+          "maxLength": 100,
+          "minLength": 0,
+          "type": "array"
+        },
+        "deletionsCursor": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pendingLeafRecoveryRequests": {
+          "items": {
+            "ref": "#leafRecoveryView",
+            "type": "ref"
+          },
+          "maxLength": 100,
+          "minLength": 0,
+          "type": "array"
+        },
+        "pendingLeaveRequests": {
+          "items": {
+            "ref": "#leaveRequestView",
+            "type": "ref"
+          },
+          "maxLength": 100,
+          "minLength": 0,
+          "type": "array"
+        },
+        "pendingResetRequests": {
+          "items": {
+            "ref": "#resetRequestView",
+            "type": "ref"
+          },
+          "maxLength": 100,
+          "minLength": 0,
+          "type": "array"
+        },
+        "state": {
+          "ref": "#conversationState",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "state",
+        "pendingResetRequests",
+        "pendingLeaveRequests",
+        "accountDeletions"
       ],
       "type": "object"
     },
@@ -5340,10 +5397,18 @@
           "ref": "#operationId",
           "type": "ref"
         },
+        "entry": {
+          "ref": "#applicationEntry",
+          "type": "ref"
+        },
         "seq": {
           "maximum": 9007199254740991,
           "minimum": 1,
           "type": "integer"
+        },
+        "sequencerReceipt": {
+          "ref": "#sequencerReceipt",
+          "type": "ref"
         }
       },
       "required": [
@@ -6312,6 +6377,58 @@
         "role",
         "status",
         "leafCount"
+      ],
+      "type": "object"
+    },
+    "piggybackedEntryAck": {
+      "description": "Device-signed entry acknowledgment piggybacked onto sendMessage, carrying the exact fields and Ed25519 signature of blue.catbird.chat.acknowledgeEntries.",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "generation": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "upToSeq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "conversationId",
+        "generation",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "upToSeq",
+        "signedAt",
+        "signature"
       ],
       "type": "object"
     },

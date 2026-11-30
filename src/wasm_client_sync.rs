@@ -62,6 +62,40 @@ const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
 
+/// Validate the complete page before processing any entry or following its cursor.
+fn deletion_inventory_page(
+    state: &Value,
+    after: i64,
+) -> Result<(Vec<(i64, &Value)>, Option<i64>), MLSError> {
+    let page = state["accountDeletions"]
+        .as_array()
+        .ok_or_else(|| MLSError::Cryptography("missing deletion inventory page".into()))?;
+    if page.len() > 100 {
+        return Err(MLSError::Cryptography(
+            "oversized deletion inventory page".into(),
+        ));
+    }
+    let mut last = after;
+    let mut entries = Vec::with_capacity(page.len());
+    for entry in page {
+        last = entry["seq"]
+            .as_i64()
+            .filter(|seq| *seq > last && *seq <= catbird_mls::chat_v2::ids::MAX_SAFE_INTEGER)
+            .ok_or_else(|| MLSError::Cryptography("invalid deletion inventory order".into()))?;
+        entries.push((last, entry));
+    }
+    let next = match state.get("deletionsCursor") {
+        None => None,
+        Some(cursor) if cursor.as_i64() == Some(last) && last > after => Some(last),
+        _ => {
+            return Err(MLSError::Cryptography(
+                "invalid deletion inventory cursor".into(),
+            ))
+        }
+    };
+    Ok((entries, next))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WasmDidDocCacheMeta {
@@ -348,6 +382,7 @@ struct EntryPass {
     /// The seq of the last entry applied: the cursor the pass moved to.
     max_seq: i64,
     applied: u32,
+    caught_up: bool,
     saw_c33_accept: bool,
     was_kicked: bool,
     was_closed: bool,
@@ -2915,7 +2950,14 @@ impl WasmMlsClient {
         let applied = self
             .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
-        if applied > 0 && self.is_auto_labyrinth_flush_enabled()? {
+        // A prior send or live event may have advanced the cursor before its archive upload finished.
+        if self.is_auto_labyrinth_flush_enabled()?
+            && !self
+                .require_db_mls()?
+                .backend()
+                .list_labyrinth_queue(Some(cid), 1)?
+                .is_empty()
+        {
             if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
                 if flushed > 0 {
                     if let Some(updated) = self.require_db_mls()?.backend().get_conversation(cid)? {
@@ -6797,7 +6839,9 @@ impl WasmMlsClient {
         if pass.saw_c33_accept && !ended {
             let _ = self.archive_accepted_opening_messages(cid).await;
         }
-        if pass.max_seq >= 1 && pass.applied > 0 && !pass.was_kicked && !ended {
+        // A previous inline push or legacy send may have advanced the durable cursor
+        // without an ACK. A successful empty read can retire that debt on an idle room.
+        if pass.max_seq >= 1 && (pass.applied > 0 || pass.caught_up) && !pass.was_kicked && !ended {
             self.acknowledge_entries_up_to_impl(cid, pass.max_seq)
                 .await?;
         }
@@ -6837,164 +6881,127 @@ impl WasmMlsClient {
         // requesting inline `conversationState` (`WP-2`) with explicit `deletionsAfter` so
         // `>100` `accountDeletions` never trigger `400 PaginationRequired`.
         let mut cursor_after_seq = convo.last_seq.max(0);
+        let mut legacy_query = false;
         let mut all_raw_entries: Vec<Value> = Vec::new();
-        for _page in 0..50 {
+        for page_index in 0..50 {
             let after_seq_str = cursor_after_seq.to_string();
             let deletions_after_str = deletions_after.to_string();
-            let query_pairs: [(&str, &str); 6] = [
+            let query_pairs = [
                 ("actorDeviceId", canonical_dev_id),
                 ("afterSeq", &after_seq_str),
                 ("conversationId", cid),
+                ("limit", "100"),
                 ("deletionsAfter", &deletions_after_str),
                 ("includeState", "true"),
-                ("limit", "100"),
             ];
-            let resp = self
-                .ds_signed_get(
-                    session_token,
-                    canonical_dev_id,
-                    "blue.catbird.chat.getEntries",
-                    &query_pairs,
-                    signer,
-                )
-                .await?;
-            if let Some(cs) = resp.get("conversationState").filter(|v| v.is_object()) {
+            let endpoint = "blue.catbird.chat.getEntries";
+            let minimal = &query_pairs[..4];
+            let query = if legacy_query { minimal } else { &query_pairs };
+            let resp = match self
+                .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
+                .await
+            {
+                Err(error)
+                    if !legacy_query
+                        && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
+                        && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+                {
+                    // Pre-WP-2 services reject unknown query fields before admitting a read.
+                    legacy_query = true;
+                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, minimal, signer)
+                        .await?
+                }
+                result => result?,
+            };
+            let standalone_state;
+            let state = if legacy_query && page_index == 0 {
+                standalone_state = match self
+                    .ds_signed_get(
+                        session_token,
+                        canonical_dev_id,
+                        "blue.catbird.chat.getConversationState",
+                        &[
+                            ("actorDeviceId", canonical_dev_id),
+                            ("conversationId", cid),
+                            ("deletionsAfter", &deletions_after_str),
+                        ],
+                        signer,
+                    )
+                    .await
+                {
+                    Ok(state) => Some(state),
+                    Err(error) if is_removal_refusal(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                standalone_state.as_ref()
+            } else {
+                resp.get("conversationState").filter(|v| v.is_object())
+            };
+            if let Some(cs) = state {
                 pass.conversation_state = Some(cs.clone());
                 let mut all_del_verified = true;
                 let mut verified_del_watermark = deletions_after;
-                if let Some(del_arr) = cs
-                    .get("accountDeletions")
-                    .and_then(Value::as_array)
-                    .filter(|a| !a.is_empty())
-                {
-                    let mut ordered: Vec<(i64, &Value)> = del_arr
-                        .iter()
-                        .filter_map(|e| {
-                            let s = e
-                                .get("seq")
-                                .and_then(Value::as_i64)
-                                .filter(|s| *s > deletions_after)?;
-                            Some((s, e))
-                        })
-                        .collect();
-                    ordered.sort_by_key(|(s, _)| *s);
-                    for (seq, del_entry) in ordered {
+                let mut page_after = deletions_after;
+                let mut page = cs;
+                let mut overflow;
+                for page_index in 0..=50 {
+                    let (entries, next) = deletion_inventory_page(page, page_after)?;
+                    for (seq, entry) in entries {
                         match self
                             .process_account_deletion_impl(
                                 session_token,
                                 cid,
                                 &convo.sequencer_did,
-                                del_entry,
+                                entry,
                                 seq,
                             )
                             .await
                         {
-                            Ok(None) => {
-                                if all_del_verified {
-                                    verified_del_watermark = verified_del_watermark.max(seq);
-                                }
-                            }
-                            Ok(Some(_)) => {
-                                all_del_verified = false;
-                            }
+                            Ok(None) if all_del_verified => verified_del_watermark = seq,
+                            Ok(None) => {}
+                            Ok(Some(_)) => all_del_verified = false,
                             Err(error) => {
                                 tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
                                 all_del_verified = false;
                             }
                         }
                     }
-                }
-                if let Some(mut next_del_after) = cs
-                    .get("deletionsCursor")
-                    .and_then(Value::as_i64)
-                    .filter(|&dc| dc > deletions_after)
-                {
-                    for _del_page in 0..50 {
-                        let next_str = next_del_after.to_string();
-                        let extra = match self
-                            .ds_signed_get(
-                                session_token,
-                                canonical_dev_id,
-                                "blue.catbird.chat.getConversationState",
-                                &[
-                                    ("actorDeviceId", canonical_dev_id),
-                                    ("conversationId", cid),
-                                    ("deletionsAfter", &next_str),
-                                ],
-                                signer,
-                            )
-                            .await
-                        {
-                            Ok(extra) => extra,
-                            Err(error) => {
-                                tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
-                                break;
-                            }
-                        };
-                        let Some(extra_arr) =
-                            extra.get("accountDeletions").and_then(Value::as_array)
-                        else {
-                            break;
-                        };
-                        if extra_arr.is_empty() {
-                            break;
-                        }
-                        let mut ordered_extra: Vec<(i64, &Value)> = extra_arr
-                            .iter()
-                            .filter_map(|e| {
-                                let s = e
-                                    .get("seq")
-                                    .and_then(Value::as_i64)
-                                    .filter(|s| *s > next_del_after)?;
-                                Some((s, e))
-                            })
-                            .collect();
-                        ordered_extra.sort_by_key(|(s, _)| *s);
-                        let mut page_max = next_del_after;
-                        for (seq, del_entry) in ordered_extra {
-                            page_max = page_max.max(seq);
-                            match self
-                                .process_account_deletion_impl(
-                                    session_token,
-                                    cid,
-                                    &convo.sequencer_did,
-                                    del_entry,
-                                    seq,
-                                )
-                                .await
-                            {
-                                Ok(None) => {
-                                    if all_del_verified {
-                                        verified_del_watermark = verified_del_watermark.max(seq);
-                                    }
-                                }
-                                Ok(Some(_)) => {
-                                    all_del_verified = false;
-                                }
-                                Err(error) => {
-                                    tracing::warn!(cid, seq, %error, "WP-2 overflow deletion verification deferred");
-                                    all_del_verified = false;
-                                }
-                            }
-                        }
-                        match extra
-                            .get("deletionsCursor")
-                            .and_then(Value::as_i64)
-                            .filter(|&dc| dc >= page_max && page_max > next_del_after)
-                        {
-                            Some(dc) => next_del_after = dc,
-                            None => break,
-                        }
+                    let Some(next_after) = next else { break };
+                    if page_index == 50 {
+                        break;
                     }
+                    page_after = next_after;
+                    let next_str = next_after.to_string();
+                    overflow = match self
+                        .ds_signed_get(
+                            session_token,
+                            canonical_dev_id,
+                            "blue.catbird.chat.getConversationState",
+                            &[
+                                ("actorDeviceId", canonical_dev_id),
+                                ("conversationId", cid),
+                                ("deletionsAfter", &next_str),
+                            ],
+                            signer,
+                        )
+                        .await
+                    {
+                        Ok(extra) => extra,
+                        Err(error) => {
+                            tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
+                            break;
+                        }
+                    };
+                    page = &overflow;
                 }
                 if verified_del_watermark > deletions_after {
-                    let _ = self.require_db_mls()?.write_tx(|tx| {
+                    self.require_db_mls()?.write_tx(|tx| {
                         tx.put_account_meta(
                             &deletions_cursor_key,
                             &verified_del_watermark.to_string(),
                             now_ms(),
                         )
-                    });
+                    })?;
                     deletions_after = verified_del_watermark;
                 }
             }
@@ -7002,6 +7009,7 @@ impl WasmMlsClient {
                 break;
             };
             if page_entries.is_empty() {
+                pass.caught_up = all_raw_entries.is_empty();
                 break;
             }
             if page_entries.len() > 100 {
@@ -8548,6 +8556,28 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn deletion_inventory_pages_bind_the_cursor_to_the_ordered_page() {
+        let page = json!({"accountDeletions": [{"seq": 4}, {"seq": 7}], "deletionsCursor": 7});
+        let (entries, next) = deletion_inventory_page(&page, 2).unwrap();
+        assert_eq!(
+            entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            [4, 7]
+        );
+        assert_eq!(next, Some(7));
+        assert!(deletion_inventory_page(&page, 4).is_err());
+        let last = json!({"accountDeletions": []});
+        assert_eq!(deletion_inventory_page(&last, 7).unwrap().1, None);
+        for invalid in [
+            json!({"accountDeletions": [{"seq": 4}], "deletionsCursor": 7}),
+            json!({"accountDeletions": [{"seq": 7}, {"seq": 4}]}),
+            json!({"accountDeletions": [{"seq": 7}, {}]}),
+            json!({"accountDeletions": [], "deletionsCursor": 2}),
+        ] {
+            assert!(deletion_inventory_page(&invalid, 2).is_err());
+        }
+    }
 
     #[wasm_bindgen_test]
     fn welcome_uses_captured_time_across_leaf_expiry() {

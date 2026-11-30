@@ -1900,6 +1900,32 @@ fn dispatch_fetch_inner(
             });
             WireResponse::json(200, json!({ "entry": entry }))
         }
+        "blue.catbird.chat.acknowledgeEntries" => {
+            let ack: Value = serde_json::from_slice(body).unwrap();
+            WireResponse::json(
+                200,
+                json!({"acknowledgedSeq": ack["upToSeq"], "prunedCount": 0}),
+            )
+        }
+        "blue.catbird.chat.getEntries" => {
+            let cid = params.get("conversationId").unwrap();
+            let after: i64 = params["afterSeq"].parse().unwrap();
+            let limit: usize = params["limit"].parse().unwrap();
+            WORLD.with(|cell| {
+                let world = cell.borrow();
+                let mut entries = world
+                    .convo_entries
+                    .get(cid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry["seq"].as_i64().is_some_and(|seq| seq > after));
+                let page: Vec<_> = entries.by_ref().take(limit).collect();
+                WireResponse::json(
+                    200,
+                    json!({"entries": page, "hasMore": entries.next().is_some()}),
+                )
+            })
+        }
         "blue.catbird.chat.getConversationState" => {
             let cid = params.get("conversationId").unwrap();
             WORLD.with(|cell| {
@@ -2999,6 +3025,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
         serde_wasm_bindgen::from_value(uploaded_voice_js.clone()).unwrap();
     let voice_mid = "00000000-0000-4000-8000-0000000d0402";
     let waveform_js = serde_wasm_bindgen::to_value(&vec![0.15_f32, 0.55, 0.9, 0.4]).unwrap();
+    WORLD.with(|cell| cell.borrow_mut().space_apply_fault = true);
     let voice_row: MessageRow = serde_wasm_bindgen::from_value(
         alice_client
             .send_media_attachment_message(
@@ -3019,8 +3046,9 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     .unwrap();
     assert!(voice_row.plaintext_json.contains(&uploaded_voice.locator));
 
-    // 3. `sendMediaAttachmentMessage` auto-flushes the Labyrinth outbox (`flushed == 0` remaining)
-    //    -> wipe local messages + evidence -> `verifyAndReindexHistory`!
+    // The send's first archive write failed. An idle room poll must retry it.
+    WORLD.with(|cell| cell.borrow_mut().space_apply_fault = false);
+    assert_eq!(alice_client.sync_conversation(cid.into()).await.unwrap(), 0);
     let flushed = alice_client.flush_labyrinth_queue().await.unwrap();
     assert_eq!(flushed, 0);
     assert!(

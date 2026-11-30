@@ -73,7 +73,7 @@ function sequence(text) {
   };
   ds.entries[cid].push(entry);
   const response = {entry};
-  if (parsed.acknowledge && typeof parsed.acknowledge.upToSeq === 'number') {
+  if (!ds.strictLegacy && parsed.acknowledge && typeof parsed.acknowledge.upToSeq === 'number') {
     const ack = parsed.acknowledge;
     ds.acked[`${ack.conversationId} ${ack.actorDeviceId}`] = ack.upToSeq;
     response.acknowledgedSeq = ack.upToSeq;
@@ -169,6 +169,9 @@ export function installPerfDs(receipt, repoOp, didDoc) {
         return reply(body, status);
       }
       case 'blue.catbird.chat.getEntries': {
+        if (ds.strictLegacy && (url.searchParams.has('includeState') || url.searchParams.has('deletionsAfter'))) {
+          return reply({error: 'InvalidRequest', message: 'InvalidRequest'}, 400);
+        }
         const after = Number(url.searchParams.get('afterSeq'));
         const cid = url.searchParams.get('conversationId');
         const body = {entries: (ds.entries[cid] || []).filter((e) => e.seq > after), hasMore: false};
@@ -189,18 +192,22 @@ export function installPerfDs(receipt, repoOp, didDoc) {
       case 'blue.catbird.chat.acknowledgeEntries': {
         const a = JSON.parse(text);
         ds.acked[`${a.conversationId} ${a.actorDeviceId}`] = a.upToSeq;
-        return reply({});
+        return reply({acknowledgedSeq: a.upToSeq, prunedCount: 0});
       }
       case 'blue.catbird.chat.getConversations':
         return reply({items: [], hasMore: false});
       case 'blue.catbird.chat.getPendingWelcomes':
         return reply({items: [], hasMore: false});
       case 'blue.catbird.chat.getConversationState': {
+        if (ds.strictLegacy && !url.searchParams.has('deletionsAfter')) {
+          return reply({error: 'ProtocolUpgradeRequired'}, 400);
+        }
         const cid = url.searchParams.get('conversationId');
         return reply({
           state: {conversationId: cid, kind: 'group', coordinates: ds.coords[cid], participants: []},
           pendingLeafRecoveryRequests: [],
-          pendingLeaveRequests: []
+          pendingLeaveRequests: [],
+          accountDeletions: []
         });
       }
       default: return reply({error: 'NotFound', message: nsid}, 404);
@@ -235,6 +242,8 @@ export function getAckedSeq(cid, devId) {
   return ds.acked[`${cid} ${devId}`] || 0;
 }
 
+export function setStrictLegacy(flag) { ds.strictLegacy = flag; }
+
 export function setOmitInlineState(flag) {
   ds.omitInlineState = Boolean(flag);
 }
@@ -260,6 +269,7 @@ extern "C" {
     fn getLatestEntryJson(cid: &str) -> String;
     fn getAckedSeq(cid: &str, dev_id: &str) -> i32;
     fn setOmitInlineState(flag: bool);
+    fn setStrictLegacy(flag: bool);
     fn perfNowMs() -> f64;
     fn plainRoundtrip(v: JsValue) -> JsValue;
 }
@@ -979,6 +989,14 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
         "WP-2 fallback must query getConversationState when omitted from getEntries"
     );
     setOmitInlineState(false);
+    setStrictLegacy(true);
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 0);
+    let legacy: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(legacy["blue.catbird.chat.getEntries"], 2);
+    assert_eq!(legacy["getServiceAuth:blue.catbird.chat.getEntries"], 2);
+    assert_eq!(legacy["blue.catbird.chat.getConversationState"], 1);
+    setStrictLegacy(false);
 
     // WP-4: Pre-warm send service-auth token -> 1st send makes 0 getServiceAuth calls,
     // 2nd send without re-warming mints a fresh token (0 jti reuse under ENFORCE_JTI=true).
@@ -1243,6 +1261,40 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
         6,
         "I14: WP-3 piggybacked sendMessage.acknowledge must never advance acked_seq past unflushed seq=7"
     );
+
+    // A legacy service accepts the signed send but ignores its optional acknowledgement.
+    let peer_entry: Value = serde_json::from_str(&getLatestEntryJson(&cid)).unwrap();
+    alice
+        .ingest_live_event(
+            json!({
+                "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                "conversationId": cid,
+                "seq": peer_entry["seq"],
+                "entry": peer_entry,
+                "sequencerReceipt": peer_entry["sequencerReceipt"],
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let before = getAckedSeq(&cid, ALICE_DEVICE);
+    assert!(i64::from(before) < peer_entry["seq"].as_i64().unwrap());
+    setStrictLegacy(true);
+    resetPerfCounts();
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "legacy reply".into(),
+        )
+        .await
+        .unwrap();
+    let counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(counts["blue.catbird.chat.sendMessage"], 1);
+    assert_eq!(getAckedSeq(&cid, ALICE_DEVICE), before);
+    assert_eq!(alice.sync_conversation(cid.clone()).await.unwrap(), 0);
+    assert!(i64::from(getAckedSeq(&cid, ALICE_DEVICE)) >= peer_entry["seq"].as_i64().unwrap());
+    setStrictLegacy(false);
 
     console_log!(
         "[PERF_WASM_R2] wp1_0rtt_push_decrypt_ms={:.2} (0 HTTP calls) | wp4_prewarmed_send_ms={:.2} (1 HTTP call) | wp3_wp4_reply_with_piggybacked_ack_ms={:.2} (1 HTTP call total)",

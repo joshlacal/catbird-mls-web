@@ -28,8 +28,8 @@ use catbird_mls::client::deletion_authority::{
 use catbird_mls::client::{
     chat_wire, CircleOwnerStateDto, DeviceRevocationReport, LabyrinthBackupStatus,
     LabyrinthRevocationOutcome, LabyrinthRotationExclusion, MailboxReadStateRecord,
-    OtcInitiatedSession, OtcPairingCompletion, QueuedLabyrinthArchivePayload,
-    RegisteredDeviceInfo, UploadedConversationAttachment,
+    OtcInitiatedSession, OtcPairingCompletion, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
+    UploadedConversationAttachment,
 };
 use catbird_mls::labyrinth::session::{AuthorityResult, OrchestratorError};
 use catbird_mls::labyrinth::session::{
@@ -69,8 +69,7 @@ use crate::wasm_client::{now_ms, WasmMlsClient};
 
 const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
 const MAILBOX_KEYS_RELAY: &str = "blue.catbird.labyrinth.getMailboxKeysRecord";
-const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str =
-    "labyrinth_pending_device_activation_refresh";
+const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str = "labyrinth_pending_device_activation_refresh";
 
 /// The enrolled chat device key: Labyrinth transport key and request signer (`[CB-3]`).
 pub(crate) struct WebArchiveSigner {
@@ -214,10 +213,9 @@ impl WebArchiveGateway {
             .ok_or_else(|| labyrinth::Error::Malformed("mailboxKeys DID document missing"))?;
         let doc = DidDocument::parse_json(did, &doc_bytes)
             .map_err(|_| labyrinth::Error::Malformed("mailboxKeys DID document"))?;
-        let atproto_key = doc
-            .atproto_key
-            .as_ref()
-            .ok_or(labyrinth::Error::Malformed("mailboxKeys #atproto key missing"))?;
+        let atproto_key = doc.atproto_key.as_ref().ok_or(labyrinth::Error::Malformed(
+            "mailboxKeys #atproto key missing",
+        ))?;
         let inline_proof = response.get("proof").and_then(|p| {
             p.as_str()
                 .or_else(|| p.get("$bytes").and_then(Value::as_str))
@@ -254,23 +252,18 @@ impl WebArchiveGateway {
         let record_val = response
             .get("value")
             .ok_or(labyrinth::Error::Malformed("getRecord missing value"))?;
-        let (_, rev) =
-            catbird_mls::labyrinth::repo_proof::verify_car_record_json_match_with_rev(
-                &car_bytes,
-                did,
-                nsid::MAILBOX_KEYS,
-                rkey,
-                Some(expected_cid),
-                record_val,
-                atproto_key,
-            )
-            .map_err(|_| labyrinth::Error::BadSignature)?;
+        let (_, rev) = catbird_mls::labyrinth::repo_proof::verify_car_record_json_match_with_rev(
+            &car_bytes,
+            did,
+            nsid::MAILBOX_KEYS,
+            rkey,
+            Some(expected_cid),
+            record_val,
+            atproto_key,
+        )
+        .map_err(|_| labyrinth::Error::BadSignature)?;
         self.client
-            .observe_pds_repo_rev_floor_wasm(
-                did,
-                &rev,
-                &format!("mailboxKeys `{did}/{rkey}`"),
-            )
+            .observe_pds_repo_rev_floor_wasm(did, &rev, &format!("mailboxKeys `{did}/{rkey}`"))
             .map_err(|error| labyrinth::Error::Backend(error.to_string()))
     }
 }
@@ -348,7 +341,6 @@ impl LabyrinthSpaceGateway for WebArchiveGateway {
     fn authenticates_responses(&self) -> bool {
         true
     }
-
 }
 
 #[async_trait::async_trait(?Send)]
@@ -787,10 +779,7 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
         Ok(None)
     }
 
-    async fn revoked_chat_device_keys(
-        &self,
-        did: &str,
-    ) -> AuthorityResult<Vec<[u8; 32]>> {
+    async fn revoked_chat_device_keys(&self, did: &str) -> AuthorityResult<Vec<[u8; 32]>> {
         Ok(self
             .revoked_chat_device_keys_with_times(did)
             .await?
@@ -842,10 +831,7 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
         Ok(Vec::new())
     }
 
-    async fn shared_group_leaf_keys(
-        &self,
-        did: &str,
-    ) -> AuthorityResult<Option<Vec<[u8; 32]>>> {
+    async fn shared_group_leaf_keys(&self, did: &str) -> AuthorityResult<Option<Vec<[u8; 32]>>> {
         if did == self.client.account_did {
             return Ok(None);
         }
@@ -1270,7 +1256,6 @@ impl WasmMlsClient {
         })
     }
 
-
     fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
         self.wasm_archive_deps_with_gateway().map(|(deps, _)| deps)
     }
@@ -1447,9 +1432,9 @@ impl WasmMlsClient {
         needs_attention: bool,
     ) -> Result<LabyrinthBackupStatus, MLSError> {
         self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                MLSError::InvalidState("Labyrinth status not initialized".into())
-            })?;
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
             let mut status: LabyrinthBackupStatus =
                 serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
             status.recovery_needs_attention = needs_attention;
@@ -1479,17 +1464,16 @@ impl WasmMlsClient {
         let Ok(db) = self.require_db_mls() else {
             return;
         };
-        if let Err(error) = db.write_tx(|tx| {
-            tx.put_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH, "1", now_ms())
-        }) {
+        if let Err(error) =
+            db.write_tx(|tx| tx.put_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH, "1", now_ms()))
+        {
             tracing::warn!(%error, "could not persist pending archive activation refresh");
             return;
         }
         match self.is_device_pending_approval_impl() {
             Ok(false) => {
-                let _ = db.write_tx(|tx| {
-                    tx.delete_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH)
-                });
+                let _ =
+                    db.write_tx(|tx| tx.delete_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH));
                 return;
             }
             Ok(true) => {}
@@ -1509,9 +1493,8 @@ impl WasmMlsClient {
             .await
         {
             Ok(()) => {
-                let _ = db.write_tx(|tx| {
-                    tx.delete_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH)
-                });
+                let _ =
+                    db.write_tx(|tx| tx.delete_account_meta(PENDING_ARCHIVE_ACTIVATION_REFRESH));
             }
             Err(error) => {
                 tracing::warn!(
@@ -1528,12 +1511,10 @@ impl WasmMlsClient {
     pub(crate) async fn retry_pending_wasm_archive_on_sync(&self) -> Result<(), MLSError> {
         let db = self.require_db_mls()?;
         let pending = match db.backend().get_labyrinth_state("status_json")? {
-            Some(raw) => {
-                serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
-                    .map_err(|error| MLSError::Internal(error.to_string()))?
-                    .pending_directory_epoch
-                    .is_some()
-            }
+            Some(raw) => serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
+                .map_err(|error| MLSError::Internal(error.to_string()))?
+                .pending_directory_epoch
+                .is_some(),
             None => false,
         } || db
             .backend()
@@ -1558,7 +1539,6 @@ impl WasmMlsClient {
         Ok(())
     }
 
-
     pub(crate) async fn enable_labyrinth_live_impl(
         &self,
     ) -> Result<LabyrinthBackupStatus, MLSError> {
@@ -1567,8 +1547,7 @@ impl WasmMlsClient {
             .enable()
             .await
             .map_err(wasm_archive_error)?;
-        self.save_wasm_archive_status(&session, false, false)
-            .await
+        self.save_wasm_archive_status(&session, false, false).await
     }
 
     pub(crate) async fn create_recovery_code_live_impl(&self) -> Result<String, MLSError> {
@@ -1582,10 +1561,7 @@ impl WasmMlsClient {
             .create_recovery_code()
             .await
             .map_err(wasm_archive_error)?;
-        if let Err(error) = self
-            .save_wasm_archive_status(&session, true, false)
-            .await
-        {
+        if let Err(error) = self.save_wasm_archive_status(&session, true, false).await {
             tracing::warn!(%error, "recovery code created but archive status refresh failed");
         }
         Ok(code)
@@ -1673,9 +1649,7 @@ impl WasmMlsClient {
             .restore_with_passkey_prf(credential_id, &prf_zeroizing)
             .await
             .map_err(wasm_archive_error)?;
-        let status = self
-            .save_wasm_archive_status(&session, false, true)
-            .await?;
+        let status = self.save_wasm_archive_status(&session, false, true).await?;
         let updated = self.require_db_mls()?.write_tx(|tx| {
             let mut status = status.clone();
             status.has_passkey_prf = true;
@@ -1895,9 +1869,7 @@ impl WasmMlsClient {
             .complete_otc_session(initiator, &session_id_hex, now_u64)
             .await
             .map_err(wasm_archive_error)?;
-        let status = self
-            .save_wasm_archive_status(&session, false, true)
-            .await?;
+        let status = self.save_wasm_archive_status(&session, false, true).await?;
         let new_epoch_seq = status.epoch_seq.max(new_epoch);
         let ts = now_ms();
         self.require_db_mls()?.write_tx(|tx| {
@@ -2058,9 +2030,12 @@ impl WasmMlsClient {
             let mut ordered_deletions: Vec<&Value> = deletions.iter().collect();
             ordered_deletions.sort_by_key(|entry| entry["seq"].as_i64().unwrap_or(i64::MAX));
             for entry in ordered_deletions {
-                let seq = entry["seq"].as_i64().filter(|seq| *seq >= 1).ok_or_else(|| {
-                    MLSError::Cryptography("account deletion has no positive seq".into())
-                })?;
+                let seq = entry["seq"]
+                    .as_i64()
+                    .filter(|seq| *seq >= 1)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("account deletion has no positive seq".into())
+                    })?;
                 if let Some(reason) = self
                     .process_account_deletion_with_persistence(
                         &session_token,
@@ -2085,9 +2060,7 @@ impl WasmMlsClient {
                             ?reason,
                             "archive restore blocked on unverified account deletion"
                         );
-                        return Err(MLSError::InvalidState(
-                            "ArchiveDeletionUnverified".into(),
-                        ));
+                        return Err(MLSError::InvalidState("ArchiveDeletionUnverified".into()));
                     }
                 } else if let Some(deleted_did) = entry["deletedDid"].as_str() {
                     if let Ok(write) = deletion_authority::parse_actor_write(entry) {
@@ -2126,9 +2099,7 @@ impl WasmMlsClient {
                     .max_by_key(|receipt| receipt.signed.payload.seq)
                     .map(|receipt| receipt.signed.payload.sequencer_did.clone())
             })
-            .ok_or_else(|| {
-                MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into())
-            })?;
+            .ok_or_else(|| MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into()))?;
         let (session_token, device_id) = self.require_live_session()?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
         let state = match prefetched_state {
@@ -2166,16 +2137,17 @@ impl WasmMlsClient {
             },
         };
         let deletions = state["accountDeletions"].as_array().ok_or_else(|| {
-            MLSError::Cryptography(
-                "getConversationState is missing accountDeletions".into(),
-            )
+            MLSError::Cryptography("getConversationState is missing accountDeletions".into())
         })?;
         let mut ordered_deletions: Vec<&Value> = deletions.iter().collect();
         ordered_deletions.sort_by_key(|entry| entry["seq"].as_i64().unwrap_or(i64::MAX));
         for entry in ordered_deletions {
-            let seq = entry["seq"].as_i64().filter(|seq| *seq >= 1).ok_or_else(|| {
-                MLSError::Cryptography("account deletion has no positive seq".into())
-            })?;
+            let seq = entry["seq"]
+                .as_i64()
+                .filter(|seq| *seq >= 1)
+                .ok_or_else(|| {
+                    MLSError::Cryptography("account deletion has no positive seq".into())
+                })?;
             if let Some(reason) = self
                 .process_account_deletion_impl(
                     &session_token,
@@ -2196,9 +2168,7 @@ impl WasmMlsClient {
                         ?reason,
                         "archive restore blocked on unverified account deletion"
                     );
-                    return Err(MLSError::InvalidState(
-                        "ArchiveDeletionUnverified".into(),
-                    ));
+                    return Err(MLSError::InvalidState("ArchiveDeletionUnverified".into()));
                 }
             }
         }
@@ -2252,7 +2222,9 @@ impl WasmMlsClient {
                 .fetch_cache_no_store()
                 .send()
                 .await
-                .map_err(|_| MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into()))?;
+                .map_err(|_| {
+                    MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into())
+                })?;
             let status = resp.status().as_u16();
             let bytes = super::wasm_client_sync::bounded_pds_response(
                 resp,
@@ -2472,12 +2444,9 @@ impl WasmMlsClient {
             }
             let is_self_deletion = val.get("actorDeviceId").and_then(Value::as_str) == Some(rkey)
                 && val.get("targetDeviceId").and_then(Value::as_str) == Some(rkey)
-                && val
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| {
-                        r.starts_with(deletion_authority::DELETE_ACCOUNT_DATA_REVOCATION_REASON_PREFIX)
-                    });
+                && val.get("reason").and_then(Value::as_str).is_some_and(|r| {
+                    r.starts_with(deletion_authority::DELETE_ACCOUNT_DATA_REVOCATION_REASON_PREFIX)
+                });
             if !is_self_deletion {
                 continue;
             }
@@ -2521,7 +2490,9 @@ impl WasmMlsClient {
                     deletion_authority::MAX_REVOCATION_PROOF_BYTES,
                 )
                 .await
-                .map_err(|_| MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into()))?;
+                .map_err(|_| {
+                    MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into())
+                })?;
             let (_, dev_rev) =
                 catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
                     &device_car,
@@ -2563,8 +2534,9 @@ impl WasmMlsClient {
         conversation_id: &str,
     ) -> Result<u32, MLSError> {
         self.pin_wasm_conversation(conversation_id)?;
-        let (prefetched_state, preverified_deletions) =
-            self.preverify_wasm_conversation_deletions(conversation_id).await?;
+        let (prefetched_state, preverified_deletions) = self
+            .preverify_wasm_conversation_deletions(conversation_id)
+            .await?;
         let deps = self.wasm_archive_deps_preverified(preverified_deletions)?;
         let mut session = deps
             .open()
@@ -2905,17 +2877,15 @@ impl WasmMlsClient {
             .backend()
             .get_labyrinth_state("status_json")?
             .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-        let prior_needs_attention =
-            serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
-                .map_err(|e| MLSError::Internal(e.to_string()))?
-                .recovery_needs_attention;
+        let prior_needs_attention = serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
+            .map_err(|e| MLSError::Internal(e.to_string()))?
+            .recovery_needs_attention;
         if target_pubkey_opt.is_some() {
             // No server or live-group mutation may start until v3 removal can reach the
             // independently proven home service and the replacement-code reminder is durable.
             self.ensure_recovery_share_home_service_pin().await?;
             self.set_recovery_needs_attention(true)?;
         }
-
 
         if !already_revoked {
             let revoke_body = json!({
@@ -3078,9 +3048,7 @@ impl WasmMlsClient {
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| {
-                MLSError::invalid_input(
-                    "target_device_id must be a 32-byte Labyrinth device key",
-                )
+                MLSError::invalid_input("target_device_id must be a 32-byte Labyrinth device key")
             })?;
         let raw = self
             .require_db_mls()?
@@ -3102,11 +3070,7 @@ impl WasmMlsClient {
             .await
             .map_err(wasm_archive_error)?;
         if let Err(error) = self
-            .save_wasm_archive_status(
-                &session,
-                report.rekeyed_recovery_code.is_some(),
-                false,
-            )
+            .save_wasm_archive_status(&session, report.rekeyed_recovery_code.is_some(), false)
             .await
         {
             tracing::warn!(%error, "archive revocation committed but status refresh failed");
@@ -3142,9 +3106,9 @@ impl WasmMlsClient {
         }
 
         let status = self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                MLSError::InvalidState("Labyrinth status not initialized".into())
-            })?;
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
             let mut status: LabyrinthBackupStatus =
                 serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
             status.active_device_ids.retain(|id| id != target_device_id);
@@ -3185,7 +3149,6 @@ impl WasmMlsClient {
             rekeyed_passkey_ids,
         })
     }
-
 
     pub(crate) async fn retire_current_device_pre_wipe(&self) -> Result<(), MLSError> {
         let _ = self.require_db_mls()?;
@@ -3303,14 +3266,18 @@ impl WasmMlsClient {
                 getrandom::getrandom(&mut op_id)
                     .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
                 let created_at_ms = now_ms().max(0);
-                let _ = chrono::DateTime::from_timestamp_millis(created_at_ms)
-                    .ok_or_else(|| MLSError::Cryptography("invalid archive deletion clock".into()))?;
+                let _ =
+                    chrono::DateTime::from_timestamp_millis(created_at_ms).ok_or_else(|| {
+                        MLSError::Cryptography("invalid archive deletion clock".into())
+                    })?;
                 let op_hex = hex::encode(op_id);
                 let serialized = serde_json::to_string(&DeleteAccountRetryState {
                     operation_id: op_hex.clone(),
                     created_at_ms,
                 })
-                .map_err(|e| MLSError::Internal(format!("serialize delete_account_retry_state: {e}")))?;
+                .map_err(|e| {
+                    MLSError::Internal(format!("serialize delete_account_retry_state: {e}"))
+                })?;
                 db.write_tx(|tx| tx.put_account_meta(RETRY_META_KEY, &serialized, now_ms()))?;
                 (op_id, op_hex, created_at_ms)
             }
@@ -3322,8 +3289,10 @@ impl WasmMlsClient {
         } else {
             created_at_ms
         };
-        let created_at = chrono::DateTime::from_timestamp_millis(created_at_ms)
-            .ok_or_else(|| MLSError::Cryptography("invalid archive deletion creation clock".into()))?;
+        let created_at =
+            chrono::DateTime::from_timestamp_millis(created_at_ms).ok_or_else(|| {
+                MLSError::Cryptography("invalid archive deletion creation clock".into())
+            })?;
         let write_signed_at = chrono::DateTime::from_timestamp_millis(write_signed_at_ms)
             .ok_or_else(|| MLSError::Cryptography("invalid archive deletion clock".into()))?;
 
@@ -3358,16 +3327,14 @@ impl WasmMlsClient {
                     self.account_did
                 ))
             })?;
-        let pds_endpoint = chat_wire::extract_pds_endpoint_from_did_doc(
-            &doc_bytes,
-            &self.account_did,
-        )
-        .ok_or_else(|| {
-            MLSError::Cryptography(format!(
-                "no #atproto_pds service in DID document for `{}`",
-                self.account_did
-            ))
-        })?;
+        let pds_endpoint =
+            chat_wire::extract_pds_endpoint_from_did_doc(&doc_bytes, &self.account_did)
+                .ok_or_else(|| {
+                    MLSError::Cryptography(format!(
+                        "no #atproto_pds service in DID document for `{}`",
+                        self.account_did
+                    ))
+                })?;
         let key_proof = self
             .fetch_pds_record_car_wasm(
                 &pds_endpoint,
@@ -3448,6 +3415,11 @@ impl WasmMlsClient {
         conversation_id: &str,
         candidate_seq: u64,
     ) -> Result<MailboxReadStateRecord, MLSError> {
+        if let Some(cached) = self.last_read_states.borrow().get(conversation_id) {
+            if candidate_seq <= cached.read_through_seq {
+                return Ok(cached.clone());
+            }
+        }
         let mut session = self
             .wasm_archive_deps()?
             .enable()
@@ -3457,11 +3429,15 @@ impl WasmMlsClient {
             .advance_read_state(conversation_id, candidate_seq)
             .await
             .map_err(wasm_archive_error)?;
-        Ok(MailboxReadStateRecord {
+        let out = MailboxReadStateRecord {
             conversation_id: s.conversation_id,
             read_through_seq: s.read_through_seq,
             updated_at: s.updated_at,
-        })
+        };
+        self.last_read_states
+            .borrow_mut()
+            .insert(conversation_id.to_owned(), out.clone());
+        Ok(out)
     }
 
     pub(crate) async fn list_read_states_impl(
@@ -3476,14 +3452,21 @@ impl WasmMlsClient {
             .list_read_states()
             .await
             .map_err(wasm_archive_error)?;
-        Ok(list
+        let records: Vec<MailboxReadStateRecord> = list
             .into_iter()
             .map(|s| MailboxReadStateRecord {
                 conversation_id: s.conversation_id,
                 read_through_seq: s.read_through_seq,
                 updated_at: s.updated_at,
             })
-            .collect())
+            .collect();
+        {
+            let mut cache = self.last_read_states.borrow_mut();
+            for rec in &records {
+                cache.insert(rec.conversation_id.clone(), rec.clone());
+            }
+        }
+        Ok(records)
     }
 
     fn circle_owner_state_to_dto(
@@ -3702,25 +3685,49 @@ impl WasmMlsClient {
         }
         // Queue order is creation time, not sequencer order. Apply every old opt-out before
         // selecting any row, but let an opt-in wait for the verified entry replay.
-        db.write_tx(|tx| {
-            for (_, payload) in &decoded {
-                wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
-            }
-            Ok(())
-        })?;
-        for (item_id, payload) in decoded.into_iter().take(100) {
-            // Re-check old queue rows before any MEK distribution or Space write. Rows from
-            // older clients may predate the sender flag or a later policy flip.
-            let allowed = db.write_tx(|tx| {
-                let allowed = wasm_archive_policy::should_enqueue(tx, &payload)?;
-                if !allowed {
-                    tx.dequeue_labyrinth_item(&item_id)?;
+        // Coalesce policy tightening + up to 100-item `should_enqueue` pruning into at most ONE
+        // OPFS `write_tx` (zero `write_tx`s when no queued frame tightens or dequeues).
+        let needs_policy_write = decoded.iter().any(|(_, payload)| {
+            payload.labyrinth_frame_json.contains("noBackup")
+                || payload.labyrinth_frame_json.contains("historyBackupChange")
+        });
+        let selected: Vec<(String, QueuedLabyrinthArchivePayload)> = if !needs_policy_write {
+            let backend = db.backend();
+            let mut candidates = Vec::with_capacity(decoded.len().min(100));
+            let mut to_dequeue = Vec::new();
+            for (item_id, payload) in decoded.into_iter().take(100) {
+                if wasm_archive_policy::should_enqueue(backend, &payload)? {
+                    candidates.push((item_id, payload));
+                } else {
+                    to_dequeue.push(item_id);
                 }
-                Ok(allowed)
-            })?;
-            if !allowed {
-                continue;
             }
+            if !to_dequeue.is_empty() {
+                db.write_tx(|tx| {
+                    for item_id in &to_dequeue {
+                        tx.dequeue_labyrinth_item(item_id)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            candidates
+        } else {
+            db.write_tx(|tx| {
+                for (_, payload) in &decoded {
+                    wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
+                }
+                let mut allowed_items = Vec::with_capacity(decoded.len().min(100));
+                for (item_id, payload) in decoded.into_iter().take(100) {
+                    if wasm_archive_policy::should_enqueue(tx, &payload)? {
+                        allowed_items.push((item_id, payload));
+                    } else {
+                        tx.dequeue_labyrinth_item(&item_id)?;
+                    }
+                }
+                Ok(allowed_items)
+            })?
+        };
+        for (item_id, payload) in selected {
             let space = payload.space_uri.clone().unwrap_or_else(|| {
                 SpaceRef::conversation(
                     &payload.sequencer_did,
@@ -3738,9 +3745,20 @@ impl WasmMlsClient {
             groups.entry(key).or_default().push((item_id, payload));
         }
         let mut flushed = 0;
+        let mut verified_peer_cache: BTreeMap<
+            String,
+            (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
+        > = BTreeMap::new();
         for ((_, space, ..), items) in groups {
             match self
-                .archive_group(&session_token, &directory, &signer, &space, &items)
+                .archive_group(
+                    &session_token,
+                    &directory,
+                    &signer,
+                    &space,
+                    &items,
+                    &mut verified_peer_cache,
+                )
                 .await
             {
                 Ok(count) => flushed += count,
@@ -3759,6 +3777,7 @@ impl WasmMlsClient {
         signer: &Arc<WebArchiveSigner>,
         space: &str,
         items: &[(String, QueuedLabyrinthArchivePayload)],
+        verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
     ) -> Result<u32, MLSError> {
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
@@ -3777,7 +3796,20 @@ impl WasmMlsClient {
             if db.backend().get_labyrinth_state(&deletion)?.is_some() {
                 continue;
             }
-            let Some(epoch) = directory.latest(did).await.map_err(lab)? else {
+            let (epoch_opt, devices) = if let Some(cached) = verified_peer_cache.get(did) {
+                cached.clone()
+            } else {
+                let epoch_opt = directory.latest(did).await.map_err(lab)?;
+                let devices = if epoch_opt.is_some() {
+                    self.verify_peer_device_keys_via_pds(session_token, did)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                verified_peer_cache.insert(did.clone(), (epoch_opt.clone(), devices.clone()));
+                (epoch_opt, devices)
+            };
+            let Some(epoch) = epoch_opt else {
                 tracing::warn!(
                     conversation_id = cid,
                     did = %did,
@@ -3785,9 +3817,6 @@ impl WasmMlsClient {
                 );
                 continue;
             };
-            let devices = self
-                .verify_peer_device_keys_via_pds(session_token, did)
-                .await?;
             if !devices
                 .iter()
                 .any(|(_, key)| *key == epoch.attestation.transport_public_key)
@@ -3866,11 +3895,12 @@ impl WasmMlsClient {
             }
         };
 
-        let mut flushed = 0;
+        let mut prepared_writes: Vec<(&str, Vec<u8>, Value)> = Vec::with_capacity(items.len());
+        let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
             // A concurrent sync may have erased this item while recipient keys were fetched.
             if db.backend().archive_frame_covered(payload)? {
-                db.write_tx(|tx| tx.dequeue_labyrinth_item(item_id))?;
+                covered_item_ids.push(item_id.as_str());
                 continue;
             }
             let (batch_space, body) = chat_wire::build_space_apply_writes_for_queue_payload(
@@ -3884,21 +3914,83 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let (status, response) = self
-                .pds_post_json(session_token, APPLY_WRITES, body)
-                .await?;
-            let exists = status == 409
-                || (status == 400
-                    && serde_json::from_slice::<Value>(&response)
-                        .is_ok_and(|v| v["error"] == "RecordAlreadyExists"));
-            if !(200..300).contains(&status) && !exists {
-                return Err(MLSError::Internal(format!(
-                    "batch applyWrites returned HTTP {status}: {}",
-                    String::from_utf8_lossy(&response)
-                )));
+            let parsed_body: Value = serde_json::from_slice(&body)
+                .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+            let write_item = parsed_body
+                .get("writes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .cloned()
+                .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
+            prepared_writes.push((item_id.as_str(), body, write_item));
+        }
+        if !covered_item_ids.is_empty() {
+            db.write_tx(|tx| {
+                for item_id in &covered_item_ids {
+                    tx.dequeue_labyrinth_item(item_id)?;
+                }
+                Ok(())
+            })?;
+        }
+
+        const MAX_ITEMS_PER_APPLY_WRITES: usize = 25;
+        let mut flushed = 0u32;
+        for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
+            if chunk.len() > 1 {
+                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, w)| w).collect();
+                let combined_body = serde_json::to_vec(&json!({
+                    "space": space,
+                    "repo": self.account_did,
+                    "validate": false,
+                    "writes": combined_writes,
+                }))
+                .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let (status, _) = self
+                    .pds_post_json(session_token, APPLY_WRITES, combined_body)
+                    .await?;
+                if (200..300).contains(&status) {
+                    db.write_tx(|tx| {
+                        for (item_id, _, _) in chunk {
+                            tx.dequeue_labyrinth_item(item_id)?;
+                        }
+                        Ok(())
+                    })?;
+                    flushed = flushed.saturating_add(chunk.len() as u32);
+                    continue;
+                }
             }
-            db.write_tx(|tx| tx.dequeue_labyrinth_item(item_id))?;
-            flushed += 1;
+            // Single-item path or per-item fallback (e.g. partial 409 RecordAlreadyExists).
+            let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
+            let mut chunk_err = None;
+            for (item_id, single_body, _) in chunk {
+                let (status, response) = self
+                    .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
+                    .await?;
+                let exists = status == 409
+                    || (status == 400
+                        && serde_json::from_slice::<Value>(&response)
+                            .is_ok_and(|v| v["error"] == "RecordAlreadyExists"));
+                if !(200..300).contains(&status) && !exists {
+                    chunk_err = Some(MLSError::Internal(format!(
+                        "batch applyWrites returned HTTP {status}: {}",
+                        String::from_utf8_lossy(&response)
+                    )));
+                    break;
+                }
+                succeeded_ids.push(*item_id);
+                flushed = flushed.saturating_add(1);
+            }
+            if !succeeded_ids.is_empty() {
+                db.write_tx(|tx| {
+                    for item_id in &succeeded_ids {
+                        tx.dequeue_labyrinth_item(item_id)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if let Some(err) = chunk_err {
+                return Err(err);
+            }
         }
         Ok(flushed)
     }
@@ -3921,6 +4013,12 @@ impl WasmMlsClient {
                 .map(|db| WasmAccountDb::new(db.backend().clone())),
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
+            epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
+            last_read_states: RefCell::new(std::collections::HashMap::new()),
+            warm_send_auth: Rc::clone(&self.warm_send_auth),
+            warming_send_auth: Rc::clone(&self.warming_send_auth),
+            space_credential_cache: Rc::clone(&self.space_credential_cache),
+            pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
         }
     }
 }

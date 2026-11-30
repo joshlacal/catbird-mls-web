@@ -1,6 +1,7 @@
 //! Browser WASM `#[wasm_bindgen]` wrapper around unified `catbird_mls::client` + `WasmAccountDb` (`Spec §6.3`, `G2`, `D3`, `D4`, `I6`, `I8`, `I15`, `I16`).
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
@@ -61,6 +62,34 @@ pub(crate) fn uuid_v4(value: &str) -> Option<uuid::Uuid> {
 
 pub(crate) type PendingOtcInitiator = (String, labyrinth::otc::Initiator, u32, [u8; 32]);
 
+#[derive(Clone)]
+pub(crate) struct CachedEpochRoster {
+    pub(crate) leaves: Vec<(String, String)>,
+    pub(crate) member_dids: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WarmSendServiceAuth {
+    pub(crate) scope_key: String,
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) minted_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedSpaceCredential {
+    pub(crate) jwt: Zeroizing<String>,
+    pub(crate) key_bytes: Zeroizing<[u8; 32]>,
+    pub(crate) expires_at: u64,
+}
+
+pub(crate) type SpaceCredentialCacheKey = (String, String, bool);
+
+#[derive(Clone)]
+pub(crate) struct CachedPdsDeviceKeys {
+    pub(crate) pairs: Vec<(String, Vec<u8>)>,
+    pub(crate) verified_at_ms: i64,
+}
+
 /// Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
 #[wasm_bindgen]
 pub struct WasmMlsClient {
@@ -76,6 +105,14 @@ pub struct WasmMlsClient {
     pub(crate) db: Option<WasmAccountDb<Rc<SqliteConn>>>,
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
+    pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
+    pub(crate) last_read_states:
+        RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
+    pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
+    pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) space_credential_cache:
+        Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
+    pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
 }
 
 #[wasm_bindgen]
@@ -137,9 +174,15 @@ impl WasmMlsClient {
     fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
+        *self.warm_send_auth.borrow_mut() = None;
+        self.warming_send_auth.set(false);
+        self.space_credential_cache.borrow_mut().clear();
+        self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
+        self.epoch_roster_cache.borrow_mut().clear();
+        self.last_read_states.borrow_mut().clear();
         if let Some(db) = self.db.take() {
             let db_path = db.backend().db_path().to_owned();
             let _ = db.write_tx(|tx| tx.wipe_all_tables());
@@ -153,6 +196,14 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setAuthToken)]
     pub fn set_auth_token(&self, token: Option<String>) {
         let cleaned = token.filter(|s| !s.trim().is_empty());
+        let changed = *self.auth_token.borrow() != cleaned;
+        if changed || cleaned.is_none() {
+            *self.warm_send_auth.borrow_mut() = None;
+            self.space_credential_cache.borrow_mut().clear();
+        }
+        if cleaned.is_none() {
+            self.last_read_states.borrow_mut().clear();
+        }
         crate::sync_public_api_state(
             &self.home_ds_endpoint,
             &self.home_ds_did,
@@ -165,18 +216,35 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setPetrelAuth)]
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
+        if inner.is_none() {
+            self.last_read_states.borrow_mut().clear();
+        }
         *self.petrel_auth.borrow_mut() = inner;
     }
 
     /// Attach Petrel's direct DPoP-bound OAuth session by reference (without consuming the JS handle).
     #[wasm_bindgen(js_name = bindPetrelAuth)]
     pub fn bind_petrel_auth(&self, auth: &crate::wasm_auth::WasmAuthClient) {
+        let same = self
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        if !same {
+            *self.warm_send_auth.borrow_mut() = None;
+            self.space_credential_cache.borrow_mut().clear();
+        }
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
     #[wasm_bindgen(js_name = clearPetrelAuth)]
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
+        self.last_read_states.borrow_mut().clear();
     }
 
     #[wasm_bindgen(js_name = accountDid)]
@@ -423,9 +491,17 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = approveDevice)]
     pub async fn approve_device(&self, target_device_id: String) -> Result<(), JsValue> {
-        self.approve_device_impl(&target_device_id)
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        let res = self
+            .approve_device_impl(&target_device_id)
             .await
-            .map_err(mls_to_js_err)
+            .map_err(mls_to_js_err);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        res
     }
 
     #[wasm_bindgen(js_name = approveDeviceWithKey)]
@@ -435,13 +511,21 @@ impl WasmMlsClient {
         target_signature_public_key: &[u8],
         target_auth_generation: i64,
     ) -> Result<(), JsValue> {
-        self.approve_device_with_key_impl(
-            &target_device_id,
-            target_signature_public_key,
-            target_auth_generation,
-        )
-        .await
-        .map_err(mls_to_js_err)
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        let res = self
+            .approve_device_with_key_impl(
+                &target_device_id,
+                target_signature_public_key,
+                target_auth_generation,
+            )
+            .await
+            .map_err(mls_to_js_err);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
+        res
     }
 
     #[wasm_bindgen(js_name = listDevices)]
@@ -452,10 +536,16 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = revokeDevice)]
     pub async fn revoke_device(&self, target_device_id: String) -> Result<JsValue, JsValue> {
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         let report = self
             .revoke_device_impl(&target_device_id)
             .await
             .map_err(mls_to_js_err)?;
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         to_js_val(&report)
     }
 
@@ -496,6 +586,88 @@ impl WasmMlsClient {
             .list_conversations(before_updated_ms, limit as usize)
             .map_err(mls_to_js_err)?;
         to_js_val(&rows)
+    }
+
+    /// Batched sidebar projection returning plain structured-clone-ready objects (`f64` timestamps,
+    /// hex `group_id`, cached epoch member DIDs, group metadata, and latest message) in a single
+    /// WASM call instead of `1 + 3*N` boundary crossings and OpenMLS group deserializations.
+    #[wasm_bindgen(js_name = listConversationsDetailed)]
+    pub fn list_conversations_detailed(
+        &self,
+        before_updated_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DetailedConversationView {
+            conversation_id: String,
+            group_id_hex: String,
+            title: Option<String>,
+            unread_count: u32,
+            updated_at_ms: f64,
+            members: Vec<String>,
+            has_metadata: bool,
+            meta_title: Option<String>,
+            meta_description: Option<String>,
+            last_message_plaintext_json: Option<String>,
+            last_message_created_at_ms: Option<f64>,
+        }
+
+        let db = self.require_db()?;
+        let backend = db.backend();
+        let rows = backend
+            .list_conversations(before_updated_ms, limit as usize)
+            .map_err(mls_to_js_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut members = self
+                .cached_epoch_roster(&row.group_id, row.epoch)
+                .map(|r| r.member_dids)
+                .unwrap_or_default();
+            let meta = backend
+                .get_group_metadata(&row.conversation_id)
+                .ok()
+                .flatten();
+            let recent_msgs = backend
+                .list_messages(
+                    &row.conversation_id,
+                    None,
+                    if members.is_empty() { 50 } else { 1 },
+                )
+                .unwrap_or_default();
+            if members.is_empty() && !recent_msgs.is_empty() {
+                let mut seen = BTreeSet::new();
+                for msg in &recent_msgs {
+                    let sender = msg.sender_did.trim();
+                    if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                        members.push(sender.to_owned());
+                    }
+                }
+                if !self.account_did.is_empty() && seen.insert(self.account_did.clone()) {
+                    members.push(self.account_did.clone());
+                }
+            }
+            // `backend.list_messages` orders `seq DESC` (newest first); `.next()` selects the newest row
+            // even when `limit == 50` on group-less/restored conversations.
+            let last_msg = recent_msgs.into_iter().next();
+            let has_metadata = meta.is_some();
+            let meta_title = meta.as_ref().and_then(|m| m.title.clone());
+            let meta_description = meta.and_then(|m| m.description);
+            out.push(DetailedConversationView {
+                conversation_id: row.conversation_id,
+                group_id_hex: hex::encode(&row.group_id),
+                title: row.title,
+                unread_count: row.unread_count.max(0) as u32,
+                updated_at_ms: row.updated_at_ms as f64,
+                members,
+                has_metadata,
+                meta_title,
+                meta_description,
+                last_message_plaintext_json: last_msg.as_ref().map(|m| m.plaintext_json.clone()),
+                last_message_created_at_ms: last_msg.map(|m| m.created_at_ms as f64),
+            });
+        }
+        to_js_val(&out)
     }
 
     #[wasm_bindgen(js_name = listMessages)]
@@ -775,6 +947,48 @@ impl WasmMlsClient {
         self.sync_impl().await.map_err(mls_to_js_err)
     }
 
+    /// Fast active-conversation delta sync (`getEntries` + ack for `conversation_id` only),
+    /// falling back to full `sync()` only when `conversation_id` is not yet locally imported.
+    #[wasm_bindgen(js_name = syncConversation)]
+    pub async fn sync_conversation(&self, conversation_id: String) -> Result<u32, JsValue> {
+        self.sync_conversation_impl(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    /// Pre-warm a bounded 1-slot, single-use (`<40s` max age, never reused — `ENFORCE_JTI=true`
+    /// compliant) `getServiceAuth(lxm="blue.catbird.chat.sendMessage")` token so the next live
+    /// `sendMessage` executes in 1 WAN RTT instead of 2 WAN RTTs (`WP-4`).
+    #[wasm_bindgen(js_name = warmSendServiceAuth)]
+    pub async fn warm_send_service_auth(&self) -> Result<bool, JsValue> {
+        self.warm_send_service_auth_impl()
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    /// Consume a live `subscribeEvents` frame (`WP-1`): when `messageAvailableEvent` carries an
+    /// inline `#applicationEntry` (`<= 32 KiB`) at `local_synced_seq + 1`, verifies the outer
+    /// `CATBIRD-CHAT-MESSAGE\0` Ed25519 signature + `I13` sequencer receipt and decrypts/persists
+    /// in **0 HTTP RTTs** (falling back to `getEntries` on sequence gap or omitted entry).
+    #[wasm_bindgen(js_name = ingestLiveEvent)]
+    pub async fn ingest_live_event(&self, event_json: String) -> Result<JsValue, JsValue> {
+        let out = self
+            .ingest_live_event_impl(&event_json)
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&out)
+    }
+
+    /// Mint an account-scoped `blue.catbird.chat.getSubscriptionTicket` ticket for `subscribeEvents`.
+    #[wasm_bindgen(js_name = prepareSubscriptionTicket)]
+    pub async fn prepare_subscription_ticket(&self) -> Result<JsValue, JsValue> {
+        let out = self
+            .prepare_subscription_ticket_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&out)
+    }
+
     #[wasm_bindgen(js_name = acknowledgeEntriesUpTo)]
     pub async fn acknowledge_entries_up_to(
         &self,
@@ -839,7 +1053,6 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)?;
         to_js_val(&status)
     }
-
 
     #[wasm_bindgen(js_name = restoreWithRecoveryCodeLive)]
     pub async fn restore_with_recovery_code_live(&self, code: String) -> Result<JsValue, JsValue> {
@@ -1214,11 +1427,73 @@ impl WasmMlsClient {
 
     #[wasm_bindgen]
     pub fn close(&mut self) {
+        *self.warm_send_auth.borrow_mut() = None;
+        self.warming_send_auth.set(false);
+        self.space_credential_cache.borrow_mut().clear();
+        self.pds_device_key_cache.borrow_mut().clear();
+        self.epoch_roster_cache.borrow_mut().clear();
+        self.last_read_states.borrow_mut().clear();
         self.db = None;
     }
 }
 
 impl WasmMlsClient {
+    pub(crate) fn evict_epoch_roster_cache(&self, group_id: &[u8]) {
+        self.epoch_roster_cache
+            .borrow_mut()
+            .retain(|(gid, _), _| gid.as_slice() != group_id);
+    }
+
+    pub(crate) fn cached_epoch_roster(
+        &self,
+        group_id: &[u8],
+        epoch: i64,
+    ) -> Result<CachedEpochRoster, MLSError> {
+        let cache_key = (group_id.to_vec(), epoch);
+        if let Some(cached) = self.epoch_roster_cache.borrow().get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        let db = self.require_db_mls()?;
+        let provider = db.openmls_provider()?;
+        let Some(group) = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id))
+            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+        else {
+            return Ok(CachedEpochRoster {
+                leaves: Vec::new(),
+                member_dids: Vec::new(),
+            });
+        };
+        let is_active = group.is_active();
+        let actual_epoch = group.epoch().as_u64() as i64;
+        let mut leaves = Vec::new();
+        let mut seen_dids = BTreeSet::new();
+        let mut member_dids = Vec::new();
+        for member in group.members() {
+            if let Ok((did, dev)) =
+                catbird_mls::client::chat_wire::parse_scoped_credential_did_device(
+                    member.credential.serialized_content(),
+                )
+            {
+                if seen_dids.insert(did.clone()) {
+                    member_dids.push(did.clone());
+                }
+                leaves.push((did, dev));
+            }
+        }
+        let roster = CachedEpochRoster {
+            leaves: if is_active { leaves } else { Vec::new() },
+            member_dids,
+        };
+        if is_active && actual_epoch == epoch {
+            let mut cache = self.epoch_roster_cache.borrow_mut();
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(cache_key, roster.clone());
+        }
+        Ok(roster)
+    }
+
     #[doc(hidden)]
     pub fn open_with_db_path(
         account_did: String,
@@ -1264,6 +1539,12 @@ impl WasmMlsClient {
             db: Some(db),
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
         })
     }
 

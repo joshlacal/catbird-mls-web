@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "mls-ds/server/tests/fixtures/mls_chat_signing_domain_vectors.json",
-    "sourceRevision": "pending",
+    "sourceRevision": "f9440e0c9cab382102eda7860651a5885775a3f5",
     "sourceSha256": "1e5d54fcaa1dea4b3fb578884bf2fafe0d6aa97c92faef908fca5df94ea04729",
-    "sourceTree": "pending",
+    "sourceTree": "efa80a59603c5bc47e7fb237eb8bed3585a81ca2",
     "vectorCaseCount": 11,
     "vectorSet": "signed-mutation",
     "vectorSetCount": 25

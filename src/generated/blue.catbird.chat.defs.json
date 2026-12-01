@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceRevision": "pending",
+    "sourceRevision": "e1e2368f99d160113d915e387a86efbca26e31cf",
     "sourceSha256": "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927",
-    "sourceTree": "pending"
+    "sourceTree": "77a5dc728c00b5cced1999923538aec238bddccd"
   },
   "defs": {
     "accessEndedEvent": {

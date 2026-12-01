@@ -232,10 +232,11 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
-        if !same {
-            *self.warm_send_auth.borrow_mut() = None;
-            self.space_credential_cache.borrow_mut().clear();
+        if same {
+            return;
         }
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 

@@ -793,7 +793,11 @@ impl WasmMlsClient {
             .split('#')
             .next()
             .unwrap_or(&self.home_ds_did);
-        if let Some(auth) = self.petrel_auth.borrow().clone() {
+        // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
+        // the `Ref` alive across the awaits below, so a concurrent
+        // `bindPetrelAuth` would panic with "already borrowed".
+        let petrel_auth = self.petrel_auth.borrow().clone();
+        if let Some(auth) = petrel_auth {
             let audience = format!("{aud_clean}#{}", crate::wasm_auth::DELIVERY_SERVICE_ID);
             let tok = auth
                 .service_token(&self.account_did, &audience, nsid)
@@ -1168,7 +1172,11 @@ impl WasmMlsClient {
         path: &str,
         body: Vec<u8>,
     ) -> Result<(u16, Vec<u8>), MLSError> {
-        if let Some(auth) = self.petrel_auth.borrow().clone() {
+        // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
+        // the `Ref` alive across the awaits below, so a concurrent
+        // `bindPetrelAuth` would panic with "already borrowed".
+        let petrel_auth = self.petrel_auth.borrow().clone();
+        if let Some(auth) = petrel_auth {
             let (nsid, params) =
                 crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
             let resp = auth
@@ -1208,7 +1216,11 @@ impl WasmMlsClient {
         session_token: &str,
         path: &str,
     ) -> Result<(u16, Option<String>, Vec<u8>), MLSError> {
-        if let Some(auth) = self.petrel_auth.borrow().clone() {
+        // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
+        // the `Ref` alive across the awaits below, so a concurrent
+        // `bindPetrelAuth` would panic with "already borrowed".
+        let petrel_auth = self.petrel_auth.borrow().clone();
+        if let Some(auth) = petrel_auth {
             let (nsid, params) =
                 crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
             let resp = auth

@@ -566,7 +566,9 @@ impl WebArchiveGateway {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         if !has_auth {
-            if let Some(auth) = self.client.petrel_auth.borrow().clone() {
+            // Bind first so the `Ref` is dropped before the awaits below.
+            let petrel_auth = self.client.petrel_auth.borrow().clone();
+            if let Some(auth) = petrel_auth {
                 let http_method =
                     http::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
                 let (nsid, params) = crate::wasm_auth::split_xrpc_path(path)?;

@@ -111,6 +111,7 @@ pub struct WasmMlsClient {
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
+    pub(crate) local_state_was_reset: bool,
 }
 
 #[wasm_bindgen]
@@ -175,6 +176,14 @@ impl WasmMlsClient {
             JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
         })?;
         SqliteConn::delete_opfs_database(&db_path).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns `true` when opening this client detected and automatically wiped an unsupported
+    /// pre-cutover OPFS database (e.g. a pre-`2026-12-pq0010` / `0x004D` database), signaling
+    /// the host app to rotate browser device state and re-enroll cleanly.
+    #[wasm_bindgen(js_name = localStateWasReset)]
+    pub fn local_state_was_reset(&self) -> bool {
+        self.local_state_was_reset
     }
 
     fn require_db(&self) -> Result<&WasmAccountDb<Rc<SqliteConn>>, JsValue> {
@@ -1520,10 +1529,17 @@ impl WasmMlsClient {
         if device_id.trim().is_empty() {
             return Err(JsValue::from_str("device_id must not be empty"));
         }
-        let conn = Rc::new(
-            SqliteConn::open(db_path, &db_key_hex)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?,
-        );
+        let (conn, local_state_was_reset) =
+            SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if local_state_was_reset {
+            tracing::warn!(
+                account_did = %normalized_did,
+                generation = crate::protocol::CHAT_DATA_GENERATION,
+                "wiped unsupported pre-cutover OPFS chat database and initialized a fresh local database"
+            );
+        }
+        let conn = Rc::new(conn);
         let db = WasmAccountDb::new(conn);
         let ts = now_ms();
         db.write_tx(|tx| {
@@ -1556,6 +1572,7 @@ impl WasmMlsClient {
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            local_state_was_reset,
         })
     }
 

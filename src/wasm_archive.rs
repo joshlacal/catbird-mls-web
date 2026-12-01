@@ -4019,6 +4019,7 @@ impl WasmMlsClient {
             warming_send_auth: Rc::clone(&self.warming_send_auth),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
+            local_state_was_reset: self.local_state_was_reset,
         }
     }
 }

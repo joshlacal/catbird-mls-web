@@ -401,3 +401,100 @@ async fn pre_cutover_0x004d_opfs_db_triggers_unsupported_generation_and_reset_re
     drop(conn);
     SqliteConn::delete_opfs_database(&path).unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn wasm_mls_client_open_resets_legacy_0x004d_opfs_db_and_reports_local_state_was_reset() {
+    use catbird_mls_web::{
+        WasmMlsClient, CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, LOCAL_STATE_FORMAT_KEY,
+        LOCAL_STATE_FORMAT_VERSION,
+    };
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let db_path = format!("wasm-client-reset-{}.db", uuid::Uuid::new_v4());
+    let key = "ef".repeat(32);
+    let account_did = "did:plc:legacyreset000000000000001";
+    let device_id = "00000000-0000-4000-8000-00000000c001";
+    let home_ds_did = "did:web:ds.catbird.test";
+    let home_ds_endpoint = "https://ds.catbird.test";
+    let pds_endpoint = "https://pds.catbird.test";
+
+    // 1. Seed a legacy pre-cutover 0x004D OPFS database (format version 1, no chat_data_generation).
+    {
+        let conn = SqliteConn::open(&db_path, &key).unwrap();
+        conn.put(b"legacy-sentinel", b"0x004d-state").unwrap();
+        conn.exec_with_text_params(
+            "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, '1', 0)",
+            &[(1, LOCAL_STATE_FORMAT_KEY)],
+        )
+        .unwrap();
+        conn.exec_with_text_params(
+            "DELETE FROM account_meta WHERE key = ?1",
+            &[(1, CHAT_DATA_GENERATION_KEY)],
+        )
+        .unwrap();
+    }
+
+    // 2. WasmMlsClient::open_with_db_path_async automatically unlinks the old DB, initializes a
+    //    clean 2026-12-pq0010 DB, and reports local_state_was_reset() == true.
+    let mut client = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id.into(),
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key.clone(),
+        &db_path,
+    )
+    .await
+    .unwrap();
+    assert!(
+        client.local_state_was_reset(),
+        "reset open must report local_state_was_reset() == true"
+    );
+    client.close();
+
+    // 3. Verify the stale sentinel is gone and the fresh DB is stamped with 2026-12-pq0010 + v2.
+    {
+        let conn = SqliteConn::open(&db_path, &key).unwrap();
+        assert_eq!(conn.get(b"legacy-sentinel").unwrap(), None);
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, LOCAL_STATE_FORMAT_KEY)],
+                1,
+            )
+            .unwrap()[0][0]
+                .as_deref(),
+            Some(LOCAL_STATE_FORMAT_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, CHAT_DATA_GENERATION_KEY)],
+                1,
+            )
+            .unwrap()[0][0]
+                .as_deref(),
+            Some(CHAT_DATA_GENERATION)
+        );
+    }
+
+    // 4. Reopening the stamped DB succeeds with local_state_was_reset() == false.
+    let mut reopened = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id.into(),
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key,
+        &db_path,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !reopened.local_state_was_reset(),
+        "subsequent open on 2026-12-pq0010 DB must report local_state_was_reset() == false"
+    );
+    reopened.close();
+    SqliteConn::delete_opfs_database(&db_path).unwrap();
+}

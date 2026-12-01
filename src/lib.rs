@@ -26,6 +26,10 @@
 
 #![cfg(target_arch = "wasm32")]
 #![allow(dead_code, clippy::arc_with_non_send_sync, clippy::type_complexity)]
+// A `RefCell` guard held across `.await` panics ("already borrowed") when another
+// worker call re-enters while the future is suspended, which poisons the wasm instance.
+#![deny(clippy::await_holding_refcell_ref)]
+
 // This crate has no native implementation. Keeping the entire adapter behind
 // the target gate lets `cargo test --lib` provide a lightweight host smoke
 // check without compiling browser-only OPFS SQLite or native Opus support.

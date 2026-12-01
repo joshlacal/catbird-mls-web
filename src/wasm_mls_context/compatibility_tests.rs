@@ -89,7 +89,7 @@ async fn app_data_commit_resolves_and_stays_staged_until_explicit_merge() {
     // This receiver-compatibility fixture explicitly negotiates the draft
     // capability. Canonical production clients do not advertise AppData.
     let capabilities = Capabilities::new(
-        None,
+        Some(&[ProtocolVersion::Mls10]),
         Some(&[CIPHERSUITE]),
         Some(&[ExtensionType::RatchetTree, ExtensionType::AppDataDictionary]),
         Some(&[ProposalType::AppDataUpdate]),

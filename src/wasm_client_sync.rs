@@ -8645,8 +8645,9 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn welcome_uses_captured_time_across_leaf_expiry() {
+        use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
         use openmls_libcrux_crypto::Provider;
-        let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+        let suite = CIPHERSUITE;
         let now = now_ms() as u64 / 1000;
         let expiry = now + 3600;
         for operation_secs in [expiry - 1, expiry + 1] {
@@ -8665,6 +8666,7 @@ mod tests {
             let bob_key = signer(&bob);
             let config = MlsGroupCreateConfig::builder()
                 .ciphersuite(suite)
+                .capabilities(clean_leaf_capabilities())
                 .lifetime(Lifetime::init(now - 60, now + 86_400))
                 .use_ratchet_tree_extension(true)
                 .build();
@@ -8677,7 +8679,7 @@ mod tests {
             .unwrap();
             let package = KeyPackage::builder()
                 .key_package_lifetime(Lifetime::init(now - 60, expiry))
-                .leaf_node_capabilities(Capabilities::builder().ciphersuites(vec![suite]).build())
+                .leaf_node_capabilities(clean_leaf_capabilities())
                 .build(suite, &bob, &bob_key, credential(b"bob", &bob_key))
                 .unwrap();
             let (_, welcome, _) = group

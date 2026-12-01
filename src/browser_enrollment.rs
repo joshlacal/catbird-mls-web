@@ -118,7 +118,7 @@ pub async fn initialize_enrollment(
             "signaturePublicKey":{"$bytes":B64.encode(&public_key)},"expectedAuthGeneration":0,
             "capability":{
                 "protocolVersion":"1","mlsVersion":"1.0",
-                "cipherSuite":"MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519","credentialType":"basic",
+                "cipherSuite":crate::protocol::CIPHERSUITE_NAME,"credentialType":"basic",
                 "addByValue":"supported","updatePath":"supported","removeByValue":"supported",
                 "ratchetTreeGroupInfo":"supported","externalPubGroupInfo":"presentButExternalCommitsForbidden",
                 "applicationFrameProfile":"dagCborApplication1","controlProfile":"publicGroup1",

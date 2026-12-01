@@ -104,7 +104,7 @@ impl Drop for RestoreFetch {
 }
 
 const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
 
 type SpaceRecordKey = (String, String, String, String);
 

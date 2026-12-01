@@ -29,10 +29,8 @@ use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend};
 use catbird_mls::storage::{MutationJournalRow, OpenMlsKvProvider};
 use catbird_mls::MLSError;
 
+use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
 use crate::sqlite_conn::SqliteConn;
-
-pub(crate) const CIPHERSUITE: Ciphersuite =
-    Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 
 pub(crate) fn mls_to_js_err(err: MLSError) -> JsValue {
     JsValue::from_str(&err.to_string())
@@ -113,6 +111,7 @@ pub struct WasmMlsClient {
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
+    pub(crate) local_state_was_reset: bool,
 }
 
 #[wasm_bindgen]
@@ -163,6 +162,28 @@ impl WasmMlsClient {
             pds_endpoint,
             db_key_hex,
         )
+    }
+
+    /// Delete the closed per-account OPFS database (`catbird-mls/<did_hash>.db`) so the host app
+    /// can perform a clean-slate reset after detecting an unsupported pre-cutover generation
+    /// (for example, a pre-`2026-12-pq0010` / `0x004D` database).
+    #[wasm_bindgen(js_name = resetLocalDatabase)]
+    pub async fn reset_local_database(account_did: String) -> Result<(), JsValue> {
+        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
+        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
+        let db_path = format!("catbird-mls/{did_hash}.db");
+        SqliteConn::initialize_opfs().await.map_err(|e| {
+            JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
+        })?;
+        SqliteConn::delete_opfs_database(&db_path).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns `true` when opening this client detected and automatically wiped an unsupported
+    /// pre-cutover OPFS database (e.g. a pre-`2026-12-pq0010` / `0x004D` database), signaling
+    /// the host app to rotate browser device state and re-enroll cleanly.
+    #[wasm_bindgen(js_name = localStateWasReset)]
+    pub fn local_state_was_reset(&self) -> bool {
+        self.local_state_was_reset
     }
 
     fn require_db(&self) -> Result<&WasmAccountDb<Rc<SqliteConn>>, JsValue> {
@@ -297,10 +318,10 @@ impl WasmMlsClient {
         to_js_val(&status)
     }
 
-    /// Enroll this Web Worker device after enforcing `I15` Spaces gate, minting `X-Wing`
-    /// KeyPackages (`C33` >= 35d direct-request + <= 30d recovery), publishing `ADR-009`
-    /// `blue.catbird.chat.device` + `blue.catbird.chat.declaration` + `mls-ds` `enrollDevice`
-    /// outside `WasmAccountDb::write_tx` (`I6`), and initializing Labyrinth (`D4`).
+    /// Enroll this Web Worker device after enforcing `I15` Spaces gate, minting `0x0010`
+    /// (`MLKEM768-X25519` / `AES-128-GCM`) KeyPackages (`C33` >= 35d direct-request + <= 30d recovery),
+    /// publishing `ADR-009` `blue.catbird.chat.device` + `blue.catbird.chat.declaration` + `mls-ds`
+    /// `enrollDevice` outside `WasmAccountDb::write_tx` (`I6`), and initializing Labyrinth (`D4`).
     #[wasm_bindgen(js_name = enrollDevice)]
     pub async fn enroll_device(
         &self,
@@ -401,9 +422,7 @@ impl WasmMlsClient {
                     credential: BasicCredential::new(cred_identity.as_bytes().to_vec()).into(),
                     signature_key: signer.public().into(),
                 };
-                let caps = Capabilities::builder()
-                    .ciphersuites(vec![CIPHERSUITE])
-                    .build();
+                let caps = clean_leaf_capabilities();
                 let dr_bundle = KeyPackage::builder()
                     .leaf_node_capabilities(caps.clone())
                     .key_package_lifetime(dr_lifetime)
@@ -1510,10 +1529,17 @@ impl WasmMlsClient {
         if device_id.trim().is_empty() {
             return Err(JsValue::from_str("device_id must not be empty"));
         }
-        let conn = Rc::new(
-            SqliteConn::open(db_path, &db_key_hex)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?,
-        );
+        let (conn, local_state_was_reset) =
+            SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if local_state_was_reset {
+            tracing::warn!(
+                account_did = %normalized_did,
+                generation = crate::protocol::CHAT_DATA_GENERATION,
+                "wiped unsupported pre-cutover OPFS chat database and initialized a fresh local database"
+            );
+        }
+        let conn = Rc::new(conn);
         let db = WasmAccountDb::new(conn);
         let ts = now_ms();
         db.write_tx(|tx| {
@@ -1546,6 +1572,7 @@ impl WasmMlsClient {
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            local_state_was_reset,
         })
     }
 
@@ -1819,7 +1846,7 @@ pub fn verify_golden_manifest(manifest_raw: &str, entries_js: JsValue) -> Result
 }
 
 /// Cryptographically verify a `T7-GOLDEN-50` transcript JSON inside compiled WASM (`C5`),
-/// including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x004D`
+/// including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x0010`
 /// artifact decoding, and unified `WasmAccountDb<SqliteConn>` SQLite round-trip projection.
 #[wasm_bindgen(js_name = verifyGoldenTranscriptJson)]
 pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue> {

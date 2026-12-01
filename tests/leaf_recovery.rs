@@ -64,7 +64,7 @@ function openRecovery(cid, b, bound, kind, signedRequest) {
   const view = {$type: 'blue.catbird.chat.defs#leafRecoveryView', ...ids, recoveryKind: kind,
     status: 'open', requestedAt: b.signedAt, expiresAt: '2099-01-01T00:00:00.000Z',
     reservation: {...ids, requesterKeyId: b.keyId, requesterAuthGeneration: b.authGeneration,
-      keyPackageRef: kp.keyPackageRef, cipherSuite: 'MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519',
+      keyPackageRef: kp.keyPackageRef, cipherSuite: 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519',
       purpose: 'leafRecovery', status: 'active', expiresAt: '2099-01-01T00:00:00.000Z', keyPackage: kp},
     ...(signedRequest ? {signedRequest} : {})};
   (ds.recoveries[cid] ||= []).push(view);
@@ -317,6 +317,7 @@ export function welcomesJson(device) { return JSON.stringify(ds.welcomes[device]
 export function loseWelcomes(device) { ds.welcomes[device] = []; }
 export function welcomeAcks() { return JSON.stringify(ds.welcomeAcks); }
 export function ackedUpTo(cid, device) { return ds.acked[`${cid} ${device}`] || 0; }
+export function sleepMs(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 "#)]
 extern "C" {
     fn installDs(receipt: &js_sys::Function, repo_op: &js_sys::Function, did_doc: &str);
@@ -344,6 +345,7 @@ extern "C" {
     fn loseWelcomes(device: &str);
     fn welcomeAcks() -> String;
     fn ackedUpTo(cid: &str, device: &str) -> u32;
+    fn sleepMs(ms: u32) -> js_sys::Promise;
 }
 
 struct RestoreFetch;
@@ -357,7 +359,7 @@ type Db = WasmAccountDb<Rc<SqliteConn>>;
 
 const SEQUENCER: &str = "did:web:ds.catbird.test";
 const RECEIPT_KID: &str = "did:web:ds.catbird.test#mls-receipt-1";
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const ALICE2_DEVICE: &str = "00000000-0000-4000-8000-00000000a002";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
@@ -1320,6 +1322,16 @@ async fn group_creation_lost_response_replays_after_reopen() {
 
     alice.client.close();
     alice.client = open(&alice.did, alice.device).await;
+    // Retained transport loss backs off 1 s before replaying (`6d92b8f7`).
+    alice
+        .sync()
+        .await
+        .expect("sync inside backoff window skips quietly");
+    let deferred_calls: Vec<String> = serde_json::from_str(&createCallsJson()).unwrap();
+    assert_eq!(deferred_calls.len(), 1);
+    wasm_bindgen_futures::JsFuture::from(sleepMs(1_100))
+        .await
+        .unwrap();
     alice
         .sync()
         .await
@@ -1402,6 +1414,11 @@ async fn malicious_ds_signed_recovery_views_never_add_a_device() {
     let mut alice = Member::enrolled(&alice, ALICE_DEVICE).await;
     let _bob = Member::enrolled(&bob, BOB_DEVICE).await;
     create(&alice, cid, &bob).await;
+    // Retire the genesis creation ACK debt (`7929d2d8`) before snapshotting baseline state.
+    alice
+        .sync()
+        .await
+        .expect("baseline sync retires genesis ack before rogue recovery views");
     let alice2 = Device::new(&alice.did, ALICE2_DEVICE);
     let stranger = Device::new(&carol, CAROL_DEVICE);
     let genuine = alice2.request_recovery(cid, "add");

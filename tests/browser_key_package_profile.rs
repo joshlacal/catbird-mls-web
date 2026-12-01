@@ -56,8 +56,8 @@ async fn browser_key_package_leaf_matches_closed_service_profile() {
     );
     assert_eq!(
         capabilities.ciphersuites()[0],
-        openmls::prelude::Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519.into(),
-        "service requires the XWING ciphersuite"
+        catbird_mls_web::CIPHERSUITE.into(),
+        "service requires the 0x0010 PQ ciphersuite"
     );
     assert!(
         capabilities.extensions().is_empty(),

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 5a30dbef07ee5f75a0642073839c25349757dd4e
+          ref: 786edfa61e9b9565779301c20bb50d7beedc1e5b
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
@@ -48,19 +48,19 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: c1885b97e26b6309ed33a8de3481c8a88d983c9c
+          ref: e1feeec7ba04448f0ca50481f585ce1b71ff8250
           path: labyrinth
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 0e6e0af40d13d0e5961434b94b120fba45bb3251
+          ref: f91538565ddb99797fd869c0065c8b809372f0e7
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: 517014dc51bab44dc5e6db959269205ca1bf8612
+          ref: e1e2368f99d160113d915e387a86efbca26e31cf
           path: PetrelCatbird
           persist-credentials: false
       - name: Install Rust toolchain

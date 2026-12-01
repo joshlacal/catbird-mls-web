@@ -111,7 +111,7 @@ function openRecovery(b) {
   const view = {$type: 'blue.catbird.chat.defs#leafRecoveryView', ...ids,
     recoveryKind: 'add', status: 'open', requestedAt: b.signedAt, expiresAt: '2099-01-01T00:00:00.000Z',
     reservation: {...ids, requesterKeyId: b.keyId, requesterAuthGeneration: b.authGeneration,
-      keyPackageRef: kp.keyPackageRef, cipherSuite: 'MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519',
+      keyPackageRef: kp.keyPackageRef, cipherSuite: 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519',
       purpose: 'leafRecovery', status: 'active', expiresAt: '2099-01-01T00:00:00.000Z', keyPackage: kp}};
   (ds.recoveries[cid] ||= []).push(view);
   return view;
@@ -365,7 +365,7 @@ impl Drop for RestoreFetch {
 
 const SEQUENCER: &str = "did:web:ds.catbird.test";
 const CROSS_HOME_DS: &str = "did:web:home-b.catbird.test";
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
 const CAROL_DEVICE: &str = "00000000-0000-4000-8000-00000000c001";
@@ -3452,7 +3452,7 @@ async fn leaf_recovery_fulfills_only_a_verified_pending_acceptance() {
             "requesterDid": carol, "requesterDeviceId": CAROL_DEVICE,
             "requesterKeyId": carol_key_id, "requesterAuthGeneration": 1,
             "keyPackageRef": carol_package["keyPackageRef"],
-            "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+            "cipherSuite": catbird_mls_web::CIPHERSUITE_NAME,
             "purpose": "leafRecovery", "status": "active",
             "expiresAt": "2099-01-01T00:00:00.000Z", "keyPackage": carol_package,
         },

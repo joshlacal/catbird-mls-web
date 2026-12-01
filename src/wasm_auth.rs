@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use petrel::crypto::{DpopSigner, EcPublicJwk, WebCryptoDpopSigner};
-use petrel::identity::{DohResolver, IdentityOptions, IdentityResolver};
+use petrel::identity::{DohResolver, HandleStrategy, IdentityOptions, IdentityResolver};
 use petrel::net::{FetchTransport, SharedTransport};
 use petrel::oauth::{
     ClientAuth, DpopKeyStore, OAuthClient, OAuthConfig, OAuthError, OAuthIdentityAdapter,
@@ -395,7 +395,7 @@ impl WasmAuthClient {
         let transport: SharedTransport = Arc::new(FetchTransport);
         let dns = DohResolver::cloudflare(Arc::clone(&transport));
         let resolver =
-            IdentityResolver::new(Arc::clone(&transport), dns, IdentityOptions::default());
+            IdentityResolver::new(Arc::clone(&transport), dns, browser_identity_options());
         let client = OAuthClient::new(
             Arc::clone(&transport),
             Arc::new(OAuthIdentityAdapter::new(resolver)),
@@ -651,5 +651,19 @@ impl WasmAuthClient {
             }
         }
         serde_wasm_bindgen::to_value(&results).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+/// A browser can read a handle's `/.well-known/atproto-did` only when that host sends
+/// CORS headers, and many do not (e.g. `*.swan.place`), while DNS TXT is often absent.
+/// Ask the public AppView first and fall back to the direct lookups. The resolver still
+/// requires the DID document to claim the handle, so a wrong answer is refused.
+fn browser_identity_options() -> IdentityOptions {
+    IdentityOptions {
+        handle_strategy: HandleStrategy::Xrpc {
+            service: Url::parse("https://public.api.bsky.app").expect("fixed AppView URL"),
+            fallback_to_direct: true,
+        },
+        ..IdentityOptions::default()
     }
 }

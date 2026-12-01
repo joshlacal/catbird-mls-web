@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "mls-ds/server/tests/fixtures/mls_chat_control_fingerprint_source.json",
-    "sourceRevision": "fbe1e23f482486cb89d47feafc9e973d5f85b87d",
-    "sourceSha256": "f33406a5d99dba3b604da108c4df2e53d70531b9fa0be14b21e2db94ba07b311",
-    "sourceTree": "ff65049e163afa04b3cc990e1cd2c675c939f2ca",
+    "sourceRevision": "pending",
+    "sourceSha256": "5b143dda9bf9ee5e46820312f63da2afa453b5676ab8dc4118f511778c5d4bea",
+    "sourceTree": "pending",
     "vectorCaseCount": 13,
     "vectorSet": "signed-mutation",
     "vectorSetCount": 25
@@ -659,7 +659,7 @@
               "lifecycle": "active",
               "stateVersion": 79
             },
-            "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+            "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
             "conversationId": "11111111-1111-4111-9111-111111111111",
             "expiresAt": "2026-07-22T14:10:09.123Z",
             "keyPackage": {

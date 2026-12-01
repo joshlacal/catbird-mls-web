@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceRevision": "517014dc51bab44dc5e6db959269205ca1bf8612",
-    "sourceSha256": "fa061b47c7591e9b2c36748e30000a995855382bc63e9c2f22e3ac5a0b9fd2c0",
-    "sourceTree": "78226279e0b0bafba4af1253cd3fc6377be873a6"
+    "sourceRevision": "pending",
+    "sourceSha256": "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927",
+    "sourceTree": "pending"
   },
   "defs": {
     "accessEndedEvent": {
@@ -907,7 +907,7 @@
     },
     "cipherSuite": {
       "enum": [
-        "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+        "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
       ],
       "type": "string"
     },
@@ -1770,7 +1770,7 @@
       "type": "object"
     },
     "deviceCapability": {
-      "description": "Protocol v1 exact capability profile: suite 0x004D, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.",
+      "description": "Protocol v1 exact capability profile: suite 0x0010, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.",
       "properties": {
         "addByValue": {
           "const": "supported",

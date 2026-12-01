@@ -307,3 +307,97 @@ async fn space_uri_rewrite_covers_send_journals_and_staged_openings() {
     let conn = SqliteConn::open(&path, &key).unwrap();
     expect(&conn);
 }
+
+#[wasm_bindgen_test]
+async fn pre_cutover_0x004d_opfs_db_triggers_unsupported_generation_and_reset_recovers_cleanly() {
+    use catbird_mls_web::{
+        CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, LOCAL_STATE_FORMAT_KEY,
+        LOCAL_STATE_FORMAT_VERSION,
+    };
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("generation-reset-{}.db", uuid::Uuid::new_v4());
+    let key = "de".repeat(32);
+
+    // 1. Fresh DB opens cleanly and stamps the 2026-12-pq0010 generation + format version 2.
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, LOCAL_STATE_FORMAT_KEY)],
+                1,
+            )
+            .unwrap()[0][0]
+                .as_deref(),
+            Some(LOCAL_STATE_FORMAT_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, CHAT_DATA_GENERATION_KEY)],
+                1,
+            )
+            .unwrap()[0][0]
+                .as_deref(),
+            Some(CHAT_DATA_GENERATION)
+        );
+        conn.put(b"sentinel", b"pq0010-fresh").unwrap();
+    }
+
+    // 2. Reopening a stamped 2026-12-pq0010 DB succeeds without reset.
+    {
+        let (conn, was_reset) = SqliteConn::open_or_reset_unsupported(&path, &key).unwrap();
+        assert!(!was_reset);
+        assert_eq!(
+            conn.get(b"sentinel").unwrap().as_deref(),
+            Some(b"pq0010-fresh".as_slice())
+        );
+
+        // Simulate a pre-cutover 0x004D DB: format version 1, no chat_data_generation stamp.
+        conn.exec_with_text_params(
+            "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, '1', 0)",
+            &[(1, LOCAL_STATE_FORMAT_KEY)],
+        )
+        .unwrap();
+        conn.exec_with_text_params(
+            "DELETE FROM account_meta WHERE key = ?1",
+            &[(1, CHAT_DATA_GENERATION_KEY)],
+        )
+        .unwrap();
+    }
+
+    // 3. Plain SqliteConn::open rejects the pre-cutover DB with UnsupportedDataGeneration.
+    match SqliteConn::open(&path, &key) {
+        Err(WasmSqliteError::UnsupportedDataGeneration(err)) => {
+            assert_eq!(err.found_format, 1);
+            assert_eq!(err.required_format, LOCAL_STATE_FORMAT_VERSION);
+            assert_eq!(err.found_generation, None);
+            assert_eq!(err.required_generation, CHAT_DATA_GENERATION);
+        }
+        Ok(_) => panic!("expected UnsupportedDataGeneration, got Ok"),
+        Err(other) => panic!("expected UnsupportedDataGeneration, got {other:?}"),
+    }
+
+    // 4. open_or_reset_unsupported unlinks the stale OPFS DB and creates a clean 2026-12-pq0010 DB.
+    {
+        let (conn, was_reset) = SqliteConn::open_or_reset_unsupported(&path, &key).unwrap();
+        assert!(was_reset);
+        assert_eq!(conn.get(b"sentinel").unwrap(), None);
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, CHAT_DATA_GENERATION_KEY)],
+                1,
+            )
+            .unwrap()[0][0]
+                .as_deref(),
+            Some(CHAT_DATA_GENERATION)
+        );
+    }
+
+    // 5. Subsequent open succeeds cleanly.
+    let conn = SqliteConn::open(&path, &key).unwrap();
+    drop(conn);
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}

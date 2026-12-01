@@ -51,7 +51,8 @@ use crate::wasm_archive_policy;
 use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREATION_RESIGNED};
 use crate::wasm_client_sync::{apply_verified_roster_effects, store_roster};
 
-use crate::wasm_client::{now_ms, now_secs, WasmMlsClient, CIPHERSUITE};
+use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE, CIPHERSUITE_NAME};
+use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
 
 pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
     if let Ok(value) = serde_json::from_str::<Value>(input) {
@@ -470,13 +471,7 @@ impl WasmMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: pub_key.into(),
             };
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
+            let caps = clean_leaf_capabilities();
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(2);
             for _ in 0..2 {
                 let kp_bundle = KeyPackage::builder()
@@ -522,7 +517,7 @@ impl WasmMlsClient {
             "capability": {
                 "protocolVersion": "1",
                 "mlsVersion": "1.0",
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": CIPHERSUITE_NAME,
                 "credentialType": "basic",
                 "addByValue": "supported",
                 "updatePath": "supported",
@@ -930,13 +925,7 @@ impl WasmMlsClient {
                 .into(),
                 signature_key: signer.public().into(),
             };
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
+            let caps = clean_leaf_capabilities();
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(clamped as usize);
             for _ in 0..clamped {
                 let bundle = KeyPackage::builder()
@@ -1128,13 +1117,7 @@ impl WasmMlsClient {
                 signer
                     .store(provider.storage())
                     .map_err(|e| MLSError::Internal(format!("store signer: {e:?}")))?;
-                let caps = Capabilities::new(
-                    Some(&[ProtocolVersion::Mls10]),
-                    Some(&[CIPHERSUITE]),
-                    Some(&[]),
-                    Some(&[]),
-                    Some(&[CredentialType::Basic]),
-                );
+                let caps = clean_leaf_capabilities();
                 let create_cfg = MlsGroupCreateConfig::builder()
                     .ciphersuite(CIPHERSUITE)
                     .capabilities(caps)
@@ -1162,7 +1145,7 @@ impl WasmMlsClient {
                         signature_key: signer.public().into(),
                     },
                 )
-                .map_err(|e| MLSError::Cryptography(format!("create X-Wing group: {e:?}")))?;
+                .map_err(|e| MLSError::Cryptography(format!("create PQ 0x0010 group: {e:?}")))?;
 
                 let ggi = group
                     .export_group_info(provider.crypto(), &signer, true)

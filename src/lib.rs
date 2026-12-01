@@ -24,126 +24,178 @@
 //! Handle (SAH) pool VFS for synchronous SQLite I/O. This VFS is only available
 //! inside Web Workers.
 
-#![cfg(target_arch = "wasm32")]
 #![allow(dead_code, clippy::arc_with_non_send_sync, clippy::type_complexity)]
 // A `RefCell` guard held across `.await` panics ("already borrowed") when another
 // worker call re-enters while the future is suspended, which poisons the wasm instance.
 #![deny(clippy::await_holding_refcell_ref)]
 
-// This crate has no native implementation. Keeping the entire adapter behind
-// the target gate lets `cargo test --lib` provide a lightweight host smoke
-// check without compiling browser-only OPFS SQLite or native Opus support.
+// Target-independent protocol constants (`0x0010`), clean-leaf capabilities,
+// and local storage generation-stamp validation compile on both native host
+// (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and
+// `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
+// behind `#[cfg(target_arch = "wasm32")]`.
+pub mod protocol;
 
-#[cfg(feature = "legacy-orchestrator")]
+pub use protocol::{
+    clean_leaf_capabilities, validate_local_state_generation, LocalStateOpenAction,
+    UnsupportedDataGenerationError, CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, CIPHERSUITE,
+    CIPHERSUITE_ID, CIPHERSUITE_NAME, LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION,
+};
+
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod api_client;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod browser_enrollment;
+#[cfg(target_arch = "wasm32")]
 mod browser_exports;
+#[cfg(target_arch = "wasm32")]
 mod browser_session;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod browser_subscription;
+#[cfg(target_arch = "wasm32")]
 mod browser_transport;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod credentials;
+#[cfg(target_arch = "wasm32")]
 pub mod mls_storage;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod request_runtime;
+#[cfg(target_arch = "wasm32")]
 pub mod sqlite_conn;
+#[cfg(target_arch = "wasm32")]
 mod strict_projection;
+#[cfg(target_arch = "wasm32")]
 mod wasm_archive;
+#[cfg(target_arch = "wasm32")]
 mod wasm_archive_policy;
+#[cfg(target_arch = "wasm32")]
 mod wasm_archive_space;
+#[cfg(target_arch = "wasm32")]
 pub mod wasm_auth;
+#[cfg(target_arch = "wasm32")]
 pub mod wasm_client;
+#[cfg(target_arch = "wasm32")]
 mod wasm_client_c33;
+#[cfg(target_arch = "wasm32")]
 mod wasm_client_group_creation;
+#[cfg(target_arch = "wasm32")]
 mod wasm_client_mutations;
+#[cfg(target_arch = "wasm32")]
 mod wasm_client_sync;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod wasm_mls_context;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod websocket;
 
+#[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use std::rc::Rc;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use std::sync::Arc;
 
+#[cfg(target_arch = "wasm32")]
 use js_sys::Array;
+#[cfg(target_arch = "wasm32")]
 use serde::{Deserialize, Serialize};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use api_client::WasmApiClient;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use base64::engine::general_purpose::STANDARD as B64;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use base64::Engine as _;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use catbird_mls::blob_crypto::{decrypt_blob, encrypt_blob};
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use catbird_mls::orchestrator::credentials::CredentialStore;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use catbird_mls::orchestrator::storage::MLSStorageBackend;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use credentials::SqliteCredentialStore;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use mls_storage::WasmStorageBackend;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 use wasm_mls_context::WasmMLSContext;
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 const MAX_CONVERSATION_PAGES: usize = 100;
+#[cfg(target_arch = "wasm32")]
 const MAX_CONVERSATION_ITEMS: usize = 10_000;
+#[cfg(target_arch = "wasm32")]
 const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#catbird_mls";
 
 // ---------------------------------------------------------------------------
 // Re-exports
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use api_client::WasmApiClient as WasmApiClientExport;
+#[cfg(target_arch = "wasm32")]
 pub use browser_transport::{
     catbird_mls_clear_signer_bridge, catbird_mls_has_signer_bridge,
     catbird_mls_prepare_signed_request, catbird_mls_prepare_unsigned_request,
     catbird_mls_set_signer_bridge,
 };
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use credentials::SqliteCredentialStore as SqliteCredentialStoreExport;
+#[cfg(target_arch = "wasm32")]
 pub use mls_storage::WasmSqliteStorage;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use mls_storage::WasmStorageBackend as WasmStorageBackendExport;
+#[cfg(target_arch = "wasm32")]
 pub use sqlite_conn::{SqliteConn, WasmSqliteError};
+#[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
+#[cfg(target_arch = "wasm32")]
 pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use wasm_mls_context::WasmMLSContext as WasmMLSContextExport;
 
 // ---------------------------------------------------------------------------
 // Panic hook
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 pub fn init() {
     console_error_panic_hook::set_once();
 }
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_ping() -> String {
     "catbird-mls-web ready".to_string()
+}
+
+/// Active Catbird Chat local storage data generation stamp (`2026-12-pq0010`).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn catbird_mls_chat_data_generation() -> String {
+    CHAT_DATA_GENERATION.to_string()
+}
+
+/// Active Catbird Chat MLS cipher suite name (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn catbird_mls_ciphersuite_name() -> String {
+    CIPHERSUITE_NAME.to_string()
 }
 
 // ---------------------------------------------------------------------------
 // Error helper macro + Public ATProto helper state
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "wasm32")]
 macro_rules! js_err {
     ($($arg:tt)*) => {
         JsValue::from_str(&format!($($arg)*))
     };
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Default)]
 struct PublicApiState {
     base_url: String,
@@ -151,6 +203,7 @@ struct PublicApiState {
     auth_token: Option<String>,
 }
 
+#[cfg(target_arch = "wasm32")]
 thread_local! {
     static PUBLIC_API_STATE: RefCell<PublicApiState> = RefCell::new(PublicApiState {
         base_url: String::new(),
@@ -159,6 +212,7 @@ thread_local! {
     });
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_token: Option<&str>) {
     PUBLIC_API_STATE.with(|cell| {
         let mut s = cell.borrow_mut();
@@ -175,7 +229,7 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
     });
 }
 
-#[cfg(not(feature = "legacy-orchestrator"))]
+#[cfg(all(target_arch = "wasm32", not(feature = "legacy-orchestrator")))]
 #[wasm_bindgen]
 pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> {
     crate::browser_session::advance();
@@ -185,7 +239,7 @@ pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> 
     Ok(())
 }
 
-#[cfg(not(feature = "legacy-orchestrator"))]
+#[cfg(all(target_arch = "wasm32", not(feature = "legacy-orchestrator")))]
 #[wasm_bindgen]
 pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
     crate::browser_session::advance();
@@ -195,6 +249,7 @@ pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileView {
@@ -204,6 +259,7 @@ pub struct ProfileView {
     pub avatar: Option<String>,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
@@ -213,6 +269,7 @@ pub struct SearchResult {
     pub avatar: Option<String>,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptInStatusResult {
@@ -220,14 +277,17 @@ pub struct OptInStatusResult {
     pub opted_in: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(value).map_err(|e| js_err!("Serialization failed: {}", e))
 }
 
+#[cfg(target_arch = "wasm32")]
 fn array_to_strings(arr: &Array) -> Vec<String> {
     arr.iter().filter_map(|v| v.as_string()).collect()
 }
 
+#[cfg(target_arch = "wasm32")]
 fn proxy_client(proxy_did: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Ok(value) = reqwest::header::HeaderValue::from_str(proxy_did) {
@@ -239,6 +299,7 @@ fn proxy_client(proxy_did: &str) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+#[cfg(target_arch = "wasm32")]
 fn public_api_credentials() -> Result<(String, String, String), JsValue> {
     if let Some((base_url, token, proxy_did)) = PUBLIC_API_STATE.with(|cell| {
         let s = cell.borrow();
@@ -258,6 +319,7 @@ fn public_api_credentials() -> Result<(String, String, String), JsValue> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn public_api_auth_token() -> Option<String> {
     public_api_credentials()
         .ok()
@@ -265,7 +327,7 @@ pub(crate) fn public_api_auth_token() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod legacy_orchestrator_shim {
     use super::*;
 
@@ -2387,9 +2449,9 @@ mod legacy_orchestrator_shim {
     }
 }
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use legacy_orchestrator_shim::*;
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 #[allow(unused_imports)]
 pub(crate) use legacy_orchestrator_shim::{
     canonical_uuid_string, conversation_is_group, decode_group_coordinate, decode_group_id,
@@ -2403,6 +2465,7 @@ pub(crate) use legacy_orchestrator_shim::{
 // Profile commands
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "wasm32")]
 pub fn catbird_mls_get_profiles(
     dids: Array,
 ) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
@@ -2464,6 +2527,7 @@ pub fn catbird_mls_get_profiles(
     })
 }
 
+#[cfg(target_arch = "wasm32")]
 pub fn catbird_mls_search_users(
     query: String,
 ) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
@@ -2512,6 +2576,7 @@ pub fn catbird_mls_search_users(
     })
 }
 
+#[cfg(target_arch = "wasm32")]
 pub fn catbird_mls_check_opt_in_status(
     dids: Array,
 ) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
@@ -2571,7 +2636,7 @@ pub fn catbird_mls_check_opt_in_status(
 // Deferred recovery — first-responder bootstrap for ResetPending convos
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod legacy_background_and_field_crypto {
     use super::*;
 
@@ -3346,5 +3411,5 @@ mod legacy_background_and_field_crypto {
     }
 }
 
-#[cfg(feature = "legacy-orchestrator")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use legacy_background_and_field_crypto::*;

@@ -27,6 +27,9 @@ pub enum WasmSqliteError {
 
     #[error("Null pointer from SQLite")]
     NullPointer,
+
+    #[error("{0}")]
+    UnsupportedDataGeneration(#[from] crate::protocol::UnsupportedDataGenerationError),
 }
 
 impl From<serde_json::Error> for WasmSqliteError {
@@ -584,11 +587,133 @@ impl SqliteConn {
         conn.exec_raw(&init_pragmas)?;
         // Force key validation now, before callers can reserve remote work.
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
-        // Ensure the unified 15-table schema (`Spec §6.1`).
-        conn.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+        // Ensure the unified 15-table schema (`Spec §6.1`) and enforce the
+        // `LOCAL_STATE_FORMAT_VERSION` + `CHAT_DATA_GENERATION` cutover gate.
+        conn.enforce_local_state_generation_on_open()?;
         conn.rewrite_legacy_space_uris_on_open()?;
 
         Ok(conn)
+    }
+
+    /// Open `db_path`, or if it belongs to an unsupported pre-cutover generation
+    /// (e.g. a `0x004D` database), unlink it from OPFS and open a clean database
+    /// stamped with [`crate::protocol::CHAT_DATA_GENERATION`].
+    ///
+    /// Returns `(conn, was_reset)`.
+    pub fn open_or_reset_unsupported(
+        db_path: &str,
+        key: &str,
+    ) -> Result<(Self, bool), WasmSqliteError> {
+        match Self::open(db_path, key) {
+            Ok(conn) => Ok((conn, false)),
+            Err(WasmSqliteError::UnsupportedDataGeneration(_)) => {
+                Self::delete_opfs_database(db_path)?;
+                Ok((Self::open(db_path, key)?, true))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn count_user_tables(&self) -> Result<usize, WasmSqliteError> {
+        let rows = self.query_text(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            &[],
+            1,
+        )?;
+        let count = rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|cell| cell.as_deref())
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    fn count_unified_schema_tables(&self) -> Result<usize, WasmSqliteError> {
+        let mut count = 0usize;
+        for table in crate::protocol::UNIFIED_SCHEMA_TABLES {
+            if self.exists(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                &[(1, table)],
+            )? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn read_account_meta_raw(&self, key: &str) -> Result<Option<String>, WasmSqliteError> {
+        let rows = self.query_text(
+            "SELECT value_json FROM account_meta WHERE key = ?1",
+            &[(1, key)],
+            1,
+        )?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|mut row| row.pop().flatten()))
+    }
+
+    fn stamp_local_state_generation(&self) -> Result<(), WasmSqliteError> {
+        let version = crate::protocol::LOCAL_STATE_FORMAT_VERSION.to_string();
+        self.exec_with_text_params(
+            "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, ?2, 0)",
+            &[
+                (1, crate::protocol::LOCAL_STATE_FORMAT_KEY),
+                (2, version.as_str()),
+            ],
+        )?;
+        self.exec_with_text_params(
+            "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, ?2, 0)",
+            &[
+                (1, crate::protocol::CHAT_DATA_GENERATION_KEY),
+                (2, crate::protocol::CHAT_DATA_GENERATION),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn enforce_local_state_generation_on_open(&self) -> Result<(), WasmSqliteError> {
+        let existing_user_tables = self.count_user_tables()?;
+        let existing_unified_tables = self.count_unified_schema_tables()?;
+        let (stored_format, stored_generation) =
+            if existing_unified_tables == crate::protocol::UNIFIED_SCHEMA_TABLE_COUNT {
+                (
+                    self.read_account_meta_raw(crate::protocol::LOCAL_STATE_FORMAT_KEY)?,
+                    self.read_account_meta_raw(crate::protocol::CHAT_DATA_GENERATION_KEY)?,
+                )
+            } else {
+                (None, None)
+            };
+
+        match crate::protocol::validate_local_state_generation(
+            existing_user_tables,
+            existing_unified_tables,
+            stored_format.as_deref(),
+            stored_generation.as_deref(),
+        )? {
+            crate::protocol::LocalStateOpenAction::InitializeAndStamp => {
+                self.transaction(|| -> Result<(), WasmSqliteError> {
+                    self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+                    self.stamp_local_state_generation()?;
+                    let verified_format =
+                        self.read_account_meta_raw(crate::protocol::LOCAL_STATE_FORMAT_KEY)?;
+                    let verified_generation =
+                        self.read_account_meta_raw(crate::protocol::CHAT_DATA_GENERATION_KEY)?;
+                    crate::protocol::validate_local_state_generation(
+                        crate::protocol::UNIFIED_SCHEMA_TABLE_COUNT,
+                        crate::protocol::UNIFIED_SCHEMA_TABLE_COUNT,
+                        verified_format.as_deref(),
+                        verified_generation.as_deref(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            crate::protocol::LocalStateOpenAction::OpenExisting => {
+                self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs the one-time stored Space URI rewrite ([`Self::rewrite_legacy_space_uris`]) when the
@@ -646,6 +771,7 @@ impl SqliteConn {
         let _ = conn.exec_raw(&init_pragmas);
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
         conn.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+        conn.stamp_local_state_generation()?;
         Ok(conn)
     }
 

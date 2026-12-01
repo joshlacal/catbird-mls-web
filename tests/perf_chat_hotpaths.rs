@@ -29,7 +29,7 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
 const ALICE_DEVICE: &str = "11111111-1111-4111-8111-111111111111";
 const BOB_DEVICE: &str = "22222222-2222-4222-8222-222222222222";
 

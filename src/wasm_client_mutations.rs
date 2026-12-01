@@ -45,9 +45,10 @@ use catbird_mls::storage::{
     ConversationRow, GroupMetadataRow, KvWriteOverlay, MessageRow, OpenMlsKvProvider,
     OpenMlsKvStorage,
 };
-use catbird_mls::MLSError;
+use catbird_mls::{ConversationSyncFailure, MLSError};
 
 use crate::wasm_archive_policy;
+use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREATION_RESIGNED};
 use crate::wasm_client_sync::{apply_verified_roster_effects, store_roster};
 
 use crate::wasm_client::{now_ms, now_secs, WasmMlsClient, CIPHERSUITE};
@@ -83,7 +84,7 @@ fn uuid_v4(raw: &str, field: &str) -> Result<uuid::Uuid, MLSError> {
         .ok_or_else(|| MLSError::invalid_input(format!("{field} must be a UUIDv4")))
 }
 /// Encrypted `account_meta` journal and global operation-id index for exact creation replay.
-fn group_creation_key(operation_id: &str) -> String {
+pub(crate) fn group_creation_key(operation_id: &str) -> String {
     format!("group_creation:{operation_id}")
 }
 
@@ -149,7 +150,7 @@ fn put_group_creation(
     Ok(true)
 }
 
-fn remove_group_creation_operation(
+pub(crate) fn remove_group_creation_operation(
     tx: &impl WasmSqlBackend,
     operation_id: &str,
 ) -> Result<(), MLSError> {
@@ -302,6 +303,15 @@ pub(crate) fn conversation_close_key(conversation_id: &str) -> String {
 /// Whether `mls-ds` refused a POST for good: a semantic 4xx (e.g. `StaleCoordinates`) in a
 /// `ds_post_json` failure ("POST <nsid> returned HTTP <status>: <body>"). A lost answer, a 5xx,
 /// a transient refusal (`408`, `425`, `429`, `CapacityUnavailable`) or an unverifiable 2xx is not.
+/// `400 KeyPackageInventoryLimitReached`: the device's server-side inventory is already full,
+/// so a replenishment is a no-op success, never a failure to retry.
+pub(crate) fn is_inventory_full(error: &MLSError) -> bool {
+    matches!(
+        crate::wasm_client_group_creation::http_refusal(error),
+        Some((400, Some(code))) if code == "KeyPackageInventoryLimitReached"
+    )
+}
+
 pub(crate) fn is_terminal_refusal(error: &MLSError) -> bool {
     let MLSError::Internal(message) = error else {
         return false;
@@ -980,7 +990,7 @@ impl WasmMlsClient {
                 "signaturePublicKey": { "$bytes": STANDARD.encode(pub_key) },
                 "signedAt": chat_wire::now_rfc3339_millis(),
             });
-            let _ = self
+            match self
                 .submit_signed_chat_op(
                     &session_token,
                     &canonical_dev_id,
@@ -989,7 +999,13 @@ impl WasmMlsClient {
                     &body,
                     &signer,
                 )
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                // The service already holds this device's full inventory: nothing to add.
+                Err(error) if is_inventory_full(&error) => return Ok(0),
+                Err(error) => return Err(error),
+            }
         }
         Ok(clamped)
     }
@@ -1292,8 +1308,28 @@ impl WasmMlsClient {
             .ok_or_else(|| MLSError::Internal("group creation journal disappeared".into()))
     }
 
-    /// Replay one exact creation and atomically adopt the journaled genesis state.
+    /// Replay one exact creation and atomically adopt the journaled genesis state. An envelope
+    /// that aged out is re-signed by the settle step and submitted once more right away.
     async fn resume_pending_group_creation(
+        &self,
+        session_token: &str,
+        conversation_id: &str,
+    ) -> Result<Option<ConversationRow>, MLSError> {
+        match self
+            .resume_pending_group_creation_attempt(session_token, conversation_id)
+            .await
+        {
+            Err(MLSError::GroupCreationPending {
+                last_error_code, ..
+            }) if last_error_code == GROUP_CREATION_RESIGNED => {
+                self.resume_pending_group_creation_attempt(session_token, conversation_id)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    async fn resume_pending_group_creation_attempt(
         &self,
         session_token: &str,
         conversation_id: &str,
@@ -1314,6 +1350,10 @@ impl WasmMlsClient {
             return Err(MLSError::InvalidState(
                 "unsupported or mismatched group creation journal".into(),
             ));
+        }
+        // Inside its backoff window a retained creation answers without touching the network.
+        if pending.retry_is_deferred_at(now_ms()) {
+            return Err(pending_group_creation_error(&pending));
         }
         let attempt = pending.attempts.last().ok_or_else(|| {
             MLSError::InvalidState("group creation journal has no attempts".into())
@@ -1352,15 +1392,17 @@ impl WasmMlsClient {
         {
             Ok(answer) => answer,
             Err(error) => {
-                if is_terminal_refusal(&error) {
-                    db.write_tx(|tx| {
-                        if tx.get_account_meta(&key)?.as_deref() == Some(raw.as_str()) {
-                            remove_group_creation_operation(tx, &journal_id)?;
-                        }
-                        Ok(())
-                    })?;
-                }
-                return Err(error);
+                // Not "any terminal 4xx deletes": an aged-out envelope is re-signed, exists
+                // evidence is kept, and everything retained backs off (`chat_wire` policy).
+                return Err(self
+                    .settle_refused_group_creation(
+                        session_token,
+                        &raw,
+                        pending,
+                        &verified_body,
+                        error,
+                    )
+                    .await);
             }
         };
         let server_seq = answer["result"]["entry"]["seq"]
@@ -1449,9 +1491,14 @@ impl WasmMlsClient {
     }
 
     /// Complete every indexed creation before inventory can request leaf recovery for it.
+    ///
+    /// Each creation is isolated: one that is retained (backing off) is skipped quietly, and any
+    /// other failure, including an abandoned creation (`GroupCreationRejected`, reported once),
+    /// joins `failures` while the rest of sync still runs.
     pub(crate) async fn complete_pending_group_creations(
         &self,
         session_token: &str,
+        failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<u32, MLSError> {
         let db = self.require_db_mls()?;
         let operation_ids = group_creation_operation_ids(db.backend())?;
@@ -1462,14 +1509,39 @@ impl WasmMlsClient {
                 db.write_tx(|tx| remove_group_creation_operation(tx, &operation_id))?;
                 continue;
             };
-            let pending: chat_wire::PendingGroupCreation = serde_json::from_str(&raw)
-                .map_err(|e| MLSError::Internal(format!("parse group creation journal: {e}")))?;
-            if self
-                .resume_pending_group_creation(session_token, &pending.conversation_id)
-                .await?
-                .is_some()
+            let conversation_id =
+                match serde_json::from_str::<chat_wire::PendingGroupCreation>(&raw) {
+                    Ok(pending) => pending.conversation_id,
+                    Err(e) => {
+                        failures.push(ConversationSyncFailure {
+                            conversation_id: operation_id,
+                            error: Box::new(MLSError::Internal(format!(
+                                "parse group creation journal: {e}"
+                            ))),
+                        });
+                        continue;
+                    }
+                };
+            match self
+                .resume_pending_group_creation(session_token, &conversation_id)
+                .await
             {
-                completed = completed.saturating_add(1);
+                Ok(Some(_)) => completed = completed.saturating_add(1),
+                Ok(None) => {}
+                Err(MLSError::GroupCreationPending {
+                    retry_at_ms,
+                    last_error_code,
+                    ..
+                }) => tracing::debug!(
+                    %conversation_id,
+                    retry_at_ms,
+                    %last_error_code,
+                    "pending group creation retained"
+                ),
+                Err(error) => failures.push(ConversationSyncFailure {
+                    conversation_id,
+                    error: Box::new(error),
+                }),
             }
         }
         Ok(completed)

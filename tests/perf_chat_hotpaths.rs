@@ -35,6 +35,7 @@ const BOB_DEVICE: &str = "22222222-2222-4222-8222-222222222222";
 
 #[wasm_bindgen(inline_js = r#"
 let originalFetch;
+const originalNow = Date.now;
 let receiptFor;
 let pdsRepo;
 let ds;
@@ -85,6 +86,7 @@ function sequence(text) {
 
 export function installPerfDs(receipt, repoOp, didDoc) {
   originalFetch = globalThis.fetch;
+  Date.now = originalNow;
   receiptFor = receipt;
   pdsRepo = repoOp;
   ds = {
@@ -194,8 +196,15 @@ export function installPerfDs(receipt, repoOp, didDoc) {
         ds.acked[`${a.conversationId} ${a.actorDeviceId}`] = a.upToSeq;
         return reply({acknowledgedSeq: a.upToSeq, prunedCount: 0});
       }
-      case 'blue.catbird.chat.getConversations':
+      case 'blue.catbird.chat.getConversations': {
+        if (ds.inventoryFault) {
+          const {code, status, retry} = ds.inventoryFault;
+          const response = reply({error: code, message: code}, status);
+          if (retry) response.headers.set('Retry-After', retry);
+          return response;
+        }
         return reply({items: [], hasMore: false});
+      }
       case 'blue.catbird.chat.getPendingWelcomes':
         return reply({items: [], hasMore: false});
       case 'blue.catbird.chat.getConversationState': {
@@ -217,6 +226,7 @@ export function installPerfDs(receipt, repoOp, didDoc) {
 
 export function restorePerfDs() {
   if (originalFetch) globalThis.fetch = originalFetch;
+  Date.now = originalNow;
 }
 
 export function openPerfConvo(cid, coordsJson) {
@@ -242,6 +252,12 @@ export function getAckedSeq(cid, devId) {
   return ds.acked[`${cid} ${devId}`] || 0;
 }
 
+export function setInventoryFault(code, status, retry) {
+  ds.inventoryFault = code ? {code, status, retry} : null;
+}
+export function advancePerfClock(ms) {
+  Date.now = () => originalNow() + ms;
+}
 export function setStrictLegacy(flag) { ds.strictLegacy = flag; }
 
 export function setOmitInlineState(flag) {
@@ -270,6 +286,8 @@ extern "C" {
     fn getAckedSeq(cid: &str, dev_id: &str) -> i32;
     fn setOmitInlineState(flag: bool);
     fn setStrictLegacy(flag: bool);
+    fn setInventoryFault(code: &str, status: u16, retry: &str);
+    fn advancePerfClock(ms: i32);
     fn perfNowMs() -> f64;
     fn plainRoundtrip(v: JsValue) -> JsValue;
 }
@@ -939,6 +957,92 @@ async fn list_conversations_detailed_picks_newest_message_on_groupless_fallback(
     let members_arr = js_sys::Array::from(&js_sys::Reflect::get(&item, &"members".into()).unwrap());
     let inferred: Vec<String> = members_arr.iter().filter_map(|v| v.as_string()).collect();
     assert!(inferred.contains(&peer_did) && inferred.contains(&owner_did));
+}
+
+#[wasm_bindgen_test]
+async fn inventory_retry_after_is_scoped_to_signed_discovery() {
+    let _guard = install_perf_ds();
+    let alice = fresh_plc_did("inventoryalice");
+    let bob = fresh_plc_did("inventorybob");
+    enroll(&alice, ALICE_DEVICE).await;
+    enroll(&bob, BOB_DEVICE).await;
+    let cid = uuid::Uuid::new_v4().to_string();
+    {
+        let alice_db = account_db(&alice);
+        let bob_db = account_db(&bob);
+        seed_one_group(&alice, &alice_db, &bob, &bob_db, &cid, "Inventory");
+    }
+    let alice = open_client(&alice, ALICE_DEVICE).await;
+    let bob_did = bob;
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+    resetPerfCounts();
+    setInventoryFault("RateLimited", 429, "900");
+    assert!(bob
+        .sync()
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap()
+        .contains("RateLimited"));
+    setInventoryFault("", 0, "");
+
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "room update".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 1);
+    drop(bob);
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+    advancePerfClock(600_000);
+    assert!(bob
+        .prepare_subscription_ticket()
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap()
+        .contains("RateLimited"));
+    assert!(bob.sync().await.is_err());
+    let counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(counts["blue.catbird.chat.getConversations"], 1);
+    assert_eq!(
+        counts["getServiceAuth:blue.catbird.chat.getConversations"],
+        1
+    );
+    assert!(counts["blue.catbird.chat.getEntries"].as_u64().unwrap() > 0);
+
+    // The other account can already use the same service. Bob retries after the advertised deadline.
+    alice.sync().await.unwrap();
+    let counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    let before_expiration = counts["blue.catbird.chat.getConversations"]
+        .as_u64()
+        .unwrap();
+    assert!(before_expiration > 1);
+    advancePerfClock(901_000);
+    bob.sync().await.unwrap();
+    let counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert!(
+        counts["blue.catbird.chat.getConversations"]
+            .as_u64()
+            .unwrap()
+            > before_expiration
+    );
+
+    // Neither an unrelated refusal nor an unusable hint installs a cooldown.
+    for (code, status, hint) in [
+        ("InvalidRequest", 429, "900"),
+        ("RateLimited", 503, "900"),
+        ("RateLimited", 429, ""),
+        ("RateLimited", 429, "0"),
+    ] {
+        setInventoryFault(code, status, hint);
+        assert!(bob.sync().await.is_err());
+        setInventoryFault("", 0, "");
+        bob.sync().await.unwrap();
+    }
 }
 
 #[wasm_bindgen_test]

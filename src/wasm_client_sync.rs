@@ -402,6 +402,14 @@ fn binds_only(body: &Value, cid: &str) -> bool {
         })
 }
 
+fn inventory_retry_deadline(backend: &impl WasmSqlBackend, key: &str) -> Result<i64, MLSError> {
+    Ok(backend
+        .get_account_meta(key)?
+        .map(|value| value.parse::<i64>().map_err(|_| MLSError::StorageError))
+        .transpose()?
+        .unwrap_or(0))
+}
+
 /// The protocol error code of an `mls-ds` refusal (a `ds_post_json` or `ds_signed_get` failure
 /// reads "<METHOD> <nsid> returned HTTP <status>: <error JSON>"); `None` for any other error.
 fn refusal_code(error: &MLSError) -> Option<String> {
@@ -1070,6 +1078,19 @@ impl WasmMlsClient {
         query_pairs: &[(&str, &str)],
         signer: &SignatureKeyPair,
     ) -> Result<Value, MLSError> {
+        let inventory_key = (nsid == "blue.catbird.chat.getConversations").then(|| {
+            format!(
+                "inventory_retry_at_ms:{}:{canonical_dev_id}",
+                self.home_ds_did
+            )
+        });
+        if let Some(key) = &inventory_key {
+            if now_ms() < inventory_retry_deadline(self.require_db_mls()?.backend(), key)? {
+                return Err(MLSError::Internal(format!(
+                    r#"GET {nsid} returned HTTP 429: {{"error":"RateLimited","message":"RateLimited"}}"#
+                )));
+            }
+        }
         let jwt = self.mint_ds_auth_token(session_token, nsid).await?;
         let canonical_query = chat_wire::canonical_query_string(query_pairs);
         let url = if canonical_query.is_empty() {
@@ -1094,12 +1115,38 @@ impl WasmMlsClient {
             .await
             .map_err(|e| MLSError::Internal(format!("GET {nsid} failed: {e}")))?;
         let status = resp.status().as_u16();
+        // Only this signed account inventory read uses the service's discovery quota.
+        let retry_after = if inventory_key.is_some() && status == 429 {
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+        } else {
+            None
+        };
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| MLSError::Internal(format!("read {nsid} body: {e}")))?
             .to_vec();
         if !(200..300).contains(&status) {
+            if let (Some(key), Some(seconds)) = (inventory_key, retry_after) {
+                if serde_json::from_slice::<Value>(&bytes)
+                    .is_ok_and(|body| body["error"] == "RateLimited")
+                {
+                    let delay_ms = i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+                    let now = now_ms();
+                    let deadline = now.saturating_add(delay_ms);
+                    self.require_db_mls()?.write_tx(|tx| {
+                        if deadline > inventory_retry_deadline(tx, &key)? {
+                            tx.put_account_meta(&key, &deadline.to_string(), now)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             return Err(MLSError::Internal(format!(
                 "GET {nsid} returned HTTP {status}: {}",
                 String::from_utf8_lossy(&bytes)

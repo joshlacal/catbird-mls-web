@@ -2862,13 +2862,18 @@ impl WasmMlsClient {
                 "ordinary sync could not refresh a durably pending archive lifecycle"
             );
         }
+        // A pending creation never poisons the account's sync: its failure joins the rest.
+        let mut failures = Vec::new();
         let mut applied = self
-            .complete_pending_group_creations(&session_token)
+            .complete_pending_group_creations(&session_token, &mut failures)
             .await?;
         let Ok((signer, auth_gen)) = self.load_enrolled_signer_and_auth_gen() else {
-            return Ok(applied);
+            return if failures.is_empty() {
+                Ok(applied)
+            } else {
+                Err(MLSError::SyncIncomplete { applied, failures })
+            };
         };
-        let mut failures = Vec::new();
         let mut owed = Vec::new();
         let (inventory_applied, inventory_session_id) = self
             .sync_conversations_list(

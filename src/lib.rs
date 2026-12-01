@@ -56,6 +56,7 @@ mod wasm_archive_space;
 pub mod wasm_auth;
 pub mod wasm_client;
 mod wasm_client_c33;
+mod wasm_client_group_creation;
 mod wasm_client_mutations;
 mod wasm_client_sync;
 #[cfg(feature = "legacy-orchestrator")]

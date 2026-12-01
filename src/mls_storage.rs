@@ -813,8 +813,23 @@ mod legacy_storage_backend {
         content_root_key: RefCell<Option<Vec<u8>>>,
     }
 
-    // WASM dedicated Workers are strictly single-threaded (`#![cfg(target_arch = "wasm32")]`).
+    #[cfg(target_feature = "atomics")]
+    compile_error!(
+        "WasmUnifiedStorage wraps Rc<SqliteConn> and RefCell and is unsound under wasm32 +atomics"
+    );
+
+    // SAFETY:
+    // This crate compiles exclusively for `target_arch = "wasm32"` (`src/lib.rs`), and the
+    // `compile_error!` guard above rejects `+atomics` shared-memory builds. Without WASM
+    // `atomics`, WebAssembly linear memory cannot be shared across Workers or OS threads, so
+    // values of `WasmUnifiedStorage` (`Rc<SqliteConn>` and `RefCell<...>`) can never be moved
+    // or aliased across concurrent execution threads.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     unsafe impl Send for WasmUnifiedStorage {}
+    // SAFETY: See `Send` proof above; single-threaded non-`atomics` `wasm32` execution prevents
+    // concurrent `&WasmUnifiedStorage` access across threads, and `RefCell` enforces dynamic
+    // borrow exclusivity against reentrant single-threaded aliasing.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     unsafe impl Sync for WasmUnifiedStorage {}
 
     pub type WasmStorageBackend = WasmUnifiedStorage;

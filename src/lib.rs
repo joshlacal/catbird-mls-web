@@ -79,6 +79,8 @@ mod wasm_client_c33;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_group_creation;
 #[cfg(target_arch = "wasm32")]
+mod wasm_client_invite_links;
+#[cfg(target_arch = "wasm32")]
 mod wasm_client_mutations;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_sync;
@@ -151,6 +153,8 @@ pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 pub use wasm_auth::WasmAuthClient;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
+#[cfg(target_arch = "wasm32")]
+pub use wasm_client_invite_links::parse_invite_link_url_js;
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use wasm_mls_context::WasmMLSContext as WasmMLSContextExport;
 

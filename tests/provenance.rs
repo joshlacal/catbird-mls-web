@@ -124,7 +124,9 @@ fn wasm_package_provenance_names_the_vendored_core_revision() {
         "petrelRevision",
         "petrelCatbirdRevision",
     ] {
-        let id = package[key].as_str().unwrap_or_else(|| panic!("missing {key}"));
+        let id = package[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {key}"));
         assert!(
             id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "{key} must be a full commit id"

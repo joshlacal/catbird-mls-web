@@ -114,8 +114,7 @@ pub(crate) struct DecryptedMetadataSnapshot {
 }
 
 fn canonical_metadata_coordinates_from_wire(coordinate: &Value) -> Result<Value, MLSError> {
-    let refused =
-        |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
+    let refused = |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
     let conversation_id = uuid::Uuid::from_slice(&chat_wire::json_bytes(
         coordinate
             .get("conversationId")
@@ -212,8 +211,8 @@ pub(crate) fn decrypt_metadata_snapshot_for_current_group<P: OpenMlsProvider>(
     {
         return Err(MLSError::InvalidState("StaleMetadataSnapshot".into()));
     }
-    let convo_uuid = uuid::Uuid::parse_str(conversation_id)
-        .map_err(|_| refused("invalid conversation id"))?;
+    let convo_uuid =
+        uuid::Uuid::parse_str(conversation_id).map_err(|_| refused("invalid conversation id"))?;
     if chat_wire::json_bytes(
         coordinate
             .get("conversationId")
@@ -249,9 +248,7 @@ pub(crate) fn decrypt_metadata_snapshot_for_current_group<P: OpenMlsProvider>(
             .get("nonce")
             .ok_or_else(|| refused("missing nonce"))?,
     )?;
-    let nonce: [u8; 12] = nonce_vec
-        .try_into()
-        .map_err(|_| refused("invalid nonce"))?;
+    let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| refused("invalid nonce"))?;
     let ciphertext = chat_wire::json_bytes(
         snapshot
             .get("ciphertext")
@@ -298,9 +295,7 @@ pub(crate) fn decrypt_metadata_snapshot_for_current_group<P: OpenMlsProvider>(
             let coordinates = canonical_metadata_coordinates_from_wire(&snapshot["coordinate"])?;
             let metadata_key =
                 direct_request_bootstrap::request_metadata_key(group, provider, &coordinates)
-                    .map_err(|error| {
-                        refused(&format!("derive canonical metadata key: {error}"))
-                    })?;
+                    .map_err(|error| refused(&format!("derive canonical metadata key: {error}")))?;
             direct_request_bootstrap::open_request_metadata(
                 &metadata_key,
                 &coordinates,
@@ -313,8 +308,9 @@ pub(crate) fn decrypt_metadata_snapshot_for_current_group<P: OpenMlsProvider>(
     };
     validate_metadata_snapshot_size(&plaintext)?;
     let metadata = match &scheme {
-        MetadataCarryScheme::Legacy => serde_json::from_slice(&plaintext)
-            .map_err(|_| refused("invalid metadata plaintext"))?,
+        MetadataCarryScheme::Legacy => {
+            serde_json::from_slice(&plaintext).map_err(|_| refused("invalid metadata plaintext"))?
+        }
         MetadataCarryScheme::Canonical { .. } => {
             direct_request_bootstrap::decode_request_metadata(&plaintext)
                 .map_err(|_| refused("invalid canonical metadata plaintext"))?
@@ -360,12 +356,8 @@ fn invariant_envelope_value_equal(field: &str, prior: &Value, next: &Value) -> b
         // Older local snapshots may retain the permissive `{"$bytes": ...}` JSON view while
         // generated wire types use the canonical base64 string. The bytes themselves are the
         // immutable proof/binding.
-        "authorProof" => {
-            object_equal_with_byte_fields(prior, next, &["signaturePublicKey"])
-        }
-        "avatarBinding" => {
-            object_equal_with_byte_fields(prior, next, &["ciphertextSha256"])
-        }
+        "authorProof" => object_equal_with_byte_fields(prior, next, &["signaturePublicKey"]),
+        "avatarBinding" => object_equal_with_byte_fields(prior, next, &["ciphertextSha256"]),
         _ => prior == next,
     }
 }
@@ -447,8 +439,7 @@ pub(crate) fn reencrypt_metadata_snapshot_for_epoch<P: OpenMlsProvider>(
     next_gch: &[u8],
     next_ctag: &[u8],
 ) -> Result<Value, MLSError> {
-    let refused =
-        |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
+    let refused = |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
     let MetadataCarryForward {
         mut snapshot,
         plaintext,
@@ -490,8 +481,8 @@ pub(crate) fn reencrypt_metadata_snapshot_for_epoch<P: OpenMlsProvider>(
             if metadata_version != 1 {
                 return Err(refused("canonical metadata version is not 1"));
             }
-            let generation = u64::try_from(generation)
-                .map_err(|_| refused("negative canonical generation"))?;
+            let generation =
+                u64::try_from(generation).map_err(|_| refused("negative canonical generation"))?;
             let coordinates = direct_request_bootstrap::canonical_metadata_coordinates(
                 &convo_uuid.to_string(),
                 group_id,

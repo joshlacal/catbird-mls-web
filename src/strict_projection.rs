@@ -49,6 +49,12 @@ const LEAVE_CANCEL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-CANCEL\0";
 const LEAVE_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0";
 const WELCOME_ACK_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-WELCOME-ACK\0";
 const WELCOME_REJECT_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-WELCOME-REJECT\0";
+const INVITE_LINK_CREATE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-CREATE\0";
+const INVITE_LINK_REVOKE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-REVOKE\0";
+const INVITE_LINK_REDEEM_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-REDEEM\0";
+const JOIN_REQUEST_APPROVE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\0";
+const JOIN_REQUEST_REJECT_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-REJECT\0";
+const JOIN_REQUEST_WITHDRAW_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\0";
 
 const TYPE_PREFIX: &str = "blue.catbird.chat.defs#";
 const SIGNED_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -611,6 +617,24 @@ fn enforce_contract_order(
             previous = Some((did, device, operation_rank));
         }
     }
+    if definition_name == "inviteLinkCreateBody" {
+        if let Some(CanonicalValue::Array(values)) = object.get("allowedDids") {
+            let mut previous: Option<&[u8]> = None;
+            for value in values {
+                let CanonicalValue::Text(did) = value else {
+                    return Err(TransportError::Serialization(
+                        "allowedDids entries must be DID strings".into(),
+                    ));
+                };
+                if previous.is_some_and(|prior| prior >= did.as_bytes()) {
+                    return Err(TransportError::Serialization(
+                        "allowedDids values must be strictly increasing".into(),
+                    ));
+                }
+                previous = Some(did.as_bytes());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1090,6 +1114,43 @@ fn signed_request_spec(
             body_type: "blue.catbird.chat.defs#deviceApprovalBody",
             variant: None,
         },
+        CanonicalOperation::CreateInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_CREATE_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkCreateBody",
+            variant: None,
+        },
+        CanonicalOperation::RevokeInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_REVOKE_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkRevokeBody",
+            variant: None,
+        },
+        CanonicalOperation::RedeemInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_REDEEM_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkRedemptionBody",
+            variant: None,
+        },
+        CanonicalOperation::WithdrawJoinRequest => SignedRequestSpec {
+            domain: JOIN_REQUEST_WITHDRAW_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#joinRequestWithdrawBody",
+            variant: None,
+        },
+        CanonicalOperation::ResolveJoinRequest => match variant {
+            Some("blue.catbird.chat.defs#signedJoinRequestApprove") => SignedRequestSpec {
+                domain: JOIN_REQUEST_APPROVE_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#joinRequestApproveBody",
+                variant: Some("blue.catbird.chat.defs#signedJoinRequestApprove"),
+            },
+            Some("blue.catbird.chat.defs#signedJoinRequestReject") => SignedRequestSpec {
+                domain: JOIN_REQUEST_REJECT_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#joinRequestRejectBody",
+                variant: Some("blue.catbird.chat.defs#signedJoinRequestReject"),
+            },
+            _ => {
+                return Err(TransportError::Serialization(
+                    "resolveJoinRequest signedRequest requires a known union $type".into(),
+                ))
+            }
+        },
         CanonicalOperation::RequestLeave => match variant {
             Some("blue.catbird.chat.defs#signedLeaveRequest") => SignedRequestSpec {
                 domain: LEAVE_REQUEST_SIGNATURE_DOMAIN,
@@ -1187,6 +1248,19 @@ fn signed_spec_for_body(
             _ => {
                 return Err(TransportError::Serialization(
                     "submitTransition body type is invalid".into(),
+                ))
+            }
+        },
+        CanonicalOperation::ResolveJoinRequest => match body_type {
+            "blue.catbird.chat.defs#joinRequestApproveBody" => {
+                "blue.catbird.chat.defs#signedJoinRequestApprove"
+            }
+            "blue.catbird.chat.defs#joinRequestRejectBody" => {
+                "blue.catbird.chat.defs#signedJoinRequestReject"
+            }
+            _ => {
+                return Err(TransportError::Serialization(
+                    "resolveJoinRequest body type is invalid".into(),
                 ))
             }
         },
@@ -1332,12 +1406,13 @@ pub(crate) fn parse_generated_request(
         AcceptConversationRequestBody, AcknowledgeEntriesRequestBody,
         AcknowledgeWelcomeRequestBody, ActivateResetRequestBody, ApproveDeviceRequestBody,
         CancelLeafRecoveryRequestBody, CancelLeaveRequestBody, CloseConversationRequestBody,
-        CreateConversationRequestBody, EnrollDeviceRequestBody, GetSubscriptionTicketRequestBody,
-        PublishTypingRequestBody, RegisterPushGatewayRequestBody, RejectWelcomeRequestBody,
-        RelaySpaceCredentialRequestBody, RelaySpaceReadRequestBody,
-        ReplenishKeyPackagesRequestBody, RequestLeafRecoveryRequestBody, RequestLeaveRequestBody,
-        RequestResetRequestBody, RevokeDeviceRequestBody, SendMessageRequestBody,
-        SubmitTransitionRequestBody,
+        CreateConversationRequestBody, CreateInviteLinkRequestBody, EnrollDeviceRequestBody,
+        GetSubscriptionTicketRequestBody, PublishTypingRequestBody, RedeemInviteLinkRequestBody,
+        RegisterPushGatewayRequestBody, RejectWelcomeRequestBody, RelaySpaceCredentialRequestBody,
+        RelaySpaceReadRequestBody, ReplenishKeyPackagesRequestBody, RequestLeafRecoveryRequestBody,
+        RequestLeaveRequestBody, RequestResetRequestBody, ResolveJoinRequestRequestBody,
+        RevokeDeviceRequestBody, RevokeInviteLinkRequestBody, SendMessageRequestBody,
+        SubmitTransitionRequestBody, WithdrawJoinRequestRequestBody,
     };
     match operation {
         CanonicalOperation::PrepareDirectRequest
@@ -1412,7 +1487,39 @@ pub(crate) fn parse_generated_request(
         }
         CanonicalOperation::SubscribeEvents => query!(SubscribeEvents),
         CanonicalOperation::ApproveDevice => parse!(ApproveDeviceRequestBody, ApproveDevice),
+        CanonicalOperation::CreateInviteLink => {
+            parse!(CreateInviteLinkRequestBody, CreateInviteLink)
+        }
+        CanonicalOperation::RevokeInviteLink => {
+            parse!(RevokeInviteLinkRequestBody, RevokeInviteLink)
+        }
+        CanonicalOperation::GetInviteLinkPreview => query!(GetInviteLinkPreview),
+        CanonicalOperation::ListInviteLinks => query!(ListInviteLinks),
+        CanonicalOperation::RedeemInviteLink => {
+            parse!(RedeemInviteLinkRequestBody, RedeemInviteLink)
+        }
+        CanonicalOperation::ResolveJoinRequest => {
+            parse!(ResolveJoinRequestRequestBody, ResolveJoinRequest)
+        }
+        CanonicalOperation::WithdrawJoinRequest => {
+            parse!(WithdrawJoinRequestRequestBody, WithdrawJoinRequest)
+        }
+        CanonicalOperation::ListJoinRequests => query!(ListJoinRequests),
+        CanonicalOperation::ListOwnJoinRequests => query!(ListOwnJoinRequests),
     }
+}
+
+pub(crate) fn finish_signed_wrapper(
+    prepared: SignedBodyProjection,
+    signature: Vec<u8>,
+) -> Result<serde_json::Value, TransportError> {
+    if signature.len() != 64 {
+        return Err(TransportError::InvalidSigningAuthority);
+    }
+    Ok(serde_json::json!({
+        "body": prepared.body_json,
+        "signature": STANDARD.encode(&signature),
+    }))
 }
 
 pub(crate) fn finish_signed_request(
@@ -1688,6 +1795,8 @@ mod tests {
         let error =
             validate_read_shape("conversationEntry", &serde_json::to_vec(&unknown).unwrap())
                 .unwrap_err();
-        assert!(error.to_string().contains("unknown closed clean-chat field"));
+        assert!(error
+            .to_string()
+            .contains("unknown closed clean-chat field"));
     }
 }

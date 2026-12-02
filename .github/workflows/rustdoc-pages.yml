@@ -34,14 +34,14 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 786edfa61e9b9565779301c20bb50d7beedc1e5b
+          ref: a050ef1002a30f693add0923ccbe0398ac7380e8
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 8089d162141807a62887bf76c93943dc2de78808
+          ref: 43472b041bc2de6dd3d8e85079bc176bc0136981
           path: catbird-atproto
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: e1e2368f99d160113d915e387a86efbca26e31cf
+          ref: e3dd5d960e210daeb06fa2bd1fef16d155ceef3c
           path: PetrelCatbird
           persist-credentials: false
       - name: Install Rust toolchain

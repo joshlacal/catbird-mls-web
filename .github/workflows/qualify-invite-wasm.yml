@@ -1,0 +1,267 @@
+name: Qualify invite WASM without deployment
+
+'on':
+  push:
+    branches: [coord-takeover/wasm-qualification]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: invite-wasm-qualification
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    if: github.repository == 'joshlacal/catbird-mls-web' && github.event_name == 'push' && github.ref == 'refs/heads/coord-takeover/wasm-qualification'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      QUALIFICATION_SCOPE: discovery
+      WASM_SOURCE_REF: a5858da91bed5774a2d53554540ffcdd2f8d8194
+      CATBIRD_MLS_REF: 78ade1c8b5ff328953534f9d3808f74a67c13af9
+      CATBIRD_ATPROTO_REF: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
+      LABYRINTH_REF: e1feeec7ba04448f0ca50481f585ce1b71ff8250
+      PETREL_REF: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+      PETREL_CATBIRD_REF: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: catbird-mls-web
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - name: Verify checked-out revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C catbird-mls-web rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C catbird-mls-web diff --exit-code "$WASM_SOURCE_REF" HEAD -- . ':(exclude).github/workflows/qualify-invite-wasm.yml'
+          test "$(git -C catbird-mls rev-parse HEAD)" = "$CATBIRD_MLS_REF"
+          test "$(git -C catbird-atproto rev-parse HEAD)" = "$CATBIRD_ATPROTO_REF"
+          test "$(git -C labyrinth rev-parse HEAD)" = "$LABYRINTH_REF"
+          test "$(git -C Petrel rev-parse HEAD)" = "$PETREL_REF"
+          test "$(git -C PetrelCatbird rev-parse HEAD)" = "$PETREL_CATBIRD_REF"
+      - name: Install verified tool binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          if ! command -v llvm-ar >/dev/null; then
+            rustup component add llvm-tools --toolchain "$RUSTUP_TOOLCHAIN"
+          fi
+          command -v clang
+          tools_dir="$RUNNER_TEMP/wasm-qualification-tools"
+          mkdir -p "$tools_dir/bin" "$tools_dir/binaryen" "$tools_dir/firefox"
+          cd "$tools_dir"
+
+          fetch() {
+            local file="$1" url="$2" sha256="$3"
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 -o "$file" "$url"
+            printf '%s  %s\n' "$sha256" "$file" | sha256sum --check
+          }
+
+          fetch wasm-pack.tar.gz \
+            https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.14.0/wasm-pack-v0.14.0-x86_64-unknown-linux-musl.tar.gz \
+            278a8d668085821f4d1a637bd864f1713f872b0ae3a118c77562a308c0abfe8d
+          fetch wasm-bindgen.tar.gz \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+          fetch binaryen.tar.gz \
+            https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz \
+            2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+          fetch firefox.tar.xz \
+            https://archive.mozilla.org/pub/firefox/releases/160.0.1/linux-x86_64/en-US/firefox-160.0.1.tar.xz \
+            844d8a77aa4672a08ded949b6206f84d91bb82f6637c090fd58c3126e9d44119
+          fetch geckodriver.tar.gz \
+            https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz \
+            e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e
+
+          tar -xzf wasm-pack.tar.gz -C bin --strip-components=1 --wildcards '*/wasm-pack'
+          tar -xzf wasm-bindgen.tar.gz -C bin --strip-components=1 --wildcards '*/wasm-bindgen' '*/wasm-bindgen-test-runner'
+          tar -xzf binaryen.tar.gz -C binaryen --strip-components=1
+          tar -xf firefox.tar.xz -C firefox --strip-components=1
+          tar -xzf geckodriver.tar.gz -C bin geckodriver
+          test "$(bin/wasm-pack --version)" = "wasm-pack 0.14.0"
+          test "$(bin/wasm-bindgen --version)" = "wasm-bindgen 0.2.130"
+          binaryen/bin/wasm-opt --version | grep -E '^wasm-opt version 133([[:space:]]|$)'
+          firefox/firefox --version | grep -F '160.0.1'
+          bin/geckodriver --version | grep -F 'geckodriver 0.37.1'
+          printf '%s\n' "$tools_dir/bin" "$tools_dir/binaryen/bin" >> "$GITHUB_PATH"
+          printf 'GECKODRIVER=%s\n' "$tools_dir/bin/geckodriver" >> "$GITHUB_ENV"
+          python3 - "$tools_dir" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+
+          tools = Path(sys.argv[1])
+          config = {"moz:firefoxOptions": {"binary": str(tools / "firefox" / "firefox")}}
+          (tools / "webdriver.json").write_text(json.dumps(config) + "\n")
+          PYTHON
+          printf 'WASM_BINDGEN_TEST_WEBDRIVER_JSON=%s\n' "$tools_dir/webdriver.json" >> "$GITHUB_ENV"
+      - name: Check and test the WASM library in Firefox
+        shell: bash
+        working-directory: catbird-mls-web
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+          WASM_BINDGEN_USE_DEDICATED_WORKER: '1'
+          WASM_BINDGEN_TEST_TIMEOUT: '120'
+          WASM_BINDGEN_NO_DEBUG: '1'
+        run: |
+          set -euo pipefail
+          export AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar"
+          cargo --version
+          rustc --version
+          cargo check --locked --target wasm32-unknown-unknown
+          cargo test --locked --target wasm32-unknown-unknown --lib 2>&1 | tee "$RUNNER_TEMP/wasm-qualification-firefox.log"
+          grep -F 'invite_response_skips_a_verified_echo_or_later_commit ... ok' "$RUNNER_TEMP/wasm-qualification-firefox.log"
+      - name: Build and verify the optimized package
+        shell: bash
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          ./build.sh
+          git diff --exit-code HEAD -- Cargo.lock
+          node -e 'const fs = require("node:fs"); if (!WebAssembly.validate(fs.readFileSync("pkg/catbird_mls_web_bg.wasm"))) process.exit(1)'
+          proof_dir="$RUNNER_TEMP/wasm-qualification-proof"
+          mkdir "$proof_dir"
+          python3 - "$proof_dir" <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          output = Path(sys.argv[1])
+          fixture = json.loads(Path("tests/fixtures/chat-artifact-provenance.json").read_text())
+          source_refs = {
+              "coreRevision": os.environ["CATBIRD_MLS_REF"],
+              "catbirdAtprotoRevision": os.environ["CATBIRD_ATPROTO_REF"],
+              "labyrinthRevision": os.environ["LABYRINTH_REF"],
+              "petrelRevision": os.environ["PETREL_REF"],
+              "petrelCatbirdRevision": os.environ["PETREL_CATBIRD_REF"],
+          }
+          assert fixture["coreRevision"] == source_refs["coreRevision"]
+          for artifact in fixture["artifacts"]:
+              contents = Path(artifact["target"]).read_bytes()
+              assert contents == (Path("../catbird-mls") / artifact["source"]).read_bytes()
+              assert hashlib.sha256(contents).hexdigest() == artifact["sha256"]
+          versions = [
+              subprocess.check_output([tool, "--version"], text=True).strip()
+              for tool in ("wasm-pack", "rustc", "cargo", "wasm-opt")
+          ]
+          package_files = (
+              "catbird_mls_web.d.ts", "catbird_mls_web.js", "catbird_mls_web_bg.wasm",
+              "catbird_mls_web_bg.wasm.d.ts", "package.json",
+          )
+          fixture["wasmPackage"] = {
+              **source_refs,
+              "build": "./build.sh, " + ", ".join(versions) + ", release for wasm32-unknown-unknown",
+              "files": {
+                  name: hashlib.sha256((Path("pkg") / name).read_bytes()).hexdigest()
+                  for name in package_files
+              },
+          }
+          (output / "chat-artifact-provenance.json").write_text(
+              json.dumps(fixture, indent=2) + "\n"
+          )
+          receipt = {
+              "scope": os.environ["QUALIFICATION_SCOPE"],
+              "webRevision": os.environ["WASM_SOURCE_REF"],
+              "workflowRevision": os.environ["GITHUB_SHA"],
+              "runId": os.environ["GITHUB_RUN_ID"],
+              "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "firefox": "160.0.1",
+              "geckodriver": "0.37.1",
+              "wasmBindgen": "0.2.130",
+              **source_refs,
+          }
+          (output / "qualification.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          PYTHON
+          python3 -B scripts/check-pkg-provenance.py --fixture "$proof_dir/chat-artifact-provenance.json"
+          cp "$RUNNER_TEMP/wasm-qualification-firefox.log" "$proof_dir/firefox.log"
+      - name: Encrypt package and verification receipt
+        shell: bash
+        working-directory: catbird-mls-web
+        env:
+          RECIPIENT_CERTIFICATE: |
+            -----BEGIN CERTIFICATE-----
+            MIIEPTCCAqWgAwIBAgIUQongpVK7EPzwE8W+sumPCq05eQYwDQYJKoZIhvcNAQEL
+            BQAwLjEsMCoGA1UEAwwjQ2F0YmlyZCBXQVNNIHF1YWxpZmljYXRpb24gYXJ0aWZh
+            Y3QwHhcNMjYxMjAyMTg0OTI0WhcNMjYxMjA1MTg0OTI0WjAuMSwwKgYDVQQDDCND
+            YXRiaXJkIFdBU00gcXVhbGlmaWNhdGlvbiBhcnRpZmFjdDCCAaIwDQYJKoZIhvcN
+            AQEBBQADggGPADCCAYoCggGBALvXl3EsMW4WR6pWDV/ZmF/92m0CMy1xKH6jo181
+            F5HsFEVmiU6MmQ9lVty8wvRrQTPtwtV6iTe6XyC7nchxJHPiaz7JlknVMCbl2wTZ
+            wbXjlCr6igWvZrNw8k5nmPOxPYKUvKlGmSkHV5Dt6KuD05Ws4EDxIYtvEscZay/x
+            sW+Kx57661PVAzxhZr1k0n16c81EhIcKN+dZG3DQt/gVc/xZjByypGnbT9uTgtTI
+            USZtvwLefv9s3bF8O/QlZmmy5v2SwhkAeeuQ+s6pfaveKH5j57RRW5tGgv3JYISr
+            Q8VlGq/EFyA3P53vGeNjuF9lXNXpKO0KWLtmyXygEhvEHDoVCLnhnszlxwNcljkj
+            JV4VZwahWK3UtrMZOeZNy+03hVh9UaeVZDrNZ82VQRZY6uvBxLo2RfD9VZGl3Smk
+            esJDF2vEg9YXrIlhjuAdzh/FSZzmu3y+tQhigkZ0u69gQH1WDHCijz78Am6c6Kfp
+            3hC5s2ulrrd1WPriM0nciqMI6QIDAQABo1MwUTAdBgNVHQ4EFgQU62yfXaFXCTQX
+            GtNgL82N1bsLckswHwYDVR0jBBgwFoAU62yfXaFXCTQXGtNgL82N1bsLckswDwYD
+            VR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEASjpHaF26wOVKCWL/h+L2
+            x0QV1VP/wcFx7NrgD6yh4Znl0mn/a7EYDgFyR2KMn+P6C+4P2jA2Rb2L5qN7P/Rb
+            US16WWc274jHcv77ru7Rm2DOKliN8TLsxN0Ac37/9yPLS1E5XEOvx5mwHERyEnd5
+            SidqlNfpeuziSuaLuox9eYxRacooICmLP34gCIOEMs30u1Ai7QBgVlGCscpierNd
+            DdSvcMFkoJLoZi9LcoUuMxt+Euw3T2ACR3xmhS1iDZiQN4NKnPkvHc7CqPP4/HZU
+            zPfrFNA4tSOyDVAkq7+hw1WX3A/1lcHO3p5t6GANfgGfaiYx4zTUPUtz0oBWEmc6
+            CEECOu5plgnA0nI81RHIInZz4SRRPheeKS5RuV6NZyHpiZxHKn5Hj67RHOl2Pq/2
+            q1bWNEa/YlQkcq7e+2Zmsfv8braoM5ngZ/FD/hq8F38LT0Icf272/bjPMe71qKnc
+            TnxM5K3h7JDi0j7mKllWWthHK/OmDI/ybmiErexanI3L
+            -----END CERTIFICATE-----
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/wasm-qualification-recipient.pem"
+          plaintext="$RUNNER_TEMP/wasm-qualification.tar.gz"
+          encrypted="$RUNNER_TEMP/wasm-qualification.tar.gz.cms"
+          printf '%s\n' "$RECIPIENT_CERTIFICATE" > "$cert"
+          tar -czf "$plaintext" pkg -C "$RUNNER_TEMP/wasm-qualification-proof" qualification.json chat-artifact-provenance.json firefox.log
+          openssl cms -encrypt -binary -aes-256-gcm -in "$plaintext" -outform DER -out "$encrypted" \
+            -recip "$cert" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          sha256sum "$encrypted"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: invite-wasm-qualification-encrypted
+          path: ${{ runner.temp }}/wasm-qualification.tar.gz.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

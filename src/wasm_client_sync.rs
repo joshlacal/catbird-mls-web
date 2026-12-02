@@ -54,6 +54,9 @@ use catbird_mls::{ConversationSyncFailure, MLSError};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_client::{now_ms, uuid_v4, WasmMlsClient};
+use crate::wasm_client_invite_links::{
+    clear_staged_invite_create, forget_local_invite_secret, queue_invite_secret_upload,
+};
 use crate::wasm_client_mutations::{
     conversation_close_key, get_commit_transition, is_terminal_refusal, pending_send_key,
     prune_commit_transitions, remove_group_creation_journal,
@@ -64,6 +67,23 @@ const DID_DOC_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
+
+fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
+    let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
+        .as_array()
+        .map(|requests| {
+            requests
+                .iter()
+                .filter(|request| {
+                    target_request_id
+                        .is_none_or(|target| request["recoveryRequestId"].as_str() == Some(target))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    requests.sort_by_key(|request| request["requestedAt"].as_str());
+    requests
+}
 
 /// Validate the complete page before processing any entry or following its cursor.
 fn deletion_inventory_page(
@@ -3077,6 +3097,9 @@ impl WasmMlsClient {
             }
         }
 
+        if let Err(error) = self.retry_pending_invite_secret_uploads().await {
+            tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
+        }
         if self.is_auto_labyrinth_flush_enabled()? {
             if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
                 if flushed > 0 {
@@ -3214,6 +3237,7 @@ impl WasmMlsClient {
                         auth_gen,
                         cid,
                         inline_state_opt,
+                        None,
                     )
                     .await?;
                 let leaves_fulfilled = self
@@ -4694,12 +4718,37 @@ impl WasmMlsClient {
                 auth_gen,
                 cid,
                 None,
+                None,
             )
             .await?;
         Ok(recovered)
     }
 
-    pub(crate) async fn fulfill_leaf_recovery_with_state(
+    pub(crate) async fn fulfill_approved_invite_request(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        cid: &str,
+        recovery_request_id: &str,
+    ) -> Result<bool, MLSError> {
+        let (recovered, _) = self
+            .fulfill_leaf_recovery_with_state(
+                session_token,
+                canonical_dev_id,
+                signer,
+                auth_gen,
+                cid,
+                None,
+                Some(recovery_request_id),
+            )
+            .await?;
+        Ok(recovered > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fulfill_leaf_recovery_with_state(
         &self,
         session_token: &str,
         canonical_dev_id: &str,
@@ -4707,6 +4756,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         preloaded_state: Option<Value>,
+        target_request_id: Option<&str>,
     ) -> Result<(u32, Option<Value>), MLSError> {
         // Generation-scoped `joinAdd` fulfillments can burst (e.g. a group link shared in a
         // thread). Fulfill them sequentially so each Welcome carries the updated MLS tree,
@@ -4724,10 +4774,14 @@ impl WasmMlsClient {
                     auth_gen,
                     cid,
                     next_state.take(),
+                    target_request_id,
                 )
                 .await?;
             total_fulfilled = total_fulfilled.saturating_add(count);
             last_unused_state = remaining_state;
+            if target_request_id.is_some() && count > 0 {
+                break;
+            }
             let has_more_join_adds = !stored_invite_links(self.require_db_mls()?.backend(), cid)?
                 .pending_join_adds
                 .is_empty();
@@ -4755,6 +4809,7 @@ impl WasmMlsClient {
         Ok((total_fulfilled, last_unused_state))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fulfill_single_leaf_recovery_with_state(
         &self,
         session_token: &str,
@@ -4763,6 +4818,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         preloaded_state: Option<Value>,
+        target_request_id: Option<&str>,
     ) -> Result<(u32, bool, Option<Value>), MLSError> {
         let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
         let db = self.require_db_mls()?;
@@ -4823,11 +4879,7 @@ impl WasmMlsClient {
         };
         let roster = stored_roster(db.backend(), cid)?;
         let invite_links = stored_invite_links(db.backend(), cid)?;
-        let mut requests: Vec<&Value> = resp["pendingLeafRecoveryRequests"]
-            .as_array()
-            .map(|requests| requests.iter().collect())
-            .unwrap_or_default();
-        requests.sort_by_key(|request| request["requestedAt"].as_str());
+        let requests = leaf_recovery_requests(&resp, target_request_id);
         let mut peer_map = BTreeMap::new();
         let mut found = None;
         for request in requests {
@@ -8913,10 +8965,25 @@ impl WasmMlsClient {
                                     &verified,
                                     entry_seq.max(0) as u64,
                                 )?;
-                                table.apply_link_created(
-                                    link,
-                                    verified.get("replaceInviteLinkId").and_then(Value::as_str),
-                                )?;
+                                let link_id = link.invite_link_id.clone();
+                                let replace_id =
+                                    verified.get("replaceInviteLinkId").and_then(Value::as_str);
+                                let created_ts = invite_link::invite_entry_received_at(entry)?;
+                                table.apply_link_created_at(link, replace_id, Some(created_ts))?;
+                                if let Some(old_id) = replace_id {
+                                    forget_local_invite_secret(tx, old_id, ts)?;
+                                }
+                                if actor_did == self.account_did
+                                    && actor_dev == canonical_dev_id
+                                    && tx
+                                        .get_account_meta(
+                                            &invite_link::local_invite_link_secret_key(&link_id),
+                                        )?
+                                        .is_some()
+                                {
+                                    queue_invite_secret_upload(tx, &link_id, ts)?;
+                                    clear_staged_invite_create(tx, cid, &link_id)?;
+                                }
                             }
                             SignedMutationKind::InviteLinkRevoke => {
                                 let link_id =
@@ -8926,6 +8993,7 @@ impl WasmMlsClient {
                                         )
                                     })?;
                                 table.apply_link_revoked(link_id);
+                                forget_local_invite_secret(tx, link_id, ts)?;
                             }
                             _ => unreachable!(),
                         }
@@ -8995,15 +9063,7 @@ impl WasmMlsClient {
                     }
                     None => true,
                 };
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "inviteLinkRedemptionEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = invite_link::invite_entry_received_at(entry)?;
                 let next_gen = entry_next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "inviteLinkRedemptionEntry missing next.generation".into(),
@@ -9165,15 +9225,7 @@ impl WasmMlsClient {
                         "O8: joinRequestApprovedEntry joinRequestDigest mismatch".into(),
                     ));
                 }
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "joinRequestApprovedEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = invite_link::invite_entry_received_at(entry)?;
                 let next_gen = next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "joinRequestApprovedEntry missing next.generation".into(),
@@ -9403,6 +9455,20 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn approval_selects_only_the_target_leaf_recovery() {
+        let state = json!({"pendingLeafRecoveryRequests": [
+            {"recoveryRequestId": "approved", "requestedAt": "2026-12-02T11:00:00Z"},
+            {"recoveryRequestId": "older", "requestedAt": "2026-12-02T10:00:00Z"},
+        ]});
+        let pending = leaf_recovery_requests(&state, Some("approved"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["recoveryRequestId"], "approved");
+        assert!(leaf_recovery_requests(&state, Some("absent")).is_empty());
+        let normal_sync = leaf_recovery_requests(&state, None);
+        assert_eq!(normal_sync[0]["recoveryRequestId"], "older");
+    }
 
     #[wasm_bindgen_test]
     fn deletion_inventory_pages_bind_the_cursor_to_the_ordered_page() {

@@ -5,7 +5,7 @@
 //! network calls strictly outside `WasmAccountDb::write_tx` (`I6`) and submitting all
 //! authenticated requests strictly to the caller's home delivery service (`D1`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use openmls::prelude::tls_codec::Serialize as _;
@@ -33,12 +33,98 @@ use catbird_mls::MLSError;
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
 use crate::wasm_client::{mls_to_js_err, now_ms, now_secs, WasmMlsClient};
+use crate::wasm_client_group_creation::http_refusal;
 use crate::wasm_client_sync::{
     apply_verified_invite_admission, store_invite_links, stored_invite_links, stored_roster,
     verify_own_entry_answer, SignedChatSubmission,
 };
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
+const PENDING_INVITE_SECRET_UPLOADS: &str = "pending_invite_secret_uploads";
+
+fn pending_invite_secret_uploads(tx: &impl WasmSqlBackend) -> Result<BTreeSet<String>, MLSError> {
+    let Some(raw) = tx.get_account_meta(PENDING_INVITE_SECRET_UPLOADS)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub(crate) fn queue_invite_secret_upload(
+    tx: &impl WasmSqlBackend,
+    id: &str,
+    ts: i64,
+) -> Result<(), MLSError> {
+    let mut pending = pending_invite_secret_uploads(tx)?;
+    if pending.insert(id.to_owned()) {
+        tx.put_account_meta(
+            PENDING_INVITE_SECRET_UPLOADS,
+            &serde_json::to_string(&pending)?,
+            ts,
+        )?;
+    }
+    Ok(())
+}
+
+fn remove_invite_secret_upload(
+    tx: &impl WasmSqlBackend,
+    id: &str,
+    ts: i64,
+) -> Result<(), MLSError> {
+    let mut pending = pending_invite_secret_uploads(tx)?;
+    if pending.remove(id) {
+        if pending.is_empty() {
+            tx.delete_account_meta(PENDING_INVITE_SECRET_UPLOADS)?;
+        } else {
+            tx.put_account_meta(
+                PENDING_INVITE_SECRET_UPLOADS,
+                &serde_json::to_string(&pending)?,
+                ts,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn forget_local_invite_secret(
+    tx: &impl WasmSqlBackend,
+    id: &str,
+    ts: i64,
+) -> Result<(), MLSError> {
+    tx.delete_account_meta(&invite_link::local_invite_link_secret_key(id))?;
+    remove_invite_secret_upload(tx, id, ts)
+}
+
+pub(crate) fn clear_staged_invite_create(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    id: &str,
+) -> Result<bool, MLSError> {
+    let key = invite_link::pending_invite_link_create_key(cid);
+    if tx
+        .get_account_meta(&key)?
+        .and_then(|raw| serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok())
+        .is_some_and(|pending| pending.invite_link_id == id)
+    {
+        tx.delete_account_meta(&key)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn discard_expired_invite_create(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    id: &str,
+    ts: i64,
+) -> Result<(), MLSError> {
+    // A verified Welcome can already have installed the link without its create echo.
+    if clear_staged_invite_create(tx, cid, id)?
+        && !stored_invite_links(tx, cid)?.active.contains_key(id)
+    {
+        forget_local_invite_secret(tx, id, ts)?;
+    }
+    Ok(())
+}
 
 fn to_js_val<T: serde::Serialize>(val: &T) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(val).map_err(|e| JsValue::from_str(&e.to_string()))
@@ -285,6 +371,37 @@ pub fn parse_invite_link_url_js(raw_url_or_fragment: String) -> Result<JsValue, 
 }
 
 impl WasmMlsClient {
+    pub(crate) async fn retry_pending_invite_secret_uploads(&self) -> Result<(), MLSError> {
+        let db = self.require_db_mls()?;
+        for id in pending_invite_secret_uploads(db.backend())? {
+            if let Err(error) = self.upload_pending_invite_secret(&id).await {
+                tracing::warn!(%error, "OwnerMailbox invite secret upload remains pending");
+            }
+        }
+        Ok(())
+    }
+
+    async fn upload_pending_invite_secret(&self, id: &str) -> Result<(), MLSError> {
+        let db = self.require_db_mls()?;
+        if !pending_invite_secret_uploads(db.backend())?.contains(id) {
+            return Ok(());
+        }
+        let key = invite_link::local_invite_link_secret_key(id);
+        if let Some(raw) = db.backend().get_account_meta(&key)? {
+            let record: AdminInviteLinkSecretRecord = serde_json::from_str(&raw)?;
+            let links = stored_invite_links(db.backend(), &record.conversation_id)?;
+            if links.active.contains_key(id) {
+                self.put_owner_mailbox_invite_link_secret_impl(&record)
+                    .await?;
+                if db.backend().get_account_meta(&key)?.is_none() {
+                    self.delete_owner_mailbox_invite_link_secret_impl(id)
+                        .await?;
+                }
+            }
+        }
+        db.write_tx(|tx| remove_invite_secret_upload(tx, id, now_ms()))
+    }
+
     fn require_active_enrolled_session(
         &self,
     ) -> Result<
@@ -417,89 +534,177 @@ impl WasmMlsClient {
             .or(default_desc);
         let inviter_handle = input.inviter_handle.filter(|s| !s.trim().is_empty());
 
-        let invite_secret: [u8; 32] = random_array()?;
-        let preview_nonce: [u8; 12] = random_array()?;
-        let invite_link_id = uuid::Uuid::new_v4().to_string();
-        let transition_id = uuid::Uuid::new_v4().to_string();
-        let signed_at = chat_wire::now_rfc3339_millis();
-
-        let keys = invite_link::derive_invite_link_keys(&invite_secret);
-        let preview_plaintext = InviteLinkPreviewPlaintext {
-            conversation_id: cid.to_owned(),
-            title,
-            description,
-            inviter_handle,
-        };
-        let encrypted_preview = invite_link::encrypt_invite_preview(
-            &keys.preview_key,
-            &preview_nonce,
-            &invite_link_id,
-            &sequencer_did,
-            &preview_plaintext,
-        )?;
         let mode: InviteLinkMode = input.mode.into();
+        let mode_str = mode.as_wire_str();
+        let signer_key_id = derive_key_id(signer.public());
+        let pending_key = invite_link::pending_invite_link_create_key(cid);
+        let db = self.require_db_mls()?;
 
-        let mut body = json!({
-            "$type": "blue.catbird.chat.defs#inviteLinkCreateBody",
-            "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-CREATE\0",
-            "conversationId": cid,
-            "transitionId": transition_id,
-            "actorDid": self.account_did,
-            "actorDeviceId": canonical_dev_id,
-            "keyId": derive_key_id(signer.public()),
-            "authGeneration": auth_gen,
-            "prior": prior,
-            "next": next,
-            "inviteLinkId": invite_link_id,
-            "invitePublicKey": STANDARD.encode(keys.public_key),
-            "inviteKeyId": keys.key_id,
-            "mode": mode.as_wire_str(),
-            "previewSha256": STANDARD.encode(encrypted_preview.sha256),
-            "previewNonce": STANDARD.encode(encrypted_preview.nonce),
-            "idempotencyKey": transition_id,
-            "signedAt": signed_at,
-        });
-        if let Some(ref dids) = allowed_dids {
-            body["allowedDids"] = json!(dids);
-        }
-        if let Some(max_uses) = input.max_uses {
-            body["maxUses"] = json!(max_uses);
-        }
-        if let Some(ref exp) = input.expires_at {
-            body["expiresAt"] = json!(exp);
-        }
-        if let Some(ref replace) = replace_id {
-            body["replaceInviteLinkId"] = json!(replace);
-        }
+        let existing_pending = db
+            .backend()
+            .get_account_meta(&pending_key)?
+            .and_then(|raw| serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok())
+            .filter(|p| {
+                p.matches_request(
+                    &prior,
+                    &self.account_did,
+                    &canonical_dev_id,
+                    auth_gen,
+                    &signer_key_id,
+                    mode_str,
+                    &allowed_dids,
+                    input.max_uses,
+                    &input.expires_at,
+                    &replace_id,
+                    &title,
+                    &description,
+                    &inviter_handle,
+                )
+            });
 
-        let signed_request = chat_wire::sign_clean_chat_wrapper(
-            &self.account_did,
-            &canonical_dev_id,
-            Some(auth_gen),
-            CanonicalOperation::CreateInviteLink,
-            &body,
-            &signer,
-        )?;
+        let (invite_link_id, secret_record, submitted) = if let Some(pending) = existing_pending {
+            (
+                pending.invite_link_id,
+                pending.secret_record,
+                pending.submitted,
+            )
+        } else {
+            let invite_secret: [u8; 32] = random_array()?;
+            let preview_nonce: [u8; 12] = random_array()?;
+            let invite_link_id = uuid::Uuid::new_v4().to_string();
+            let transition_id = uuid::Uuid::new_v4().to_string();
+            let signed_at = chat_wire::now_rfc3339_millis();
+
+            let keys = invite_link::derive_invite_link_keys(&invite_secret);
+            let preview_plaintext = InviteLinkPreviewPlaintext {
+                conversation_id: cid.to_owned(),
+                title: title.clone(),
+                description: description.clone(),
+                inviter_handle: inviter_handle.clone(),
+            };
+            let encrypted_preview = invite_link::encrypt_invite_preview(
+                &keys.preview_key,
+                &preview_nonce,
+                &invite_link_id,
+                &sequencer_did,
+                &preview_plaintext,
+            )?;
+
+            let mut body = json!({
+                "$type": "blue.catbird.chat.defs#inviteLinkCreateBody",
+                "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-CREATE\0",
+                "conversationId": cid,
+                "transitionId": transition_id,
+                "actorDid": self.account_did,
+                "actorDeviceId": canonical_dev_id,
+                "keyId": signer_key_id,
+                "authGeneration": auth_gen,
+                "prior": prior,
+                "next": next,
+                "inviteLinkId": invite_link_id,
+                "invitePublicKey": STANDARD.encode(keys.public_key),
+                "inviteKeyId": keys.key_id,
+                "mode": mode_str,
+                "previewSha256": STANDARD.encode(encrypted_preview.sha256),
+                "previewNonce": STANDARD.encode(encrypted_preview.nonce),
+                "idempotencyKey": transition_id,
+                "signedAt": signed_at,
+            });
+            if let Some(ref dids) = allowed_dids {
+                body["allowedDids"] = json!(dids);
+            }
+            if let Some(max_uses) = input.max_uses {
+                body["maxUses"] = json!(max_uses);
+            }
+            if let Some(ref exp) = input.expires_at {
+                body["expiresAt"] = json!(exp);
+            }
+            if let Some(ref replace) = replace_id {
+                body["replaceInviteLinkId"] = json!(replace);
+            }
+
+            let signed_request = chat_wire::sign_clean_chat_wrapper(
+                &self.account_did,
+                &canonical_dev_id,
+                Some(auth_gen),
+                CanonicalOperation::CreateInviteLink,
+                &body,
+                &signer,
+            )?;
+            let submitted = json!({
+                "signedRequest": signed_request,
+                "encryptedPreview": { "$bytes": STANDARD.encode(&encrypted_preview.ciphertext) },
+            });
+            let secret_record = AdminInviteLinkSecretRecord::new(
+                invite_link_id.clone(),
+                cid.to_owned(),
+                sequencer_did.clone(),
+                &invite_secret,
+                signed_at,
+            )?;
+            let pending = invite_link::PendingInviteLinkCreate {
+                prior: prior.clone(),
+                next: next.clone(),
+                actor_did: self.account_did.clone(),
+                actor_device_id: canonical_dev_id.clone(),
+                auth_generation: auth_gen,
+                key_id: signer_key_id,
+                mode: mode_str.to_owned(),
+                allowed_dids: allowed_dids.clone(),
+                max_uses: input.max_uses,
+                expires_at: input.expires_at.clone(),
+                replace_id: replace_id.clone(),
+                title,
+                description,
+                inviter_handle,
+                invite_link_id: invite_link_id.clone(),
+                secret_record: secret_record.clone(),
+                submitted: submitted.clone(),
+            };
+            let stage_ts = now_ms();
+            let secret_json = serde_json::to_string(&secret_record)?;
+            let pending_json = serde_json::to_string(&pending)?;
+            db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &invite_link::local_invite_link_secret_key(&invite_link_id),
+                    &secret_json,
+                    stage_ts,
+                )?;
+                tx.put_account_meta(&pending_key, &pending_json, stage_ts)
+            })?;
+            (invite_link_id, secret_record, submitted)
+        };
+
         let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
-            &signed_request,
+            &submitted["signedRequest"],
             SignedMutationKind::InviteLinkCreate,
             signer.public(),
         )?;
-
-        let submitted = json!({
-            "signedRequest": signed_request,
-            "encryptedPreview": { "$bytes": STANDARD.encode(&encrypted_preview.ciphertext) },
-        });
         let wire_body = serde_json::to_vec(&submitted)
             .map_err(|e| MLSError::Internal(format!("serialize createInviteLink body: {e}")))?;
 
-        let resp_bytes = self
+        let resp_bytes = match self
             .ds_post_json(
                 &session_token,
                 "blue.catbird.chat.createInviteLink",
                 wire_body,
             )
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if http_refusal(&error).is_some_and(|(status, code)| {
+                    chat_wire::group_creation_refusal_is_expired(status, code.as_deref())
+                }) {
+                    // The sequencer checks committed replay before terminal expiry. Retire
+                    // only this uncommitted stage so the next attempt can sign again.
+                    db.write_tx(|tx| {
+                        discard_expired_invite_create(tx, cid, &invite_link_id, now_ms())
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         let answer: Value = serde_json::from_slice(&resp_bytes)
             .map_err(|e| MLSError::Internal(format!("parse createInviteLink response: {e}")))?;
 
@@ -514,31 +719,39 @@ impl WasmMlsClient {
         )
         .await?;
 
+        let secret_bytes = secret_record.invite_secret_bytes()?;
         let invite_url =
-            invite_link::encode_invite_link_url(&invite_link_id, &invite_secret, &sequencer_did)?;
-        let secret_record = AdminInviteLinkSecretRecord::new(
-            invite_link_id.clone(),
-            cid.to_owned(),
-            sequencer_did.clone(),
-            &invite_secret,
-            signed_at,
-        )?;
+            invite_link::encode_invite_link_url(&invite_link_id, &secret_bytes, &sequencer_did)?;
         let next_str = serde_json::to_string(&next)?;
         let verified_link =
             VerifiedActiveInviteLink::from_create_body(&verified_body, seq.max(0) as u64)?;
+        let created_ts = invite_link::invite_entry_received_at(&answer["entry"])?;
         let ts = now_ms();
+        let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.require_db_mls()?.write_tx(|tx| {
+            if !chat_wire::steps_from_local(
+                &prior,
+                &next,
+                self.local_coordinates(cid)?.as_ref(),
+                true,
+                cid,
+            )? {
+                // Sync already verified this transition while the HTTP reply was in flight.
+                return Ok(None);
+            }
             let mut table = stored_invite_links(tx, cid)?;
-            table.apply_link_created(verified_link, replace_id.as_deref())?;
+            table.apply_link_created_at(verified_link, replace_id.as_deref(), Some(created_ts))?;
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
             tx.put_account_meta(
                 &invite_link::local_invite_link_secret_key(&invite_link_id),
-                &serde_json::to_string(&secret_record)?,
+                &secret_json,
                 ts,
             )?;
+            clear_staged_invite_create(tx, cid, &invite_link_id)?;
+            queue_invite_secret_upload(tx, &invite_link_id, ts)?;
             if let Some(ref old_id) = replace_id {
-                tx.delete_account_meta(&invite_link::local_invite_link_secret_key(old_id))?;
+                forget_local_invite_secret(tx, old_id, ts)?;
             }
             let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
@@ -558,10 +771,7 @@ impl WasmMlsClient {
                 .await;
         }
 
-        if let Err(err) = self
-            .put_owner_mailbox_invite_link_secret_impl(&secret_record)
-            .await
-        {
+        if let Err(err) = self.upload_pending_invite_secret(&invite_link_id).await {
             tracing::warn!(
                 %err,
                 invite_link_id = %invite_link_id,
@@ -642,7 +852,7 @@ impl WasmMlsClient {
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
-            tx.delete_account_meta(&invite_link::local_invite_link_secret_key(&link_id))?;
+            forget_local_invite_secret(tx, &link_id, ts)?;
             let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
                 if seq == c.last_seq.saturating_add(1) {
@@ -1298,7 +1508,7 @@ impl WasmMlsClient {
         )
         .await?;
 
-        let received_at = answer["entry"]["receivedAt"].as_str().unwrap_or(&signed_at);
+        let received_at = invite_link::invite_entry_received_at(&answer["entry"])?;
         let recovery_opt = answer
             .get("recovery")
             .or_else(|| answer["entry"].get("recovery"))
@@ -1359,12 +1569,21 @@ impl WasmMlsClient {
         }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
-        let fulfilled_welcome = if recovery_opt.is_some() {
+        let fulfilled_welcome = if let Some(recovery_id) =
+            recovery_opt.and_then(|recovery| recovery["recoveryRequestId"].as_str())
+        {
             match self
-                .fulfill_leaf_recovery(&session_token, &canonical_dev_id, &signer, auth_gen, cid)
+                .fulfill_approved_invite_request(
+                    &session_token,
+                    &canonical_dev_id,
+                    &signer,
+                    auth_gen,
+                    cid,
+                    recovery_id,
+                )
                 .await
             {
-                Ok(n) => n > 0,
+                Ok(fulfilled) => fulfilled,
                 Err(err) => {
                     tracing::warn!(
                         %err,
@@ -1679,5 +1898,137 @@ impl WasmMlsClient {
             .await
             .map_err(mls_to_js_err)?;
         to_js_val(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catbird_mls::storage::driver_wasm::WasmAccountDb;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn terminal_expiry_discards_only_the_matching_uncommitted_secret() {
+        let conn = crate::sqlite_conn::SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
+        let db = WasmAccountDb::new(conn);
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let link = "11111111-2222-4333-8444-555555555555";
+        let other = "22222222-3333-4444-8555-666666666666";
+        let stage_key = invite_link::pending_invite_link_create_key(cid);
+        let secret_key = invite_link::local_invite_link_secret_key(link);
+        let other_key = invite_link::local_invite_link_secret_key(other);
+        let secret = AdminInviteLinkSecretRecord::new(
+            link.into(),
+            cid.into(),
+            "did:web:chat.catbird.blue".into(),
+            &[9; 32],
+            "2026-12-02T11:00:00.000Z".into(),
+        )
+        .unwrap();
+        let stage = invite_link::PendingInviteLinkCreate {
+            prior: json!({}),
+            next: json!({}),
+            actor_did: "did:plc:actor".into(),
+            actor_device_id: other.into(),
+            auth_generation: 1,
+            key_id: "key".into(),
+            mode: "open".into(),
+            allowed_dids: None,
+            max_uses: None,
+            expires_at: None,
+            replace_id: None,
+            title: "Group".into(),
+            description: None,
+            inviter_handle: None,
+            invite_link_id: link.into(),
+            secret_record: secret.clone(),
+            submitted: json!({}),
+        };
+        db.write_tx(|tx| {
+            tx.put_account_meta(&stage_key, &serde_json::to_string(&stage)?, 1)?;
+            tx.put_account_meta(&secret_key, &serde_json::to_string(&secret)?, 1)?;
+            tx.put_account_meta(&other_key, "{}", 1)
+        })
+        .unwrap();
+
+        db.write_tx(|tx| discard_expired_invite_create(tx, cid, other, 2))
+            .unwrap();
+        assert!(db.backend().get_account_meta(&stage_key).unwrap().is_some());
+        assert!(db.backend().get_account_meta(&other_key).unwrap().is_some());
+        db.write_tx(|tx| discard_expired_invite_create(tx, cid, link, 3))
+            .unwrap();
+        assert!(db.backend().get_account_meta(&stage_key).unwrap().is_none());
+        assert!(db
+            .backend()
+            .get_account_meta(&secret_key)
+            .unwrap()
+            .is_none());
+        assert!(db.backend().get_account_meta(&other_key).unwrap().is_some());
+
+        db.write_tx(|tx| {
+            let mut table = stored_invite_links(tx, cid)?;
+            table.apply_link_created(
+                VerifiedActiveInviteLink {
+                    invite_link_id: link.into(),
+                    invite_public_key: invite_link::derive_invite_link_keys(&[9; 32]).public_key,
+                    mode: InviteLinkMode::Open,
+                    allowed_dids: None,
+                    max_uses: None,
+                    use_count: 0,
+                    expires_at: None,
+                    created_seq: 1,
+                    denied_did_hashes_after_created_seq: Vec::new(),
+                },
+                None,
+            )?;
+            store_invite_links(tx, cid, &table, 4)?;
+            tx.put_account_meta(&stage_key, &serde_json::to_string(&stage)?, 4)?;
+            tx.put_account_meta(&secret_key, &serde_json::to_string(&secret)?, 4)
+        })
+        .unwrap();
+        db.write_tx(|tx| discard_expired_invite_create(tx, cid, link, 5))
+            .unwrap();
+        assert!(db.backend().get_account_meta(&stage_key).unwrap().is_none());
+        assert!(db
+            .backend()
+            .get_account_meta(&secret_key)
+            .unwrap()
+            .is_some());
+    }
+
+    #[wasm_bindgen_test]
+    fn invite_secret_upload_queue_survives_failure_and_cancels_on_revoke() {
+        let conn = crate::sqlite_conn::SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
+        let db = WasmAccountDb::new(conn);
+        let pending = "11111111-2222-4333-8444-555555555555";
+        let other = "22222222-3333-4444-8555-666666666666";
+        let pending_secret = invite_link::local_invite_link_secret_key(pending);
+        db.write_tx(|tx| {
+            tx.put_account_meta(&pending_secret, "{}", 1)?;
+            queue_invite_secret_upload(tx, pending, 1)?;
+            queue_invite_secret_upload(tx, other, 1)
+        })
+        .unwrap();
+
+        let failed = db.write_tx::<()>(|tx| {
+            remove_invite_secret_upload(tx, pending, 2)?;
+            Err(MLSError::Internal("interrupted update".into()))
+        });
+        assert!(failed.is_err());
+        assert!(pending_invite_secret_uploads(db.backend())
+            .unwrap()
+            .contains(pending));
+
+        db.write_tx(|tx| forget_local_invite_secret(tx, pending, 3))
+            .unwrap();
+        assert!(db
+            .backend()
+            .get_account_meta(&pending_secret)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            pending_invite_secret_uploads(db.backend()).unwrap(),
+            BTreeSet::from([other.to_owned()])
+        );
     }
 }

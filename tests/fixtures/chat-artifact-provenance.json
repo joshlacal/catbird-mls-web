@@ -1,5 +1,5 @@
 {
-  "coreRevision": "a050ef1002a30f693add0923ccbe0398ac7380e8",
+  "coreRevision": "78ade1c8b5ff328953534f9d3808f74a67c13af9",
   "artifacts": [
     {
       "target": "src/generated/blue.catbird.chat.defs.json",
@@ -23,16 +23,16 @@
     }
   ],
   "wasmPackage": {
-    "coreRevision": "a050ef1002a30f693add0923ccbe0398ac7380e8",
+    "coreRevision": "78ade1c8b5ff328953534f9d3808f74a67c13af9",
     "labyrinthRevision": "e1feeec7ba04448f0ca50481f585ce1b71ff8250",
-    "catbirdAtprotoRevision": "b39659251de1ff6b658078159b0628ccae57ae82",
-    "petrelRevision": "f91538565ddb99797fd869c0065c8b809372f0e7",
-    "petrelCatbirdRevision": "e3dd5d960e210daeb06fa2bd1fef16d155ceef3c",
-    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), release for wasm32-unknown-unknown",
+    "catbirdAtprotoRevision": "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f",
+    "petrelRevision": "4d1ab9a18fc4b439fbc239d87d188369f6345d32",
+    "petrelCatbirdRevision": "d0de61f1abf1b15defb09b9d6312c978ba345a7f",
+    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133, release for wasm32-unknown-unknown",
     "files": {
       "catbird_mls_web.d.ts": "3964f104123236d2a897e6a2f8b81f27ebb25aa9e35dc30e7eeae6544533f07c",
-      "catbird_mls_web.js": "83d4fcb1960e47c560362c462b776721e51eac54e8d39f0032032e1c26321ad1",
-      "catbird_mls_web_bg.wasm": "62f1e593b0abdba1541d494bcdfb930ccbcd074e907006e1baf3de34ef016dbd",
+      "catbird_mls_web.js": "178f9cb34ceb580f8e34a8866fdc1fea742aee9cc57bca9d4878d085b688621f",
+      "catbird_mls_web_bg.wasm": "b24836710596fe0d7f97850a9f447afd4705cb41c572aa24e9a70a6fd5f6e30e",
       "catbird_mls_web_bg.wasm.d.ts": "e399d151c47872df18160e8eb01c83f2587158b6d88098a9377deff0889a2b6b",
       "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
     }

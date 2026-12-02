@@ -467,6 +467,38 @@ pub(crate) fn stored_invite_links(
     }
 }
 
+pub(crate) fn stored_local_coordinates(
+    backend: &impl WasmSqlBackend,
+    cid: &str,
+) -> Result<Option<Value>, MLSError> {
+    backend
+        .get_account_meta(&format!("conversation_coords:{cid}"))?
+        .map(|raw| chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid)))
+        .transpose()
+}
+
+pub(crate) fn invite_sync_entry_steps(
+    tx: &impl WasmSqlBackend,
+    conversation: &ConversationRow,
+    seq: i64,
+    prior: &Value,
+    next: &Value,
+    actor_did: &str,
+    own: bool,
+) -> Result<bool, MLSError> {
+    if conversation.last_seq >= seq {
+        return Ok(false);
+    }
+    let cid = &conversation.conversation_id;
+    let local = stored_local_coordinates(tx, cid)?;
+    let steps = chat_wire::steps_from_local(prior, next, local.as_ref(), own, cid)?;
+    if steps {
+        let roster = stored_roster(tx, cid)?;
+        chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
+    }
+    Ok(steps)
+}
+
 pub(crate) fn store_invite_links(
     tx: &impl WasmSqlBackend,
     cid: &str,
@@ -5617,13 +5649,7 @@ impl WasmMlsClient {
     /// `cid`'s current coordinate as this device last verified and recorded it, canonical;
     /// `None` before any was recorded.
     pub(crate) fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
-        self.require_db_mls()?
-            .backend()
-            .get_account_meta(&format!("conversation_coords:{cid}"))?
-            .map(|raw| {
-                chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid))
-            })
-            .transpose()
+        stored_local_coordinates(self.require_db_mls()?.backend(), cid)
     }
 
     /// A participant device's verified reset activation `verified` of `cid`, sequenced at
@@ -8941,23 +8967,20 @@ impl WasmMlsClient {
                 )
                 .await?;
                 let next = chat_wire::verify_state_version_step(&verified, cid)?;
-                let steps = chat_wire::steps_from_local(
-                    &verified["prior"],
-                    &next,
-                    self.local_coordinates(cid)?.as_ref(),
-                    actor_did == self.account_did && actor_dev == canonical_dev_id,
-                    cid,
-                )?;
-                if steps {
-                    let roster = stored_roster(db.backend(), cid)?;
-                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
-                }
                 let next_str = serde_json::to_string(&next)?;
                 db.write_tx(|tx| {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(());
                     };
-                    if steps {
+                    if invite_sync_entry_steps(
+                        tx,
+                        &c,
+                        entry_seq,
+                        &verified["prior"],
+                        &next,
+                        actor_did,
+                        actor_did == self.account_did && actor_dev == canonical_dev_id,
+                    )? {
                         let mut table = stored_invite_links(tx, cid)?;
                         match kind {
                             SignedMutationKind::InviteLinkCreate => {
@@ -9170,17 +9193,6 @@ impl WasmMlsClient {
                 )
                 .await?;
                 let next = chat_wire::verify_state_version_step(&verified_approve, cid)?;
-                let steps = chat_wire::steps_from_local(
-                    &verified_approve["prior"],
-                    &next,
-                    self.local_coordinates(cid)?.as_ref(),
-                    actor_did == self.account_did && actor_dev == canonical_dev_id,
-                    cid,
-                )?;
-                if steps {
-                    let roster = stored_roster(db.backend(), cid)?;
-                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
-                }
                 let redemption_req = entry.get("redemptionRequest").ok_or_else(|| {
                     MLSError::Cryptography(
                         "O8: joinRequestApprovedEntry missing embedded redemptionRequest".into(),
@@ -9249,7 +9261,15 @@ impl WasmMlsClient {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(());
                     };
-                    if steps {
+                    if invite_sync_entry_steps(
+                        tx,
+                        &c,
+                        entry_seq,
+                        &verified_approve["prior"],
+                        &next,
+                        actor_did,
+                        actor_did == self.account_did && actor_dev == canonical_dev_id,
+                    )? {
                         let mut table = stored_invite_links(tx, cid)?;
                         let link = table.active.get(invite_link_id).ok_or_else(|| {
                             MLSError::Cryptography(format!(

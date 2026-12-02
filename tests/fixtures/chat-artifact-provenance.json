@@ -1,5 +1,5 @@
 {
-  "coreRevision": "78ade1c8b5ff328953534f9d3808f74a67c13af9",
+  "coreRevision": "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a",
   "artifacts": [
     {
       "target": "src/generated/blue.catbird.chat.defs.json",
@@ -23,18 +23,18 @@
     }
   ],
   "wasmPackage": {
-    "coreRevision": "78ade1c8b5ff328953534f9d3808f74a67c13af9",
-    "labyrinthRevision": "e1feeec7ba04448f0ca50481f585ce1b71ff8250",
+    "coreRevision": "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a",
     "catbirdAtprotoRevision": "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f",
+    "labyrinthRevision": "e1feeec7ba04448f0ca50481f585ce1b71ff8250",
     "petrelRevision": "4d1ab9a18fc4b439fbc239d87d188369f6345d32",
     "petrelCatbirdRevision": "d0de61f1abf1b15defb09b9d6312c978ba345a7f",
-    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133, release for wasm32-unknown-unknown",
+    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133 (version_133), release for wasm32-unknown-unknown",
     "files": {
-      "catbird_mls_web.d.ts": "3964f104123236d2a897e6a2f8b81f27ebb25aa9e35dc30e7eeae6544533f07c",
-      "catbird_mls_web.js": "178f9cb34ceb580f8e34a8866fdc1fea742aee9cc57bca9d4878d085b688621f",
-      "catbird_mls_web_bg.wasm": "b24836710596fe0d7f97850a9f447afd4705cb41c572aa24e9a70a6fd5f6e30e",
-      "catbird_mls_web_bg.wasm.d.ts": "e399d151c47872df18160e8eb01c83f2587158b6d88098a9377deff0889a2b6b",
-      "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
+      "catbird_mls_web.d.ts": "45f2605d02f3b8591a87f8281cca884510b3927fa0a2c64462f056d53fc17dfe",
+      "catbird_mls_web.js": "d192fe682cf0307135327399ba378c8789d46e69f2ec97591f09e863ff9f5cc1",
+      "catbird_mls_web_bg.wasm": "b29d7601cb5dda894f1a2af1041d9e4b93a7044f13c931fb46c3504eae7d886f",
+      "catbird_mls_web_bg.wasm.d.ts": "42af97153dfee77a57b46e1611d1540fa9cb67798fe44747c8b6ded1663717e3",
+      "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
     }
   }
 }

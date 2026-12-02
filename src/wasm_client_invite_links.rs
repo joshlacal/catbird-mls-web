@@ -28,15 +28,15 @@ use catbird_mls::client::{
     RedeemInviteLinkResult, ResolveJoinRequestResult,
 };
 use catbird_mls::storage::driver_wasm::WasmSqlBackend;
-use catbird_mls::storage::{OpenMlsKvProvider, OpenMlsKvStorage};
+use catbird_mls::storage::{ConversationRow, OpenMlsKvProvider, OpenMlsKvStorage};
 use catbird_mls::MLSError;
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
 use crate::wasm_client::{mls_to_js_err, now_ms, now_secs, WasmMlsClient};
 use crate::wasm_client_group_creation::http_refusal;
 use crate::wasm_client_sync::{
-    apply_verified_invite_admission, store_invite_links, stored_invite_links, stored_roster,
-    verify_own_entry_answer, SignedChatSubmission,
+    apply_verified_invite_admission, store_invite_links, stored_invite_links,
+    stored_local_coordinates, stored_roster, verify_own_entry_answer, SignedChatSubmission,
 };
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
@@ -124,6 +124,47 @@ fn discard_expired_invite_create(
         forget_local_invite_secret(tx, id, ts)?;
     }
     Ok(())
+}
+
+fn invite_response_conversation(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    prior: &Value,
+    next: &Value,
+    seq: i64,
+) -> Result<Option<ConversationRow>, MLSError> {
+    let Some(conversation) = tx.get_conversation(cid)? else {
+        return Ok(None);
+    };
+    // The response, or an entry beyond it, already reached the verified cursor.
+    if conversation.last_seq >= seq {
+        return Ok(None);
+    }
+    let Some(local) = stored_local_coordinates(tx, cid)? else {
+        return Ok(None);
+    };
+    // An earlier response can record its coordinate before the cursor closes a gap.
+    if !chat_wire::steps_from_local(prior, next, Some(&local), true, cid)? {
+        return Ok(None);
+    }
+    Ok(Some(conversation))
+}
+
+fn store_invite_response_cursor(
+    tx: &impl WasmSqlBackend,
+    mut conversation: ConversationRow,
+    seq: i64,
+    ts: i64,
+) -> Result<Option<ConversationRow>, MLSError> {
+    let gap = if seq == conversation.last_seq.saturating_add(1) {
+        conversation.last_seq = seq;
+        None
+    } else {
+        Some(conversation.clone())
+    };
+    conversation.updated_at_ms = ts;
+    tx.upsert_conversation(&conversation)?;
+    Ok(gap)
 }
 
 fn to_js_val<T: serde::Serialize>(val: &T) -> Result<JsValue, JsValue> {
@@ -729,16 +770,10 @@ impl WasmMlsClient {
         let ts = now_ms();
         let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.require_db_mls()?.write_tx(|tx| {
-            if !chat_wire::steps_from_local(
-                &prior,
-                &next,
-                self.local_coordinates(cid)?.as_ref(),
-                true,
-                cid,
-            )? {
-                // Sync already verified this transition while the HTTP reply was in flight.
+            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            else {
                 return Ok(None);
-            }
+            };
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_created_at(verified_link, replace_id.as_deref(), Some(created_ts))?;
             store_invite_links(tx, cid, &table, ts)?;
@@ -753,17 +788,7 @@ impl WasmMlsClient {
             if let Some(ref old_id) = replace_id {
                 forget_local_invite_secret(tx, old_id, ts)?;
             }
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = ts;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            store_invite_response_cursor(tx, conversation, seq, ts)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self
@@ -848,22 +873,16 @@ impl WasmMlsClient {
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
         let gap_convo = self.require_db_mls()?.write_tx(|tx| {
+            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            else {
+                return Ok(None);
+            };
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
             forget_local_invite_secret(tx, &link_id, ts)?;
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = ts;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            store_invite_response_cursor(tx, conversation, seq, ts)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self
@@ -1509,14 +1528,31 @@ impl WasmMlsClient {
         .await?;
 
         let received_at = invite_link::invite_entry_received_at(&answer["entry"])?;
-        let recovery_opt = answer
+        let auth = answer
             .get("recovery")
             .or_else(|| answer["entry"].get("recovery"))
-            .filter(|v| !v.is_null());
+            .filter(|v| !v.is_null())
+            .map(|recovery| {
+                invite_link::verified_join_add_from_entry(
+                    cid,
+                    &verified_redemption,
+                    recovery,
+                    kp_ref,
+                    next_gen,
+                    Some(&jr_id),
+                    seq.max(0) as u64,
+                )
+            })
+            .transpose()?;
+        let approved_recovery_id = auth.as_ref().map(|auth| auth.recovery_request_id.clone());
 
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
         let gap_convo = db.write_tx(|tx| {
+            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            else {
+                return Ok(None);
+            };
             let mut table = stored_invite_links(tx, cid)?;
             let already_pending = stored_roster(tx, cid)?
                 .as_ref()
@@ -1527,19 +1563,6 @@ impl WasmMlsClient {
             } else {
                 Some(InviteLinkMode::ApprovalRequired)
             };
-            let auth = recovery_opt
-                .map(|recovery| {
-                    invite_link::verified_join_add_from_entry(
-                        cid,
-                        &verified_redemption,
-                        recovery,
-                        kp_ref,
-                        next_gen,
-                        Some(&jr_id),
-                        seq.max(0) as u64,
-                    )
-                })
-                .transpose()?;
             table.apply_verified_redemption(
                 invite_link_id,
                 expected_mode,
@@ -1550,17 +1573,7 @@ impl WasmMlsClient {
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
             apply_verified_invite_admission(tx, cid, req_did, seq, ts)?;
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = ts;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            store_invite_response_cursor(tx, conversation, seq, ts)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self
@@ -1569,9 +1582,7 @@ impl WasmMlsClient {
         }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
-        let fulfilled_welcome = if let Some(recovery_id) =
-            recovery_opt.and_then(|recovery| recovery["recoveryRequestId"].as_str())
-        {
+        let fulfilled_welcome = if let Some(recovery_id) = approved_recovery_id.as_deref() {
             match self
                 .fulfill_approved_invite_request(
                     &session_token,
@@ -1904,8 +1915,81 @@ impl WasmMlsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wasm_client_sync::invite_sync_entry_steps;
     use catbird_mls::storage::driver_wasm::WasmAccountDb;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn invite_response_skips_a_verified_echo_or_later_commit() {
+        let conn = crate::sqlite_conn::SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
+        let db = WasmAccountDb::new(conn);
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let actor = "did:plc:actor";
+        let key = format!("conversation_coords:{cid}");
+        let group_id = [7; 16];
+        let mut row = ConversationRow {
+            conversation_id: cid.into(),
+            group_id: group_id.to_vec(),
+            generation: 1,
+            epoch: 0,
+            last_seq: 10,
+            sequencer_did: "did:web:chat.catbird.blue".into(),
+            space_uri: None,
+            title: None,
+            unread_count: 0,
+            updated_at_ms: 1,
+        };
+        let prior = json!({
+            "conversationId": cid,
+            "groupId": {"$bytes": STANDARD.encode(group_id)},
+            "groupContextHash": {"$bytes": STANDARD.encode([7; 32])},
+            "confirmationTag": {"$bytes": STANDARD.encode([8; 32])},
+            "generation": 1, "epoch": 0, "stateVersion": 4, "lifecycle": "active",
+        });
+        let mut next = prior.clone();
+        next["stateVersion"] = json!(5);
+        db.write_tx(|tx| {
+            tx.upsert_conversation(&row)?;
+            tx.put_account_meta(&key, &serde_json::to_string(&prior)?, 1)?;
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+
+        db.write_tx(|tx| {
+            // The response's coordinates were applied while its contiguous cursor was held.
+            tx.put_account_meta(&key, &serde_json::to_string(&next)?, 2)?;
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(!invite_sync_entry_steps(
+                tx, &row, 11, &prior, &next, actor, true
+            )?);
+
+            // A cursor behind the response does not justify accepting different coordinates.
+            let mut different = next.clone();
+            different["groupContextHash"] = json!({"$bytes": STANDARD.encode([9; 32])});
+            tx.put_account_meta(&key, &serde_json::to_string(&different)?, 2)?;
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11).is_err());
+
+            // Ordinary sync consumed the echo and then verified a peer's next MLS Commit.
+            let mut newer = next.clone();
+            newer["stateVersion"] = json!(6);
+            newer["epoch"] = json!(1);
+            row.last_seq = 12;
+            row.epoch = 1;
+            tx.upsert_conversation(&row)?;
+            tx.put_account_meta(&key, &serde_json::to_string(&newer)?, 3)?;
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(!invite_sync_entry_steps(
+                tx, &row, 11, &prior, &next, actor, true
+            )?);
+            assert_eq!(
+                serde_json::from_str::<Value>(&tx.get_account_meta(&key)?.unwrap())?,
+                newer
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[wasm_bindgen_test]
     fn terminal_expiry_discards_only_the_matching_uncommitted_secret() {

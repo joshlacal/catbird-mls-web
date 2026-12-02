@@ -49,7 +49,10 @@ use catbird_mls::{ConversationSyncFailure, MLSError};
 
 use crate::wasm_archive_policy;
 use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREATION_RESIGNED};
-use crate::wasm_client_sync::{apply_verified_roster_effects, store_roster};
+use crate::wasm_client_sync::{
+    apply_verified_roster_effects, consume_verified_join_add, purge_pending_join_adds_for_dids,
+    record_invite_link_removals, store_roster,
+};
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE, CIPHERSUITE_NAME};
 use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
@@ -1600,15 +1603,17 @@ impl WasmMlsClient {
             "signedAt": chat_wire::now_rfc3339_millis(),
         });
         // Verified as the transition signed here: its signed `next` is the new state.
-        self.submit_signed_chat_op(
-            &session_token,
-            &canonical_dev_id,
-            Some(auth_gen),
-            CanonicalOperation::SubmitTransition,
-            &policy_body,
-            &signer,
-        )
-        .await?;
+        let answer = self
+            .submit_signed_chat_op(
+                &session_token,
+                &canonical_dev_id,
+                Some(auth_gen),
+                CanonicalOperation::SubmitTransition,
+                &policy_body,
+                &signer,
+            )
+            .await?;
+        let policy_seq = answer["entry"]["seq"].as_i64().unwrap_or_default();
         let coords_str =
             serde_json::to_string(&next_coords).map_err(|e| MLSError::Internal(e.to_string()))?;
         let ts = now_ms();
@@ -1629,6 +1634,9 @@ impl WasmMlsClient {
                 &policy_body,
                 ts,
             )?;
+            let removed_dids =
+                chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &policy_body);
+            record_invite_link_removals(tx, conversation_id, &removed_dids, policy_seq, ts)?;
             Ok(row)
         })?;
         let _ = self
@@ -2847,6 +2855,16 @@ impl WasmMlsClient {
                 .and_then(SignedMutationKind::from_type_id)
             {
                 apply_verified_roster_effects(tx, cid, kind, body, ts)?;
+                let removed_dids = chat_wire::removed_participants(kind, body);
+                if kind == SignedMutationKind::CommitTransition {
+                    record_invite_link_removals(tx, cid, &removed_dids, seq, ts)?;
+                } else if kind == SignedMutationKind::LeaveCommitFulfillment {
+                    purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ts)?;
+                } else if kind == SignedMutationKind::LeafRecoveryFulfillment {
+                    if let Some(rec_id) = body["recoveryRequestId"].as_str() {
+                        consume_verified_join_add(tx, cid, rec_id, ts)?;
+                    }
+                }
             }
             remove_commit_transition(tx, cid, transition_id)?;
             prune_commit_transitions(tx, cid, generation, epoch, false)?;

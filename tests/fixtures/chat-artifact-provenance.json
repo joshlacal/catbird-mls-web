@@ -1,10 +1,10 @@
 {
-  "coreRevision": "786edfa61e9b9565779301c20bb50d7beedc1e5b",
+  "coreRevision": "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a",
   "artifacts": [
     {
       "target": "src/generated/blue.catbird.chat.defs.json",
       "source": "src/orchestrator/generated/blue.catbird.chat.defs.json",
-      "sha256": "d79055956ec1ab2aa12b7236ded315291c1e4497968444b8d7f7debc992da08f"
+      "sha256": "caeab7f00b129dbd476d06684ae00a01f8ca3f490e34b2a6ffcf6d5086f9370b"
     },
     {
       "target": "tests/fixtures/mls_chat_signing_domain_vectors.json",
@@ -23,18 +23,18 @@
     }
   ],
   "wasmPackage": {
-    "coreRevision": "786edfa61e9b9565779301c20bb50d7beedc1e5b",
+    "coreRevision": "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a",
+    "catbirdAtprotoRevision": "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f",
     "labyrinthRevision": "e1feeec7ba04448f0ca50481f585ce1b71ff8250",
-    "catbirdAtprotoRevision": "8089d162141807a62887bf76c93943dc2de78808",
-    "petrelRevision": "f91538565ddb99797fd869c0065c8b809372f0e7",
-    "petrelCatbirdRevision": "e1e2368f99d160113d915e387a86efbca26e31cf",
-    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), release for wasm32-unknown-unknown",
+    "petrelRevision": "4d1ab9a18fc4b439fbc239d87d188369f6345d32",
+    "petrelCatbirdRevision": "d0de61f1abf1b15defb09b9d6312c978ba345a7f",
+    "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133 (version_133), release for wasm32-unknown-unknown",
     "files": {
-      "catbird_mls_web.d.ts": "31881df6e2dbe9a613f1f13bf93780eb5820e39ff004adb8a1c83a305c9a5fcd",
-      "catbird_mls_web.js": "8ea6f9b34ceb1b8bf32e8a13a2b8ab6c24811b6696f022bc6a87032a28340d6f",
-      "catbird_mls_web_bg.wasm": "18d800577f2eb53912ac129a8d09c7794b90ddd9343fe8c7b185dc54ee40012b",
-      "catbird_mls_web_bg.wasm.d.ts": "21ad3aa2eaa1dbe7e50f04ba0b725145815e5c99c8e493dbc77dbd64ce1e8a8b",
-      "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
+      "catbird_mls_web.d.ts": "45f2605d02f3b8591a87f8281cca884510b3927fa0a2c64462f056d53fc17dfe",
+      "catbird_mls_web.js": "d192fe682cf0307135327399ba378c8789d46e69f2ec97591f09e863ff9f5cc1",
+      "catbird_mls_web_bg.wasm": "b29d7601cb5dda894f1a2af1041d9e4b93a7044f13c931fb46c3504eae7d886f",
+      "catbird_mls_web_bg.wasm.d.ts": "42af97153dfee77a57b46e1611d1540fa9cb67798fe44747c8b6ded1663717e3",
+      "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
     }
   }
 }

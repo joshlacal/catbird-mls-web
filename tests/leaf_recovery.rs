@@ -23,9 +23,7 @@ use catbird_mls::chat_v2::transcript::{
 };
 use catbird_mls::client::{chat_wire, REQUIRED_LABYRINTH_OAUTH_SCOPES};
 use catbird_mls::messaging::receive::PrivateMessagePlaintextEnvelope;
-use catbird_mls::metadata::{
-    decrypt_metadata_snapshot_plaintext, derive_metadata_key_from_group,
-};
+use catbird_mls::metadata::{decrypt_metadata_snapshot_plaintext, derive_metadata_key_from_group};
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::{ConversationRow, MessageRow};
 use catbird_mls_web::{SqliteConn, WasmMlsClient};
@@ -657,10 +655,9 @@ fn metadata_snapshot(db: &Db, cid: &str) -> Value {
 fn current_metadata_plaintext(db: &Db, cid: &str, snapshot: &Value) -> Vec<u8> {
     let row = db.backend().get_conversation(cid).unwrap().unwrap();
     let provider = db.openmls_provider().unwrap();
-    let mut group =
-        MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
-            .unwrap()
-            .unwrap();
+    let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
+        .unwrap()
+        .unwrap();
     let epoch = snapshot["coordinate"]["epoch"].as_u64().unwrap();
     assert_eq!(group.epoch().as_u64(), epoch);
     let version = snapshot["metadataVersion"].as_u64().unwrap();
@@ -669,7 +666,10 @@ fn current_metadata_plaintext(db: &Db, cid: &str, snapshot: &Value) -> Vec<u8> {
         .try_into()
         .unwrap();
     let ciphertext = chat_wire::json_bytes(&snapshot["ciphertext"]).unwrap();
-    assert_eq!(snapshot["ciphertextSize"].as_u64(), Some(ciphertext.len() as u64));
+    assert_eq!(
+        snapshot["ciphertextSize"].as_u64(),
+        Some(ciphertext.len() as u64)
+    );
     let declared_hash = chat_wire::json_bytes(&snapshot["ciphertextSha256"]).unwrap();
     let computed_hash = Sha256::digest(&ciphertext);
     assert_eq!(declared_hash.as_slice(), computed_hash.as_slice());
@@ -681,15 +681,8 @@ fn current_metadata_plaintext(db: &Db, cid: &str, snapshot: &Value) -> Vec<u8> {
         epoch,
     )
     .unwrap();
-    decrypt_metadata_snapshot_plaintext(
-        &key,
-        &row.group_id,
-        epoch,
-        version,
-        &nonce,
-        &ciphertext,
-    )
-    .unwrap()
+    decrypt_metadata_snapshot_plaintext(&key, &row.group_id, epoch, version, &nonce, &ciphertext)
+        .unwrap()
 }
 
 fn latest_archive_policy(db: &Db, cid: &str) -> Option<bool> {
@@ -1930,9 +1923,7 @@ async fn recovery_welcome_attests_the_roster() {
         cid
     };
     let valid = serve(&carol, &|cid| {
-        Some(
-            chat_wire::recovery_attestation_extension(cid, 0, Some(&carols), true).unwrap(),
-        )
+        Some(chat_wire::recovery_attestation_extension(cid, 0, Some(&carols), true).unwrap())
     });
     let legacy_no_policy = serve(&carol, &|cid| {
         Some(Extension::Unknown(
@@ -1967,9 +1958,7 @@ async fn recovery_welcome_attests_the_roster() {
             "a roster without the fulfiller's leaf",
             serve(&carol, &|cid| {
                 let bobs = roster_of(&[(&bob.did, "member", "active")]);
-                Some(
-                    chat_wire::recovery_attestation_extension(cid, 0, Some(&bobs), true).unwrap(),
-                )
+                Some(chat_wire::recovery_attestation_extension(cid, 0, Some(&bobs), true).unwrap())
             }),
         ),
         (
@@ -1984,13 +1973,8 @@ async fn recovery_welcome_attests_the_roster() {
             "a GroupInfo another member signed",
             serve(&eve, &|cid| {
                 Some(
-                    chat_wire::recovery_attestation_extension(
-                        cid,
-                        0,
-                        Some(&with_eve),
-                        true,
-                    )
-                    .unwrap(),
+                    chat_wire::recovery_attestation_extension(cid, 0, Some(&with_eve), true)
+                        .unwrap(),
                 )
             }),
         ),

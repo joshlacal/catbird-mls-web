@@ -25,6 +25,9 @@ use catbird_mls::client::deletion_authority::{
     self as deletion_authority, AppliedAccountDeletion, DeletionActorWrite,
     UnverifiedAccountDeletion, UnverifiedDeletionReason,
 };
+use catbird_mls::client::invite_link::{
+    self, InviteLinkMode, VerifiedActiveInviteLink, VerifiedInviteLinkTable,
+};
 use catbird_mls::client::send_counter::{
     advance_epoch_chain, classify_peer_send_counter, peer_send_continuity_key,
     peer_send_continuity_prefix, select_peer_counter_prior, send_counter_epoch_chain_key,
@@ -51,6 +54,9 @@ use catbird_mls::{ConversationSyncFailure, MLSError};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_client::{now_ms, uuid_v4, WasmMlsClient};
+use crate::wasm_client_invite_links::{
+    clear_staged_invite_create, forget_local_invite_secret, queue_invite_secret_upload,
+};
 use crate::wasm_client_mutations::{
     conversation_close_key, get_commit_transition, is_terminal_refusal, pending_send_key,
     prune_commit_transitions, remove_group_creation_journal,
@@ -61,6 +67,23 @@ const DID_DOC_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
+
+fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
+    let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
+        .as_array()
+        .map(|requests| {
+            requests
+                .iter()
+                .filter(|request| {
+                    target_request_id
+                        .is_none_or(|target| request["recoveryRequestId"].as_str() == Some(target))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    requests.sort_by_key(|request| request["requestedAt"].as_str());
+    requests
+}
 
 /// Validate the complete page before processing any entry or following its cursor.
 fn deletion_inventory_page(
@@ -315,7 +338,7 @@ fn acceptance_refused(what: impl std::fmt::Display) -> MLSError {
 /// exactly it (the entry kind for its body, its conversation, the very wrapper this device
 /// signed, so it verifies under this device's key) and its `coordinates` that request's signed
 /// `next`. Returns the verified entry seq.
-fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Result<i64, MLSError> {
+pub(crate) fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Result<i64, MLSError> {
     let refused =
         |what: String| MLSError::Cryptography(format!("unverified answer to own request: {what}"));
     let signed = &submitted["signedRequest"];
@@ -342,6 +365,7 @@ fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Result<i64, MLS
         .or_else(|| body.get("successor"))
         .or_else(|| body.get("retired"))
         .or_else(|| body.get("prior"))
+        .or_else(|| entry.get("next"))
         .ok_or_else(|| refused("signed request has no coordinate".into()))?;
     if entry["$type"] != entry_kind
         || returned_signed != submitted_signed
@@ -358,12 +382,12 @@ fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Result<i64, MLS
         .ok_or_else(|| refused("entry seq".into()))
 }
 
-struct SignedChatSubmission<'a> {
-    device_id: &'a str,
-    auth_generation: Option<i64>,
-    operation: CanonicalOperation,
-    body_value: &'a Value,
-    signer: &'a SignatureKeyPair,
+pub(crate) struct SignedChatSubmission<'a> {
+    pub(crate) device_id: &'a str,
+    pub(crate) auth_generation: Option<i64>,
+    pub(crate) operation: CanonicalOperation,
+    pub(crate) body_value: &'a Value,
+    pub(crate) signer: &'a SignatureKeyPair,
 }
 
 /// One conversation's sync pass, as its control-entry checks read it.
@@ -430,6 +454,162 @@ fn is_removal_refusal(error: &MLSError) -> bool {
         refusal_code(error).as_deref(),
         Some("ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval")
     )
+}
+
+/// `cid`'s locally verified invite-link & pending `joinAdd` state (`O8`, `Spec §5.5`).
+pub(crate) fn stored_invite_links(
+    backend: &impl WasmSqlBackend,
+    cid: &str,
+) -> Result<VerifiedInviteLinkTable, MLSError> {
+    match backend.get_account_meta(&invite_link::verified_invite_links_key(cid))? {
+        Some(raw) => serde_json::from_str(&raw).map_err(MLSError::from),
+        None => Ok(VerifiedInviteLinkTable::default()),
+    }
+}
+
+pub(crate) fn stored_local_coordinates(
+    backend: &impl WasmSqlBackend,
+    cid: &str,
+) -> Result<Option<Value>, MLSError> {
+    backend
+        .get_account_meta(&format!("conversation_coords:{cid}"))?
+        .map(|raw| chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid)))
+        .transpose()
+}
+
+pub(crate) fn invite_sync_entry_steps(
+    tx: &impl WasmSqlBackend,
+    conversation: &ConversationRow,
+    seq: i64,
+    prior: &Value,
+    next: &Value,
+    actor_did: &str,
+    own: bool,
+) -> Result<bool, MLSError> {
+    if conversation.last_seq >= seq {
+        return Ok(false);
+    }
+    let cid = &conversation.conversation_id;
+    let local = stored_local_coordinates(tx, cid)?;
+    let steps = chat_wire::steps_from_local(prior, next, local.as_ref(), own, cid)?;
+    if steps {
+        let roster = stored_roster(tx, cid)?;
+        chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
+    }
+    Ok(steps)
+}
+
+pub(crate) fn store_invite_links(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    table: &VerifiedInviteLinkTable,
+    ts: i64,
+) -> Result<(), MLSError> {
+    tx.put_account_meta(
+        &invite_link::verified_invite_links_key(cid),
+        &serde_json::to_string(table)?,
+        ts,
+    )
+}
+
+pub(crate) fn clear_invite_links(tx: &impl WasmSqlBackend, cid: &str) -> Result<(), MLSError> {
+    tx.delete_account_meta(&invite_link::verified_invite_links_key(cid))
+}
+
+/// Record admin-driven removals (kicks) into the verified invite-link table (`Spec §5.5`) and
+/// purge any pending `joinAdd` authorizations for removed DIDs. Never called for voluntary leaves.
+pub(crate) fn record_invite_link_removals(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    removed_dids: &[String],
+    removal_seq: i64,
+    ts: i64,
+) -> Result<(), MLSError> {
+    if removed_dids.is_empty() || removal_seq <= 0 {
+        return Ok(());
+    }
+    let mut table = stored_invite_links(tx, cid)?;
+    if table.active.is_empty() && table.pending_join_adds.is_empty() {
+        return Ok(());
+    }
+    let seq_u64 = removal_seq as u64;
+    for did in removed_dids {
+        table.apply_participant_removed(did, seq_u64)?;
+    }
+    store_invite_links(tx, cid, &table, ts)
+}
+
+/// Purge pending `joinAdd` authorizations for voluntarily leaving DIDs without adding them to
+/// `deniedDidHashesAfterCreatedSeq` (voluntary leavers may rejoin via active invite links).
+pub(crate) fn purge_pending_join_adds_for_dids(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    dids: &[String],
+    ts: i64,
+) -> Result<(), MLSError> {
+    if dids.is_empty() {
+        return Ok(());
+    }
+    let mut table = stored_invite_links(tx, cid)?;
+    let before = table.pending_join_adds.len();
+    table
+        .pending_join_adds
+        .retain(|_, auth| !dids.iter().any(|d| d == &auth.requester_did));
+    if table.pending_join_adds.len() != before {
+        store_invite_links(tx, cid, &table, ts)?;
+    }
+    Ok(())
+}
+
+/// Consume a verified `joinAdd` authorization after its `leafRecoveryFulfillmentEntry` lands.
+pub(crate) fn consume_verified_join_add(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    recovery_request_id: &str,
+    ts: i64,
+) -> Result<(), MLSError> {
+    let mut table = stored_invite_links(tx, cid)?;
+    if table
+        .pending_join_adds
+        .remove(recovery_request_id)
+        .is_some()
+    {
+        store_invite_links(tx, cid, &table, ts)?;
+    }
+    Ok(())
+}
+
+/// Apply an active-member admission from a verified `#inviteLinkRedemptionEntry` or
+/// `#joinRequestApprovedEntry` to `cid`'s verified roster and admission marker.
+pub(crate) fn apply_verified_invite_admission(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    actor_did: &str,
+    entry_seq: i64,
+    ts: i64,
+) -> Result<(), MLSError> {
+    let key = chat_wire::conversation_roster_key(cid);
+    if let Some(stored) = tx.get_account_meta(&key)? {
+        let mut roster: Value = serde_json::from_str(&stored)?;
+        if let Some(obj) = roster.as_object_mut() {
+            chat_wire::apply_active_member_admission(obj, actor_did);
+        }
+        let updated = roster.to_string();
+        if updated != stored {
+            tx.put_account_meta(&key, &updated, ts)?;
+        }
+    }
+    tx.put_account_meta(
+        &chat_wire::verified_participant_admission_key(cid, actor_did),
+        "true",
+        ts,
+    )?;
+    tx.put_account_meta(
+        &chat_wire::invitation_closed_key(cid, actor_did),
+        &entry_seq.to_string(),
+        ts,
+    )?;
+    Ok(())
 }
 
 /// `cid`'s verified roster as `backend` holds it ([`chat_wire::conversation_roster_key`]);
@@ -965,7 +1145,7 @@ impl WasmMlsClient {
         .await
     }
 
-    async fn submit_signed_chat_op_for_authority(
+    pub(crate) async fn submit_signed_chat_op_for_authority(
         &self,
         session_token: &str,
         submission: SignedChatSubmission<'_>,
@@ -1018,6 +1198,7 @@ impl WasmMlsClient {
             CanonicalOperation::SubmitTransition
                 | CanonicalOperation::CreateConversation
                 | CanonicalOperation::AcceptConversation
+                | CanonicalOperation::RevokeInviteLink
         )
         .then(|| serde_json::from_slice::<Value>(&request))
         .transpose()?;
@@ -2948,6 +3129,9 @@ impl WasmMlsClient {
             }
         }
 
+        if let Err(error) = self.retry_pending_invite_secret_uploads().await {
+            tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
+        }
         if self.is_auto_labyrinth_flush_enabled()? {
             if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
                 if flushed > 0 {
@@ -3085,6 +3269,7 @@ impl WasmMlsClient {
                         auth_gen,
                         cid,
                         inline_state_opt,
+                        None,
                     )
                     .await?;
                 let leaves_fulfilled = self
@@ -4412,6 +4597,11 @@ impl WasmMlsClient {
                     .flatten()
             })
             .unwrap_or(false);
+        let attested_invite_links = attestation.as_deref().and_then(|attestation| {
+            chat_wire::attested_active_invite_links(attestation, cid, generation)
+                .ok()
+                .flatten()
+        });
         let roster = attestation
             .as_deref()
             .ok_or_else(|| refused("no roster attestation from the verified fulfiller"))
@@ -4505,6 +4695,10 @@ impl WasmMlsClient {
                 Some(roster) => store_roster(tx, cid, roster, ts)?,
                 None => clear_roster_baseline(tx, cid)?,
             }
+            let invite_link_baseline = VerifiedInviteLinkTable::from_baseline(
+                attested_invite_links.clone().unwrap_or_default(),
+            )?;
+            store_invite_links(tx, cid, &invite_link_baseline, ts)?;
             // The fulfillment answered this device's own request.
             tx.delete_account_meta(&chat_wire::own_leaf_recovery_key(cid))?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next.to_string(), ts)
@@ -4556,12 +4750,37 @@ impl WasmMlsClient {
                 auth_gen,
                 cid,
                 None,
+                None,
             )
             .await?;
         Ok(recovered)
     }
 
-    pub(crate) async fn fulfill_leaf_recovery_with_state(
+    pub(crate) async fn fulfill_approved_invite_request(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        cid: &str,
+        recovery_request_id: &str,
+    ) -> Result<bool, MLSError> {
+        let (recovered, _) = self
+            .fulfill_leaf_recovery_with_state(
+                session_token,
+                canonical_dev_id,
+                signer,
+                auth_gen,
+                cid,
+                None,
+                Some(recovery_request_id),
+            )
+            .await?;
+        Ok(recovered > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fulfill_leaf_recovery_with_state(
         &self,
         session_token: &str,
         canonical_dev_id: &str,
@@ -4569,7 +4788,70 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         preloaded_state: Option<Value>,
+        target_request_id: Option<&str>,
     ) -> Result<(u32, Option<Value>), MLSError> {
+        // Generation-scoped `joinAdd` fulfillments can burst (e.g. a group link shared in a
+        // thread). Fulfill them sequentially so each Welcome carries the updated MLS tree,
+        // bounded to 20 per sync pass so no single group starves others (`Spec §5.5`).
+        const MAX_SEQUENTIAL_JOIN_ADDS: usize = 20;
+        let mut total_fulfilled = 0u32;
+        let mut next_state = preloaded_state;
+        let mut last_unused_state = None;
+        for step in 0..MAX_SEQUENTIAL_JOIN_ADDS {
+            let (count, hit_stale_join_add, remaining_state) = self
+                .fulfill_single_leaf_recovery_with_state(
+                    session_token,
+                    canonical_dev_id,
+                    signer,
+                    auth_gen,
+                    cid,
+                    next_state.take(),
+                    target_request_id,
+                )
+                .await?;
+            total_fulfilled = total_fulfilled.saturating_add(count);
+            last_unused_state = remaining_state;
+            if target_request_id.is_some() && count > 0 {
+                break;
+            }
+            let has_more_join_adds = !stored_invite_links(self.require_db_mls()?.backend(), cid)?
+                .pending_join_adds
+                .is_empty();
+            if !has_more_join_adds {
+                break;
+            }
+            if count == 0 {
+                if hit_stale_join_add && step + 1 < MAX_SEQUENTIAL_JOIN_ADDS {
+                    if let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? {
+                        let (_, refreshed_state) = self
+                            .sync_conversation_entries_with_state(
+                                session_token,
+                                canonical_dev_id,
+                                signer,
+                                &convo,
+                            )
+                            .await?;
+                        next_state = refreshed_state;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        Ok((total_fulfilled, last_unused_state))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fulfill_single_leaf_recovery_with_state(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        cid: &str,
+        preloaded_state: Option<Value>,
+        target_request_id: Option<&str>,
+    ) -> Result<(u32, bool, Option<Value>), MLSError> {
         let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
         let db = self.require_db_mls()?;
         let authorization_key = chat_wire::leaf_recovery_authorization_key(cid);
@@ -4593,8 +4875,9 @@ impl WasmMlsClient {
             local.filter(|_| !closed),
             db.backend().get_conversation(cid)?,
         ) else {
-            return Ok((0, preloaded_state));
+            return Ok((0, false, preloaded_state));
         };
+        let prior_generation = prior_coords["generation"].as_i64().unwrap_or(-1);
         // `(did, device)` of every current leaf of the active local group; none without one.
         let leaves = self
             .cached_epoch_roster(&convo.group_id, convo.epoch)?
@@ -4603,7 +4886,7 @@ impl WasmMlsClient {
             .iter()
             .any(|(did, device)| *did == self.account_did && device == canonical_dev_id)
         {
-            return Ok((0, preloaded_state));
+            return Ok((0, false, preloaded_state));
         }
         let convo_uuid = uuid::Uuid::parse_str(cid)
             .map_err(|e| MLSError::invalid_input(format!("conversation id: {e}")))?;
@@ -4622,75 +4905,180 @@ impl WasmMlsClient {
                 Ok(resp) => resp,
                 // A removed device is no current leaf and owes no fulfillment; its removal still
                 // arrives through `getEntries`.
-                Err(error) if is_removal_refusal(&error) => return Ok((0, None)),
+                Err(error) if is_removal_refusal(&error) => return Ok((0, false, None)),
                 Err(error) => return Err(error),
             },
         };
         let roster = stored_roster(db.backend(), cid)?;
-        let mut requests: Vec<&Value> = resp["pendingLeafRecoveryRequests"]
-            .as_array()
-            .map(|requests| requests.iter().collect())
-            .unwrap_or_default();
-        requests.sort_by_key(|request| request["requestedAt"].as_str());
+        let invite_links = stored_invite_links(db.backend(), cid)?;
+        let requests = leaf_recovery_requests(&resp, target_request_id);
         let mut peer_map = BTreeMap::new();
         let mut found = None;
         for request in requests {
-            let accepted = acceptance.as_ref().filter(|authorization| {
-                authorization["recoveryRequestId"] == request["recoveryRequestId"]
-            });
-            let authorization = match accepted {
-                Some(authorization) => authorization.clone(),
-                None if request["signedRequest"].is_null() => {
+            if request["requesterDeviceStatus"].as_str() == Some("pending_approval")
+                || request["deviceStatus"].as_str() == Some("pending_approval")
+                || request["status"].as_str() == Some("pending_approval")
+            {
+                tracing::info!(
+                    conversation_id = cid,
+                    "leaf recovery: refusing pending_approval target device"
+                );
+                continue;
+            }
+            let is_join_add_kind = request["recoveryKind"].as_str() == Some("joinAdd");
+            let verified_join_add = is_join_add_kind
+                .then(|| {
+                    request["recoveryRequestId"]
+                        .as_str()
+                        .and_then(|id| invite_links.pending_join_adds.get(id))
+                })
+                .flatten();
+            if is_join_add_kind && verified_join_add.is_none() {
+                tracing::info!(
+                    conversation_id = cid,
+                    "leaf recovery: skipping unverified joinAdd request without local O8 proof"
+                );
+                continue;
+            }
+            let accepted = (!is_join_add_kind)
+                .then(|| {
+                    acceptance.as_ref().filter(|authorization| {
+                        authorization["recoveryRequestId"] == request["recoveryRequestId"]
+                    })
+                })
+                .flatten();
+            let authorization = if let Some(join_auth) = verified_join_add {
+                let (Some(did), Some(device)) = (
+                    request["requesterDid"].as_str(),
+                    request["requesterDeviceId"].as_str(),
+                ) else {
+                    return Err(refused("the request names no requester device"));
+                };
+                if join_auth.bound_generation != prior_generation
+                    || join_auth.requester_did != did
+                    || join_auth.requester_device_id != device
+                    || (did == self.account_did && device == canonical_dev_id)
+                {
                     tracing::info!(
                         conversation_id = cid,
-                        "leaf recovery: skipping a request nobody signed"
+                        "leaf recovery: skipping joinAdd outside current generation or own device"
                     );
                     continue;
                 }
-                None => {
-                    let (Some(did), Some(device)) = (
-                        request["requesterDid"].as_str(),
-                        request["requesterDeviceId"].as_str(),
-                    ) else {
-                        return Err(refused("the request names no requester device"));
-                    };
-                    // `I4` (`ADR-009`): the PDS-authorized key of exactly that device.
-                    let key = self
-                        .pds_device_key(session_token, &mut peer_map, did, device)
-                        .await?;
-                    let body = chat_wire::verify_signed_mutation_body(
-                        &request["signedRequest"],
-                        SignedMutationKind::LeafRecoveryRequest,
-                        &key,
-                    )?;
-                    let authorization = chat_wire::leaf_recovery_request_authorization(&body, cid)?;
-                    if authorization["boundCoordinate"] != prior_coords {
+                if resp["state"]["leaves"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|leaf| {
+                        leaf["userDid"].as_str() == Some(did)
+                            && leaf["deviceId"].as_str() == Some(device)
+                            && leaf["status"].as_str() == Some("pending_approval")
+                    })
+                {
+                    tracing::info!(
+                        conversation_id = cid,
+                        "leaf recovery: refusing pending_approval leaf in state for joinAdd"
+                    );
+                    continue;
+                }
+                if leaves
+                    .iter()
+                    .any(|(leaf_did, leaf_dev)| leaf_did == did && leaf_dev == device)
+                {
+                    tracing::info!(
+                        conversation_id = cid,
+                        "leaf recovery: skipping joinAdd whose device already holds a leaf"
+                    );
+                    continue;
+                }
+                if let Some(ref verified_roster) = roster {
+                    if !chat_wire::roster_active(Some(verified_roster), did) {
                         tracing::info!(
                             conversation_id = cid,
-                            "leaf recovery: skipping a request signed at another coordinate"
+                            "leaf recovery: refusing joinAdd for non-active participant"
                         );
                         continue;
                     }
-                    let verified_admission = self
-                        .require_db_mls()?
-                        .backend()
-                        .get_account_meta(&chat_wire::verified_participant_admission_key(cid, did))?
-                        .is_some();
-                    if !chat_wire::recovery_request_entitled(
-                        &authorization,
-                        &leaves,
-                        roster.as_ref(),
-                        verified_admission,
-                        &self.account_did,
-                        canonical_dev_id,
-                    ) {
+                }
+                // `I4` (`ADR-009`): verify current PDS device key before authorizing Welcome.
+                let _ = self
+                    .pds_device_key(session_token, &mut peer_map, did, device)
+                    .await?;
+                chat_wire::join_add_authorization(join_auth)
+            } else {
+                match accepted {
+                    Some(authorization) => authorization.clone(),
+                    None if request["signedRequest"].is_null() => {
                         tracing::info!(
                             conversation_id = cid,
-                            "leaf recovery: skipping a request this device cannot entitle"
+                            "leaf recovery: skipping a request nobody signed"
                         );
                         continue;
                     }
-                    authorization
+                    None => {
+                        let (Some(did), Some(device)) = (
+                            request["requesterDid"].as_str(),
+                            request["requesterDeviceId"].as_str(),
+                        ) else {
+                            return Err(refused("the request names no requester device"));
+                        };
+                        if resp["state"]["leaves"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|leaf| {
+                                leaf["userDid"].as_str() == Some(did)
+                                    && leaf["deviceId"].as_str() == Some(device)
+                                    && leaf["status"].as_str() == Some("pending_approval")
+                            })
+                        {
+                            tracing::info!(
+                                conversation_id = cid,
+                                "leaf recovery: refusing pending_approval leaf in state"
+                            );
+                            continue;
+                        }
+                        // `I4` (`ADR-009`): the PDS-authorized key of exactly that device.
+                        let key = self
+                            .pds_device_key(session_token, &mut peer_map, did, device)
+                            .await?;
+                        let body = chat_wire::verify_signed_mutation_body(
+                            &request["signedRequest"],
+                            SignedMutationKind::LeafRecoveryRequest,
+                            &key,
+                        )?;
+                        let authorization =
+                            chat_wire::leaf_recovery_request_authorization(&body, cid)?;
+                        if authorization["boundCoordinate"] != prior_coords {
+                            tracing::info!(
+                                conversation_id = cid,
+                                "leaf recovery: skipping a request signed at another coordinate"
+                            );
+                            continue;
+                        }
+                        let verified_admission = self
+                            .require_db_mls()?
+                            .backend()
+                            .get_account_meta(&chat_wire::verified_participant_admission_key(
+                                cid, did,
+                            ))?
+                            .is_some();
+                        if !chat_wire::recovery_request_entitled(
+                            &authorization,
+                            &leaves,
+                            roster.as_ref(),
+                            verified_admission,
+                            &self.account_did,
+                            canonical_dev_id,
+                        ) {
+                            tracing::info!(
+                                conversation_id = cid,
+                                "leaf recovery: skipping a request this device cannot entitle"
+                            );
+                            continue;
+                        }
+                        authorization
+                    }
                 }
             };
             let (kp_bytes, kp_ref) = chat_wire::authorized_recovery_reservation(
@@ -4704,7 +5092,7 @@ impl WasmMlsClient {
             break;
         }
         let Some((authorization, kp_bytes, kp_ref)) = found else {
-            return Ok((0, Some(resp)));
+            return Ok((0, false, Some(resp)));
         };
         let (Some(recovery_request_id), Some(target_did), Some(target_device_id)) = (
             authorization["recoveryRequestId"].as_str(),
@@ -4726,11 +5114,13 @@ impl WasmMlsClient {
         let prior_ctag = chat_wire::json_bytes(&prior_coords["confirmationTag"])?;
         let replace = authorization["recoveryKind"] == "replace";
         let history_backup = wasm_archive_policy::current_enabled(db.backend(), cid)?;
-        let attestation = chat_wire::recovery_attestation_extension(
+        let active_invite_links = stored_invite_links(db.backend(), cid)?.active_sorted();
+        let attestation = chat_wire::recovery_attestation_extension_with_invite_links(
             cid,
             prior_gen,
             roster.as_ref(),
             history_backup,
+            Some(&active_invite_links),
         )?;
         let transition_uuid = uuid::Uuid::new_v4();
         let transition_id = transition_uuid.to_string();
@@ -4765,7 +5155,7 @@ impl WasmMlsClient {
             MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
                 .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
         else {
-            return Ok((0, Some(resp)));
+            return Ok((0, false, Some(resp)));
         };
         // A newer peer Commit must be reconciled by `getEntries` before a request bound to its
         // MLS coordinate can be fulfilled.
@@ -4778,7 +5168,7 @@ impl WasmMlsClient {
             || local_gch.as_slice() != prior_gch.as_slice()
             || local_ctag.as_slice() != prior_ctag.as_slice()
         {
-            return Ok((0, Some(resp)));
+            return Ok((0, false, Some(resp)));
         }
         // An add adds a device the tree does not hold; a replace removes the requester device's
         // one current leaf in the same Commit.
@@ -4941,9 +5331,18 @@ impl WasmMlsClient {
             )
             .await
         {
-            Ok(_) => Ok((1, None)),
-            // A competing device fulfilled first or the epoch moved: this attempt is void.
-            Err(e) if is_terminal_refusal(&e) => Ok((0, None)),
+            Ok(_) => {
+                if authorization["recoveryKind"] == "joinAdd" {
+                    let ts = now_ms();
+                    db.write_tx(|tx| consume_verified_join_add(tx, cid, recovery_request_id, ts))?;
+                }
+                Ok((1, false, None))
+            }
+            // A competing device fulfilled first or the epoch moved: for generation-scoped
+            // `joinAdd`, tell the outer sequential loop to catch up entries and retry.
+            Err(e) if is_terminal_refusal(&e) => {
+                Ok((0, authorization["recoveryKind"] == "joinAdd", None))
+            }
             Err(e) => Err(e),
         }
     }
@@ -4983,14 +5382,30 @@ impl WasmMlsClient {
                     "I13: control entry at seq {entry_seq} missing sequencerReceipt"
                 ))
             })?;
-        let coordinate = ["next", "successor", "retired", "prior"]
-            .iter()
-            .find_map(|field| verified_body.get(field))
-            .cloned()
-            .or_else(|| self.local_coordinates(cid).ok().flatten())
-            .ok_or_else(|| {
-                MLSError::Cryptography("control entry has no receipt coordinate".into())
+        let is_redemption = verified_body.get("$type").and_then(Value::as_str)
+            == Some("blue.catbird.chat.defs#inviteLinkRedemptionBody");
+        let (commitment, coordinate) = if is_redemption {
+            let next_coord = entry.get("next").ok_or_else(|| {
+                MLSError::Cryptography(
+                    "I13: inviteLinkRedemptionEntry missing next coordinates".into(),
+                )
             })?;
+            let commitment = invite_link::compute_invite_redeem_commitment_from_coordinate(
+                request_digest,
+                next_coord,
+            )?;
+            (commitment, next_coord.clone())
+        } else {
+            let coord = ["next", "successor", "retired", "prior"]
+                .iter()
+                .find_map(|field| verified_body.get(field))
+                .cloned()
+                .or_else(|| self.local_coordinates(cid).ok().flatten())
+                .ok_or_else(|| {
+                    MLSError::Cryptography("control entry has no receipt coordinate".into())
+                })?;
+            (*request_digest, coord)
+        };
         let actor_did = verified_body["actorDid"]
             .as_str()
             .ok_or_else(|| MLSError::Cryptography("control body missing actorDid".into()))?;
@@ -5010,7 +5425,7 @@ impl WasmMlsClient {
             actor_did,
             actor_device_id,
             &coordinate,
-            request_digest,
+            &commitment,
         )
     }
 
@@ -5222,6 +5637,7 @@ impl WasmMlsClient {
                     ts,
                 )?;
             }
+            clear_invite_links(tx, cid)?;
             tx.put_account_meta(&format!("conversation_closed:{cid}"), "true", ts)
         })?;
         if let Some(gid) = closed_group_id {
@@ -5232,14 +5648,8 @@ impl WasmMlsClient {
 
     /// `cid`'s current coordinate as this device last verified and recorded it, canonical;
     /// `None` before any was recorded.
-    fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
-        self.require_db_mls()?
-            .backend()
-            .get_account_meta(&format!("conversation_coords:{cid}"))?
-            .map(|raw| {
-                chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid))
-            })
-            .transpose()
+    pub(crate) fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
+        stored_local_coordinates(self.require_db_mls()?.backend(), cid)
     }
 
     /// A participant device's verified reset activation `verified` of `cid`, sequenced at
@@ -5350,6 +5760,7 @@ impl WasmMlsClient {
                 ts,
             )?;
             store_roster(tx, cid, roster, ts)?;
+            clear_invite_links(tx, cid)?;
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))
         })?;
         if let Some(gid) = retired_group_id {
@@ -6040,7 +6451,7 @@ impl WasmMlsClient {
     }
 
     /// The PDS-authorized key of exactly `(did, device)`, reading `did`'s device records once.
-    async fn pds_device_key(
+    pub(crate) async fn pds_device_key(
         &self,
         session_token: &str,
         peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
@@ -6591,12 +7002,22 @@ impl WasmMlsClient {
             // The Commit moved the coordinate: it consumed or superseded any leaf-recovery
             // authorization, and ends the invitations of the participants it removes.
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))?;
-            for did in chat_wire::removed_participants(kind, &body) {
+            let removed_dids = chat_wire::removed_participants(kind, &body);
+            for did in &removed_dids {
                 tx.put_account_meta(
-                    &chat_wire::invitation_closed_key(cid, &did),
+                    &chat_wire::invitation_closed_key(cid, did),
                     &entry_seq.to_string(),
                     ts,
                 )?;
+            }
+            if kind == SignedMutationKind::CommitTransition {
+                record_invite_link_removals(tx, cid, &removed_dids, entry_seq, ts)?;
+            } else if kind == SignedMutationKind::LeaveCommitFulfillment {
+                purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ts)?;
+            } else if kind == SignedMutationKind::LeafRecoveryFulfillment {
+                if let Some(rec_id) = body["recoveryRequestId"].as_str() {
+                    consume_verified_join_add(tx, cid, rec_id, ts)?;
+                }
             }
             if merged {
                 apply_verified_roster_effects(tx, cid, kind, &body, ts)?;
@@ -6749,6 +7170,41 @@ impl WasmMlsClient {
                 "eventType": event_type,
                 "conversationId": Value::Null,
                 "applied": 0u32,
+                "usedInlineEntry": false,
+            }));
+        }
+        if event_type.ends_with("joinRequestEvent") {
+            let cid = payload
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let join_request_id = payload
+                .get("joinRequestId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let kind = payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let requester_did = payload
+                .get("requesterDid")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let applied = if kind == "approved"
+                && requester_did.as_deref() == Some(self.account_did.as_str())
+            {
+                self.sync_impl().await?
+            } else {
+                0
+            };
+            return Ok(json!({
+                "eventType": event_type,
+                "conversationId": cid,
+                "joinRequestId": join_request_id,
+                "joinRequestKind": kind,
+                "requesterDid": requester_did,
+                "applied": applied,
                 "usedInlineEntry": false,
             }));
         }
@@ -8474,6 +8930,399 @@ impl WasmMlsClient {
                 pass.applied = pass.applied.saturating_add(1);
                 continue;
             }
+            if matches!(
+                kind,
+                SignedMutationKind::InviteLinkCreate | SignedMutationKind::InviteLinkRevoke
+            ) {
+                let actor_did = signed_req
+                    .pointer("/body/actorDid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let actor_dev = signed_req
+                    .pointer("/body/actorDeviceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = self.control_signer_key(
+                    cid,
+                    Some(actor_did),
+                    Some(actor_dev),
+                    &peer_map,
+                    canonical_dev_id,
+                    signer,
+                )?;
+                let (verified, request_digest) =
+                    chat_wire::verify_signed_mutation_body_and_digest(signed_req, kind, &key)?;
+                if verified["conversationId"].as_str() != Some(cid) {
+                    return Err(MLSError::Cryptography(
+                        "invite link entry conversationId mismatch".into(),
+                    ));
+                }
+                self.verify_control_entry_receipt(
+                    session_token,
+                    &convo.sequencer_did,
+                    cid,
+                    entry,
+                    &verified,
+                    &request_digest,
+                )
+                .await?;
+                let next = chat_wire::verify_state_version_step(&verified, cid)?;
+                let next_str = serde_json::to_string(&next)?;
+                db.write_tx(|tx| {
+                    let Some(mut c) = tx.get_conversation(cid)? else {
+                        return Ok(());
+                    };
+                    if invite_sync_entry_steps(
+                        tx,
+                        &c,
+                        entry_seq,
+                        &verified["prior"],
+                        &next,
+                        actor_did,
+                        actor_did == self.account_did && actor_dev == canonical_dev_id,
+                    )? {
+                        let mut table = stored_invite_links(tx, cid)?;
+                        match kind {
+                            SignedMutationKind::InviteLinkCreate => {
+                                let link = VerifiedActiveInviteLink::from_create_body(
+                                    &verified,
+                                    entry_seq.max(0) as u64,
+                                )?;
+                                let link_id = link.invite_link_id.clone();
+                                let replace_id =
+                                    verified.get("replaceInviteLinkId").and_then(Value::as_str);
+                                let created_ts = invite_link::invite_entry_received_at(entry)?;
+                                table.apply_link_created_at(link, replace_id, Some(created_ts))?;
+                                if let Some(old_id) = replace_id {
+                                    forget_local_invite_secret(tx, old_id, ts)?;
+                                }
+                                if actor_did == self.account_did
+                                    && actor_dev == canonical_dev_id
+                                    && tx
+                                        .get_account_meta(
+                                            &invite_link::local_invite_link_secret_key(&link_id),
+                                        )?
+                                        .is_some()
+                                {
+                                    queue_invite_secret_upload(tx, &link_id, ts)?;
+                                    clear_staged_invite_create(tx, cid, &link_id)?;
+                                }
+                            }
+                            SignedMutationKind::InviteLinkRevoke => {
+                                let link_id =
+                                    verified["inviteLinkId"].as_str().ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "inviteLinkRevokeBody missing inviteLinkId".into(),
+                                        )
+                                    })?;
+                                table.apply_link_revoked(link_id);
+                                forget_local_invite_secret(tx, link_id, ts)?;
+                            }
+                            _ => unreachable!(),
+                        }
+                        store_invite_links(tx, cid, &table, ts)?;
+                        tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
+                    }
+                    c.last_seq = c.last_seq.max(entry_seq);
+                    c.updated_at_ms = ts;
+                    tx.upsert_conversation(&c)
+                })?;
+                pass.max_seq = pass.max_seq.max(entry_seq);
+                pass.applied = pass.applied.saturating_add(1);
+                continue;
+            }
+            if kind == SignedMutationKind::InviteLinkRedemption {
+                let actor_did = signed_req
+                    .pointer("/body/actorDid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let actor_dev = signed_req
+                    .pointer("/body/actorDeviceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = self
+                    .pds_device_key(session_token, &mut peer_map, actor_did, actor_dev)
+                    .await?;
+                let (verified, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    signed_req,
+                    SignedMutationKind::InviteLinkRedemption,
+                    &key,
+                )?;
+                self.verify_control_entry_receipt(
+                    session_token,
+                    &convo.sequencer_did,
+                    cid,
+                    entry,
+                    &verified,
+                    &request_digest,
+                )
+                .await?;
+                let entry_next = chat_wire::canonicalize_wire_coordinate(
+                    entry.get("next").ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "inviteLinkRedemptionEntry missing next coordinates".into(),
+                        )
+                    })?,
+                    Some(cid),
+                )?;
+                let local_coords = self.local_coordinates(cid)?;
+                let is_own = actor_did == self.account_did && actor_dev == canonical_dev_id;
+                let steps = match local_coords.as_ref() {
+                    Some(local) => {
+                        let already_at_or_past = is_own
+                            && (*local == entry_next
+                                || (local["generation"] == entry_next["generation"]
+                                    && local["stateVersion"].as_i64().is_some_and(|lsv| {
+                                        entry_next["stateVersion"]
+                                            .as_i64()
+                                            .is_some_and(|nsv| nsv <= lsv)
+                                    })));
+                        if already_at_or_past {
+                            false
+                        } else {
+                            chat_wire::verify_coordinate_step(local, &entry_next, cid, "active")?;
+                            true
+                        }
+                    }
+                    None => true,
+                };
+                let received_at = invite_link::invite_entry_received_at(entry)?;
+                let next_gen = entry_next["generation"].as_i64().ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "inviteLinkRedemptionEntry missing next.generation".into(),
+                    )
+                })?;
+                let next_str = serde_json::to_string(&entry_next)?;
+                let recovery = entry.get("recovery").ok_or_else(|| {
+                    MLSError::Cryptography("inviteLinkRedemptionEntry missing recovery".into())
+                })?;
+                let invite_link_id = verified["inviteLinkId"].as_str().ok_or_else(|| {
+                    MLSError::Cryptography("inviteLinkRedemptionBody missing inviteLinkId".into())
+                })?;
+                db.write_tx(|tx| {
+                    let Some(mut c) = tx.get_conversation(cid)? else {
+                        return Ok(());
+                    };
+                    if steps {
+                        let mut table = stored_invite_links(tx, cid)?;
+                        let link = table.active.get(invite_link_id).ok_or_else(|| {
+                            MLSError::Cryptography(format!(
+                                "O8: invite link {invite_link_id} is not active in local verified state"
+                            ))
+                        })?;
+                        let kp_ref = invite_link::verify_redemption_proof_against_link(
+                            cid,
+                            &convo.sequencer_did,
+                            &verified,
+                            link,
+                        )?;
+                        let already_pending = stored_roster(tx, cid)?
+                            .as_ref()
+                            .and_then(|r| r.get(actor_did))
+                            .is_some_and(|row| row["status"] == "pending");
+                        let expected_mode = if already_pending {
+                            None
+                        } else {
+                            Some(InviteLinkMode::Open)
+                        };
+                        let auth = invite_link::verified_join_add_from_entry(
+                            cid,
+                            &verified,
+                            recovery,
+                            kp_ref,
+                            next_gen,
+                            None,
+                            entry_seq.max(0) as u64,
+                        )?;
+                        table.apply_verified_redemption(
+                            invite_link_id,
+                            expected_mode,
+                            actor_did,
+                            received_at,
+                            Some(auth),
+                        )?;
+                        store_invite_links(tx, cid, &table, ts)?;
+                        tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
+                        apply_verified_invite_admission(tx, cid, actor_did, entry_seq, ts)?;
+                    }
+                    c.last_seq = c.last_seq.max(entry_seq);
+                    c.updated_at_ms = ts;
+                    tx.upsert_conversation(&c)
+                })?;
+                pass.max_seq = pass.max_seq.max(entry_seq);
+                pass.applied = pass.applied.saturating_add(1);
+                continue;
+            }
+            if kind == SignedMutationKind::JoinRequestApprove {
+                let actor_did = signed_req
+                    .pointer("/body/actorDid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let actor_dev = signed_req
+                    .pointer("/body/actorDeviceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let admin_key = self.control_signer_key(
+                    cid,
+                    Some(actor_did),
+                    Some(actor_dev),
+                    &peer_map,
+                    canonical_dev_id,
+                    signer,
+                )?;
+                let (verified_approve, approve_digest) =
+                    chat_wire::verify_signed_mutation_body_and_digest(
+                        signed_req,
+                        SignedMutationKind::JoinRequestApprove,
+                        &admin_key,
+                    )?;
+                if verified_approve["conversationId"].as_str() != Some(cid)
+                    || verified_approve["decision"].as_str() != Some("approve")
+                {
+                    return Err(MLSError::Cryptography(
+                        "joinRequestApprovedEntry conversationId or decision mismatch".into(),
+                    ));
+                }
+                self.verify_control_entry_receipt(
+                    session_token,
+                    &convo.sequencer_did,
+                    cid,
+                    entry,
+                    &verified_approve,
+                    &approve_digest,
+                )
+                .await?;
+                let next = chat_wire::verify_state_version_step(&verified_approve, cid)?;
+                let redemption_req = entry.get("redemptionRequest").ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "O8: joinRequestApprovedEntry missing embedded redemptionRequest".into(),
+                    )
+                })?;
+                let req_did = redemption_req
+                    .pointer("/body/actorDid")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "O8: joinRequestApprovedEntry redemptionRequest missing actorDid"
+                                .into(),
+                        )
+                    })?;
+                let req_dev = redemption_req
+                    .pointer("/body/actorDeviceId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "O8: joinRequestApprovedEntry redemptionRequest missing actorDeviceId"
+                                .into(),
+                        )
+                    })?;
+                let req_key = self
+                    .pds_device_key(session_token, &mut peer_map, req_did, req_dev)
+                    .await?;
+                let (verified_redemption, redemption_digest) =
+                    chat_wire::verify_signed_mutation_body_and_digest(
+                        redemption_req,
+                        SignedMutationKind::InviteLinkRedemption,
+                        &req_key,
+                    )?;
+                let committed_digest = chat_wire::json_bytes(
+                    verified_approve.get("joinRequestDigest").ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "joinRequestApproveBody missing joinRequestDigest".into(),
+                        )
+                    })?,
+                )?;
+                if committed_digest.as_slice() != redemption_digest {
+                    return Err(MLSError::Cryptography(
+                        "O8: joinRequestApprovedEntry joinRequestDigest mismatch".into(),
+                    ));
+                }
+                let received_at = invite_link::invite_entry_received_at(entry)?;
+                let next_gen = next["generation"].as_i64().ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "joinRequestApprovedEntry missing next.generation".into(),
+                    )
+                })?;
+                let join_request_id =
+                    verified_approve["joinRequestId"].as_str().ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "joinRequestApproveBody missing joinRequestId".into(),
+                        )
+                    })?;
+                let invite_link_id =
+                    verified_redemption["inviteLinkId"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            MLSError::Cryptography("redemptionRequest missing inviteLinkId".into())
+                        })?;
+                let recovery_opt = entry.get("recovery").filter(|v| !v.is_null());
+                let next_str = serde_json::to_string(&next)?;
+                db.write_tx(|tx| {
+                    let Some(mut c) = tx.get_conversation(cid)? else {
+                        return Ok(());
+                    };
+                    if invite_sync_entry_steps(
+                        tx,
+                        &c,
+                        entry_seq,
+                        &verified_approve["prior"],
+                        &next,
+                        actor_did,
+                        actor_did == self.account_did && actor_dev == canonical_dev_id,
+                    )? {
+                        let mut table = stored_invite_links(tx, cid)?;
+                        let link = table.active.get(invite_link_id).ok_or_else(|| {
+                            MLSError::Cryptography(format!(
+                                "O8: invite link {invite_link_id} is not active in local verified state"
+                            ))
+                        })?;
+                        let kp_ref = invite_link::verify_redemption_proof_against_link(
+                            cid,
+                            &convo.sequencer_did,
+                            &verified_redemption,
+                            link,
+                        )?;
+                        let already_pending = stored_roster(tx, cid)?
+                            .as_ref()
+                            .and_then(|r| r.get(req_did))
+                            .is_some_and(|row| row["status"] == "pending");
+                        let expected_mode = if already_pending {
+                            None
+                        } else {
+                            Some(InviteLinkMode::ApprovalRequired)
+                        };
+                        let auth = recovery_opt
+                            .map(|recovery| {
+                                invite_link::verified_join_add_from_entry(
+                                    cid,
+                                    &verified_redemption,
+                                    recovery,
+                                    kp_ref,
+                                    next_gen,
+                                    Some(join_request_id),
+                                    entry_seq.max(0) as u64,
+                                )
+                            })
+                            .transpose()?;
+                        table.apply_verified_redemption(
+                            invite_link_id,
+                            expected_mode,
+                            req_did,
+                            received_at,
+                            auth,
+                        )?;
+                        store_invite_links(tx, cid, &table, ts)?;
+                        tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
+                        apply_verified_invite_admission(tx, cid, req_did, entry_seq, ts)?;
+                    }
+                    c.last_seq = c.last_seq.max(entry_seq);
+                    c.updated_at_ms = ts;
+                    tx.upsert_conversation(&c)
+                })?;
+                pass.max_seq = pass.max_seq.max(entry_seq);
+                pass.applied = pass.applied.saturating_add(1);
+                continue;
+            }
             let (verified, next, invitation_seq) = self
                 .verify_control_entry(&sync_pass, kind, entry, &mut peer_map)
                 .await?;
@@ -8590,6 +9439,12 @@ impl WasmMlsClient {
                         ts,
                     )?;
                     apply_verified_roster_effects(tx, cid, kind, &verified, ts)?;
+                    let removed_dids = chat_wire::removed_participants(kind, &verified);
+                    if kind == SignedMutationKind::PolicyTransition {
+                        record_invite_link_removals(tx, cid, &removed_dids, entry_seq, ts)?;
+                    } else if kind == SignedMutationKind::ZeroLeafLeave {
+                        purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ts)?;
+                    }
                 }
                 for did in &invitations_closed {
                     tx.put_account_meta(
@@ -8620,6 +9475,20 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn approval_selects_only_the_target_leaf_recovery() {
+        let state = json!({"pendingLeafRecoveryRequests": [
+            {"recoveryRequestId": "approved", "requestedAt": "2026-12-02T11:00:00Z"},
+            {"recoveryRequestId": "older", "requestedAt": "2026-12-02T10:00:00Z"},
+        ]});
+        let pending = leaf_recovery_requests(&state, Some("approved"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["recoveryRequestId"], "approved");
+        assert!(leaf_recovery_requests(&state, Some("absent")).is_empty());
+        let normal_sync = leaf_recovery_requests(&state, None);
+        assert_eq!(normal_sync[0]["recoveryRequestId"], "older");
+    }
 
     #[wasm_bindgen_test]
     fn deletion_inventory_pages_bind_the_cursor_to_the_ordered_page() {

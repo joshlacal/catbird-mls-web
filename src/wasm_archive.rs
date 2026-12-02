@@ -3616,6 +3616,71 @@ impl WasmMlsClient {
             .collect()
     }
 
+    /// Persist an admin `inviteSecret` record in `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`, `Spec §5.3`).
+    pub(crate) async fn put_owner_mailbox_invite_link_secret_impl(
+        &self,
+        record: &catbird_mls::client::invite_link::AdminInviteLinkSecretRecord,
+    ) -> Result<(), MLSError> {
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        let updated_at = chat_wire::now_rfc3339_millis();
+        session
+            .put_invite_link_secret(record, &updated_at)
+            .await
+            .map_err(wasm_archive_error)
+    }
+
+    /// Read one admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    pub(crate) async fn get_owner_mailbox_invite_link_secret_impl(
+        &self,
+        invite_link_id: &str,
+    ) -> Result<Option<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError>
+    {
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        session
+            .get_invite_link_secret(invite_link_id)
+            .await
+            .map_err(wasm_archive_error)
+    }
+
+    /// List all admin `inviteSecret` records from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    pub(crate) async fn list_owner_mailbox_invite_link_secrets_impl(
+        &self,
+    ) -> Result<Vec<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        session
+            .list_invite_link_secrets()
+            .await
+            .map_err(wasm_archive_error)
+    }
+
+    /// Delete an admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    pub(crate) async fn delete_owner_mailbox_invite_link_secret_impl(
+        &self,
+        invite_link_id: &str,
+    ) -> Result<(), MLSError> {
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        session
+            .delete_invite_link_secret(invite_link_id)
+            .await
+            .map_err(wasm_archive_error)
+    }
+
     pub(crate) async fn flush_labyrinth_queue_impl(&self) -> Result<u32, MLSError> {
         let Some((session_token, device_id)) = self.live_session() else {
             return Ok(0);

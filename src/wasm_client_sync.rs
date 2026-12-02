@@ -8897,9 +8897,8 @@ impl WasmMlsClient {
                     cid,
                 )?;
                 if steps {
-                    if let Some(roster) = stored_roster(db.backend(), cid)? {
-                        chat_wire::require_active_admin(Some(&roster), actor_did, cid)?;
-                    }
+                    let roster = stored_roster(db.backend(), cid)?;
+                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
                 }
                 let next_str = serde_json::to_string(&next)?;
                 db.write_tx(|tx| {
@@ -9119,9 +9118,8 @@ impl WasmMlsClient {
                     cid,
                 )?;
                 if steps {
-                    if let Some(roster) = stored_roster(db.backend(), cid)? {
-                        chat_wire::require_active_admin(Some(&roster), actor_did, cid)?;
-                    }
+                    let roster = stored_roster(db.backend(), cid)?;
+                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
                 }
                 let redemption_req = entry.get("redemptionRequest").ok_or_else(|| {
                     MLSError::Cryptography(

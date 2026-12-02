@@ -527,7 +527,7 @@ impl WasmMlsClient {
         let verified_link =
             VerifiedActiveInviteLink::from_create_body(&verified_body, seq.max(0) as u64)?;
         let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
+        let gap_convo = self.require_db_mls()?.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_created(verified_link, replace_id.as_deref())?;
             store_invite_links(tx, cid, &table, ts)?;
@@ -540,13 +540,23 @@ impl WasmMlsClient {
             if let Some(ref old_id) = replace_id {
                 tx.delete_account_meta(&invite_link::local_invite_link_secret_key(old_id))?;
             }
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = ts;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self
+                .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+                .await;
+        }
 
         if let Err(err) = self
             .put_owner_mailbox_invite_link_secret_impl(&secret_record)
@@ -627,19 +637,29 @@ impl WasmMlsClient {
         })?;
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
+        let gap_convo = self.require_db_mls()?.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
             tx.delete_account_meta(&invite_link::local_invite_link_secret_key(&link_id))?;
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = ts;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self
+                .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+                .await;
+        }
 
         if let Err(err) = self
             .delete_owner_mailbox_invite_link_secret_impl(&link_id)
@@ -1194,6 +1214,12 @@ impl WasmMlsClient {
                 &verified_redemption,
                 link,
             )?;
+            invite_link::verify_join_request_view_binding(
+                cid,
+                target_req,
+                &verified_redemption,
+                kp_ref,
+            )?;
             let already_pending = stored_roster(db.backend(), cid)?
                 .as_ref()
                 .and_then(|r| r.get(req_did))
@@ -1280,7 +1306,7 @@ impl WasmMlsClient {
 
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
-        db.write_tx(|tx| {
+        let gap_convo = db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             let already_pending = stored_roster(tx, cid)?
                 .as_ref()
@@ -1314,13 +1340,23 @@ impl WasmMlsClient {
             store_invite_links(tx, cid, &table, ts)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
             apply_verified_invite_admission(tx, cid, req_did, seq, ts)?;
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = ts;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self
+                .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+                .await;
+        }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
         let fulfilled_welcome = if recovery_opt.is_some() {
@@ -1430,6 +1466,8 @@ impl WasmMlsClient {
             MLSError::Cryptography("listJoinRequests missing requests array".into())
         })?;
         let table = stored_invite_links(db.backend(), &cid)?;
+        let roster = stored_roster(db.backend(), &cid)?;
+        let now_rfc3339 = chat_wire::now_rfc3339_millis();
         let mut peer_map = BTreeMap::new();
         let mut out = Vec::with_capacity(requests.len());
         for view in requests {
@@ -1464,12 +1502,28 @@ impl WasmMlsClient {
                             let link = table.active.get(link_id).ok_or_else(|| {
                                 MLSError::Cryptography("invite link not active".into())
                             })?;
-                            invite_link::verify_redemption_proof_against_link(
+                            let kp_ref = invite_link::verify_redemption_proof_against_link(
                                 &cid,
                                 &sequencer_did,
                                 &verified_body,
                                 link,
                             )?;
+                            invite_link::verify_join_request_view_binding(
+                                &cid,
+                                view,
+                                &verified_body,
+                                kp_ref,
+                            )?;
+                            let already_pending = roster
+                                .as_ref()
+                                .and_then(|r| r.get(req_did))
+                                .is_some_and(|row| row["status"] == "pending");
+                            let expected_mode = if already_pending {
+                                None
+                            } else {
+                                Some(InviteLinkMode::ApprovalRequired)
+                            };
+                            link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
                             Ok(())
                         })()
                         .is_ok()

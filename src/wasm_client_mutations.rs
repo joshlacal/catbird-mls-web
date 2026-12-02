@@ -30,7 +30,6 @@ use catbird_mls::direct_request_keys::{
     DirectRequestKeyPublication, DirectRequestKeyPublicationInput,
 };
 use catbird_mls::direct_request_shared_crypto::build_request_key_publication;
-use catbird_mls::groups::lifecycle::{enforce_admin_removal_policy, MemberRole};
 use catbird_mls::groups::metadata_v1::validate_metadata_snapshot_size;
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
@@ -1524,6 +1523,11 @@ impl WasmMlsClient {
                 &snapshot,
                 ts,
             )?;
+            tx.put_account_meta(
+                &crate::security_policy::conversation_kind_key(conversation_id),
+                "group",
+                ts,
+            )?;
             store_roster(tx, conversation_id, &roster, ts)?;
             remove_group_creation_operation(tx, &journal_id)?;
             Ok(row)
@@ -1791,6 +1795,20 @@ impl WasmMlsClient {
         let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
         let msg_uuid = uuid_v4(message_id, "messageId")?;
         let (session_token, canonical_dev_id) = self.require_live_session()?;
+        if self.is_auto_labyrinth_flush_enabled()? {
+            if let Ok((q_items, q_bytes)) = self.require_db_mls()?.backend().labyrinth_queue_usage()
+            {
+                if crate::security_policy::check_outbound_archive_queue_capacity(
+                    q_items,
+                    q_bytes,
+                    frame_json.len().saturating_add(512),
+                )
+                .is_err()
+                {
+                    let _ = self.flush_labyrinth_queue_impl().await;
+                }
+            }
+        }
         let canonical_msg_id = msg_uuid.hyphenated().to_string();
         let reserve = || {
             self.reserve_application_send(
@@ -2082,6 +2100,19 @@ impl WasmMlsClient {
             // journaled byte-for-byte, so a retry cannot silently loosen an earlier decision.
             let frame_json =
                 wasm_archive_policy::stamp_outgoing(tx, &canonical_convo_id, frame_json)?;
+            if !wasm_archive_policy::is_frame_no_backup(&frame_json)
+                && wasm_archive_policy::current_enabled(tx, &canonical_convo_id)?
+            {
+                let (q_items, q_bytes) = tx.labyrinth_queue_usage()?;
+                let estimated = display_json
+                    .len()
+                    .saturating_add(frame_json.len())
+                    .saturating_add(1024);
+                crate::security_policy::check_outbound_archive_queue_capacity(
+                    q_items, q_bytes, estimated,
+                )
+                .map_err(|code| MLSError::InvalidState(code.into()))?;
+            }
             let archive_commitment =
                 PrivateMessageAadEnvelope::for_payload(&frame_nonce, frame_json.as_bytes())
                     .archive_commitment;
@@ -2374,14 +2405,17 @@ impl WasmMlsClient {
 
     pub(crate) async fn remove_group_member_impl(
         &self,
-        actor_role: MemberRole,
         conversation_id: &str,
         target_did: &str,
     ) -> Result<(), MLSError> {
         if target_did.trim().is_empty() {
             return Err(MLSError::invalid_input("target_did must not be empty"));
         }
-        enforce_admin_removal_policy(&self.account_did, actor_role, &[target_did.to_string()])?;
+        if target_did == self.account_did {
+            return Err(MLSError::invalid_input(
+                "cannot remove own DID via removeGroupMember; use leaveConversation",
+            ));
+        }
 
         let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
         let (session_token, canonical_dev_id) = self.require_live_session()?;
@@ -2390,6 +2424,8 @@ impl WasmMlsClient {
             .backend()
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(format!("missing {conversation_id}")))?;
+        let roster = crate::wasm_client_sync::stored_roster(db.backend(), conversation_id)?;
+        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, conversation_id)?;
         let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
         let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
         let prior_epoch = prior_coords["epoch"].as_u64().unwrap_or(0);

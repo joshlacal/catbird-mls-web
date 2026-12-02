@@ -18,9 +18,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use catbird_mls::canonical_transport::{
-    is_transient_wire_failure, retry_after_secs, MAX_RETRY_AFTER_SECS,
-};
+use catbird_mls::canonical_transport::{is_transient_wire_failure, MAX_RETRY_AFTER_SECS};
 use catbird_mls::chat_v2::transcript::direct_request::{self as dr_transcript, DirectRequestKind};
 use catbird_mls::client::chat_wire;
 use catbird_mls::client::QueuedLabyrinthArchivePayload;
@@ -719,6 +717,26 @@ impl WasmMlsClient {
                 &metadata_snapshot_json,
                 ts,
             )?;
+            tx.put_account_meta(
+                &crate::security_policy::conversation_kind_key(conversation_id),
+                "direct",
+                ts,
+            )?;
+            let mut c33_roster = serde_json::Map::new();
+            c33_roster.insert(
+                self.account_did.clone(),
+                json!({ "role": "admin", "status": "active" }),
+            );
+            c33_roster.insert(
+                peer_did.to_string(),
+                json!({ "role": "admin", "status": "pending" }),
+            );
+            crate::wasm_client_sync::store_roster(
+                tx,
+                conversation_id,
+                &Value::Object(c33_roster),
+                ts,
+            )?;
             tx.put_labyrinth_state(
                 &format!("c33_opening_receipt:{conversation_id}:{first_message_id}"),
                 opening_receipt_json.as_bytes(),
@@ -816,7 +834,9 @@ impl WasmMlsClient {
         let delay_ms = if terminal {
             0
         } else {
-            retry_after_secs(resp.retry_after.as_deref()).unwrap_or(0) * 1_000
+            crate::security_policy::parse_clamped_retry_after_secs(resp.retry_after.as_deref())
+                .unwrap_or(0)
+                * 1_000
         };
         pending.retry_at_ms = now_ms().saturating_add(delay_ms as i64);
         pending.retry_code = match &error {
@@ -889,30 +909,27 @@ impl WasmMlsClient {
         body: Vec<u8>,
     ) -> Result<DsResponse, MLSError> {
         let jwt = self.mint_ds_auth_token(session_token, nsid).await?;
-        let resp = self
-            .http
-            .post(format!("{}/xrpc/{nsid}", self.ds_base()))
-            .bearer_auth(&jwt)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read {nsid} body: {e}")))?
-            .to_vec();
+        let out = crate::wasm_client_sync::send_bounded_http(
+            self.http
+                .post(format!("{}/xrpc/{nsid}", self.ds_base()))
+                .bearer_auth(&jwt)
+                .header("Content-Type", "application/json")
+                .body(body),
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
+        let retry_after = out
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, val)| val.clone());
         Ok(DsResponse {
-            status,
+            status: out.status,
             retry_after,
-            body,
+            body: out.body,
         })
     }
 }

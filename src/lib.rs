@@ -35,6 +35,7 @@
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
 pub mod protocol;
+pub mod security_policy;
 
 pub use protocol::{
     clean_leaf_capabilities, validate_local_state_generation, LocalStateOpenAction,
@@ -900,6 +901,7 @@ mod legacy_orchestrator_shim {
             sqlite_conn::SqliteConn::initialize_opfs()
                 .await
                 .map_err(|error| js_err!("Persistent encrypted storage unavailable: {}", error))?;
+            crate::wasm_client::purge_legacy_credential_idb_best_effort(Some(&cfg.db_prefix)).await;
             let sqlite_db_name = format!("{}-app.db", cfg.db_prefix);
             let shared_conn = match sqlite_conn::SqliteConn::open(&sqlite_db_name, &db_key) {
                 Ok(conn) => Rc::new(conn),
@@ -2494,19 +2496,20 @@ pub fn catbird_mls_get_profiles(
                 url.query_pairs_mut().append_pair("actors", did);
             }
 
-            let resp = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
+            let out = crate::wasm_client_sync::send_bounded_http(
+                client.get(url),
+                crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
 
-            if !resp.status().is_success() {
-                return Err(js_err!("Profile fetch failed: {}", resp.status()));
+            if !(200..300).contains(&out.status) {
+                return Err(js_err!("Profile fetch failed: {}", out.status));
             }
 
-            let data: serde_json::Value = resp
-                .json()
-                .await
+            let data: serde_json::Value = serde_json::from_slice(&out.body)
                 .map_err(|e| js_err!("Profile parse failed: {}", e))?;
 
             if let Some(arr) = data["profiles"].as_array() {
@@ -2547,20 +2550,21 @@ pub fn catbird_mls_search_users(
         )
         .map_err(|e| js_err!("URL parse error: {}", e))?;
 
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| js_err!("Search failed: {}", e))?;
+        let out = crate::wasm_client_sync::send_bounded_http(
+            client.get(url),
+            crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| js_err!("Search failed: {}", e))?;
 
-        if !resp.status().is_success() {
-            return Err(js_err!("Search failed: {}", resp.status()));
+        if !(200..300).contains(&out.status) {
+            return Err(js_err!("Search failed: {}", out.status));
         }
 
-        let data: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| js_err!("Search parse failed: {}", e))?;
+        let data: serde_json::Value =
+            serde_json::from_slice(&out.body).map_err(|e| js_err!("Search parse failed: {}", e))?;
 
         let results: Vec<SearchResult> = data["actors"]
             .as_array()
@@ -2602,22 +2606,25 @@ pub fn catbird_mls_check_opt_in_status(
         );
 
         let client = proxy_client(&proxy_did);
-        let resp = client
-            .get(&url)
-            .bearer_auth(&auth_token)
-            .send()
-            .await
-            .map_err(|e| js_err!("check_opt_in_status failed: {}", e))?;
+        let out = crate::wasm_client_sync::send_bounded_http(
+            client.get(&url).bearer_auth(&auth_token),
+            crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| js_err!("check_opt_in_status failed: {}", e))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(js_err!("check_opt_in_status failed ({}): {}", status, body));
+        if !(200..300).contains(&out.status) {
+            let body = String::from_utf8_lossy(&out.body);
+            return Err(js_err!(
+                "check_opt_in_status failed ({}): {}",
+                out.status,
+                body
+            ));
         }
 
-        let output: serde_json::Value = resp
-            .json()
-            .await
+        let output: serde_json::Value = serde_json::from_slice(&out.body)
             .map_err(|e| js_err!("check_opt_in_status parse failed: {}", e))?;
 
         let statuses: Vec<OptInStatusResult> = output["statuses"]

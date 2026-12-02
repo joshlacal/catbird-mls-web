@@ -619,6 +619,14 @@ fn frame_value(frame_json: &str) -> Option<Value> {
 }
 
 /// A malformed policy field vetoes backup. Only an absent field uses the old default.
+pub(crate) fn is_frame_no_backup(frame_json: &str) -> bool {
+    frame_no_backup(frame_json)
+}
+
+pub(crate) fn frame_tightens_policy(frame_json: &str) -> bool {
+    crate::security_policy::frame_tightens_policy(frame_json)
+}
+
 fn frame_no_backup(frame_json: &str) -> bool {
     let Some(value) = frame_value(frame_json) else {
         return true;
@@ -770,6 +778,55 @@ pub(crate) fn enqueue(
         group_id_hex: payload.group_id_hex.clone(),
         seq: payload.seq,
         payload_bytes: serde_json::to_vec(payload)?,
+        created_at_ms: payload.created_at_ms,
+    })?;
+    Ok(true)
+}
+
+/// Enqueue an inbound peer witness copy while respecting the total `labyrinth_queue` ceiling
+/// (`acf_a07ca74f`). When the witness ceiling is reached, records `unflushed_witness_floor_seq`
+/// so `I14` acknowledgement clamping never authorizes server pruning past the unarchived frame,
+/// without failing inbound `sync_conversation_entries`.
+pub(crate) fn enqueue_inbound_witness(
+    tx: &crate::sqlite_conn::SqliteConn,
+    payload: &QueuedLabyrinthArchivePayload,
+) -> Result<bool, MLSError> {
+    observe_frame(tx, payload)?;
+    if !should_enqueue(tx, payload)? {
+        return Ok(false);
+    }
+    let payload_bytes = serde_json::to_vec(payload)?;
+    let (items, bytes) = tx.labyrinth_queue_usage()?;
+    if !crate::security_policy::witness_archive_queue_has_capacity(
+        items,
+        bytes,
+        payload_bytes.len(),
+    ) {
+        if payload.seq >= 1 {
+            let floor_key =
+                crate::security_policy::unflushed_witness_floor_key(&payload.conversation_id);
+            let next_floor = tx
+                .get_account_meta(&floor_key)?
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|cur| *cur >= 1)
+                .map_or(payload.seq, |cur| cur.min(payload.seq));
+            tx.put_account_meta(&floor_key, &next_floor.to_string(), payload.created_at_ms)?;
+        }
+        tracing::warn!(
+            conversation_id = %payload.conversation_id,
+            seq = payload.seq,
+            items,
+            bytes,
+            "labyrinth_queue witness ceiling reached; deferring witness copy while clamping I14 ack floor"
+        );
+        return Ok(false);
+    }
+    tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+        item_id: payload.message_id.clone(),
+        conversation_id: payload.conversation_id.clone(),
+        group_id_hex: payload.group_id_hex.clone(),
+        seq: payload.seq,
+        payload_bytes,
         created_at_ms: payload.created_at_ms,
     })?;
     Ok(true)

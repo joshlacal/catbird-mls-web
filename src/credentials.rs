@@ -4,12 +4,12 @@
 //! the same encrypted SQLite database as all other app data, via the shared
 //! `SqliteConn` from `sqlite_conn.rs`.
 //!
-//! # Migration Note
+//! # Migration & Legacy Cleanup Note
 //!
-//! No migration from the old IndexedDB database is performed. Users with
-//! existing credentials in the old `*-credentials` IndexedDB will need to
-//! re-login. The old IndexedDB is intentionally left in place (the browser
-//! will garbage-collect it or the user can clear site data).
+//! No migration from the pre-SQLite `*-credentials` IndexedDB databases is performed.
+//! Users with pre-SQLite browser state re-enroll cleanly, while client startup
+//! best-effort deletes legacy `*-credentials` IndexedDB stores so obsolete plaintext
+//! key material is not left behind on shared origins.
 //!
 //! # Schema
 //!
@@ -131,6 +131,9 @@ impl SqliteCredentialStore {
             "verified_browser_enrollment_v1",
             &serde_json::to_vec(journal).map_err(Self::cred_err)?,
         )?;
+        for legacy_kind in [TYPE_SIGNING_KEY, TYPE_MLS_DID, TYPE_DEVICE_UUID] {
+            let _ = self.delete_credential(&journal.did, legacy_kind);
+        }
         self.conn.ensure_durable().map_err(Self::cred_err)
     }
 

@@ -1,0 +1,1449 @@
+//! Target-independent security and authorization policies for `catbird-mls-web`.
+//!
+//! Compiled on both native hosts (`cargo test`) and `wasm32-unknown-unknown` so the exact
+//! OpenMLS `0x0010` `StagedCommit`↔`manifest` validator, service-auth parser, archive-policy
+//! classifier, C33 direct-request acceptance guard, and `Retry-After` clamp are tested against
+//! real OpenMLS `0x0010` state on host CI as well as inside the WASM client.
+
+use std::collections::BTreeSet;
+
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use openmls::prelude::{MlsGroup, Sender, StagedCommit};
+use openmls_traits::crypto::OpenMlsCrypto;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Maximum response body accepted from `com.atproto.server.getServiceAuth` (`16 KiB`).
+pub const MAX_SERVICE_AUTH_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// Canonical ATProto service fragment for `mls-ds` service-auth tokens.
+pub const DELIVERY_SERVICE_FRAGMENT: &str = "catbird_mls";
+
+/// Bounded page size when scanning/flushing `labyrinth_queue` per conversation.
+pub const LABYRINTH_FLUSH_PAGE_LIMIT: usize = 100;
+
+/// Durable outbound `labyrinth_queue` ceiling before refusing new outbound sends (`4,096` items).
+pub const MAX_OUTBOUND_ARCHIVE_QUEUE_ITEMS: usize = 4_096;
+
+/// Durable outbound `labyrinth_queue` byte ceiling before refusing new outbound sends (`64 MiB`).
+pub const MAX_OUTBOUND_ARCHIVE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard ceiling across outbound + inbound witness `labyrinth_queue` rows (`8,192` items).
+/// Inbound `sync_conversation_entries` drops new witness copies past this cap without failing sync,
+/// while recording `unflushed_witness_floor_seq` so `I14` ack clamping stays intact.
+pub const MAX_TOTAL_ARCHIVE_QUEUE_ITEMS: usize = 8_192;
+
+/// Hard byte ceiling across outbound + inbound witness `labyrinth_queue` rows (`128 MiB`).
+pub const MAX_TOTAL_ARCHIVE_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum `Retry-After` backoff accepted or honoured for `getConversations` (`900` seconds).
+pub const MAX_INVENTORY_RETRY_AFTER_SECS: u64 = 900;
+
+/// Maximum `Retry-After` backoff in milliseconds (`900,000` ms).
+pub const MAX_INVENTORY_RETRY_AFTER_MS: i64 = 900_000;
+
+/// TTL for cached PDS-verified peer device keys (`60_000` ms = 60 seconds).
+pub const PDS_DEVICE_KEY_CACHE_TTL_MS: i64 = 60_000;
+
+/// Default wall-clock deadline per browser HTTP request (`30_000` ms).
+pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum response body for public Bluesky profile/search/opt-in endpoints (`2 MiB`).
+pub const MAX_PUBLIC_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum response body per `com.atproto.repo.listRecords` page (`4 MiB`).
+pub const MAX_PDS_LIST_RECORDS_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum non-2xx error body retained for diagnostics (`64 KiB`).
+pub const MAX_HTTP_ERROR_EXCERPT_BYTES: usize = 64 * 1024;
+
+/// Sequenced Commit transition kinds verified before `merge_staged_commit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitKindPolicy {
+    CommitTransition,
+    LeaveCommitFulfillment,
+    LeafRecoveryFulfillment,
+}
+
+/// Failure category returned by [`verify_commit_manifest_and_authorization`] so `wasm32` callers
+/// map directly to the canonical `MLSError` variant (`RosterUnverified`, `InsufficientPermissions`,
+/// or `Cryptography`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitAuthError {
+    RosterUnverified { conversation_id: String },
+    InsufficientPermissions(String),
+    Rejected(String),
+}
+
+impl std::fmt::Display for CommitAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RosterUnverified { conversation_id } => {
+                write!(f, "no verified roster for conversation {conversation_id}")
+            }
+            Self::InsufficientPermissions(msg) | Self::Rejected(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Extracted proposal summary from an OpenMLS `StagedCommit` prior to `merge_staged_commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedProposalSummary {
+    /// `(user_did, device_id, key_package_ref)` for every `Add` proposal.
+    pub adds: Vec<(String, String, Vec<u8>)>,
+    /// `(user_did, device_id)` for every `Remove` proposal, resolved against prior `group.members()`.
+    pub removes: Vec<(String, String)>,
+}
+
+/// Durable record of a verified sequenced `LeaveRequest` (`leaveRequestEntry`), persisted in
+/// `account_meta` (`verified_leave_request:{cid}:{leave_request_id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedLeaveRequestRecord {
+    pub conversation_id: String,
+    pub leave_request_id: String,
+    pub requester_did: String,
+    pub prior: Value,
+    pub seq: i64,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+pub fn verified_leave_request_key(cid: &str, leave_request_id: &str) -> String {
+    format!("verified_leave_request:{cid}:{leave_request_id}")
+}
+
+pub fn unflushed_witness_floor_key(cid: &str) -> String {
+    format!("unflushed_witness_floor_seq:{cid}")
+}
+
+pub fn conversation_kind_key(cid: &str) -> String {
+    format!("conversation_kind:{cid}")
+}
+
+/// Parse a `did#device_id` BasicCredential byte slice into `(did, device_id)`.
+pub fn split_leaf_credential(identity_bytes: &[u8]) -> Result<(String, String), CommitAuthError> {
+    let text = std::str::from_utf8(identity_bytes)
+        .map_err(|_| CommitAuthError::Rejected("Commit leaf credential is not UTF-8".into()))?;
+    let (did, dev) = text.split_once('#').ok_or_else(|| {
+        CommitAuthError::Rejected("Commit leaf credential lacks `#device_id`".into())
+    })?;
+    if !did.starts_with("did:") || did.contains('#') || dev.is_empty() || dev.contains('#') {
+        return Err(CommitAuthError::Rejected(
+            "Commit leaf credential has malformed `did#device_id`".into(),
+        ));
+    }
+    Ok((did.to_owned(), dev.to_owned()))
+}
+
+/// Decode ATProto `{ "$bytes": "<b64>" }` or bare base64 string into raw bytes.
+pub fn decode_wire_bytes(value: &Value) -> Result<Vec<u8>, CommitAuthError> {
+    let raw = value
+        .as_str()
+        .or_else(|| value.get("$bytes").and_then(Value::as_str))
+        .ok_or_else(|| CommitAuthError::Rejected("expected base64 or $bytes value".into()))?;
+    STANDARD
+        .decode(raw)
+        .or_else(|_| STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| URL_SAFE.decode(raw))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+        .map_err(|_| CommitAuthError::Rejected("invalid base64 in Commit manifest".into()))
+}
+
+/// Extract added/removed `(did, device_id)` leaves from `staged` before `merge_staged_commit`,
+/// rejecting non-member senders, identity-changing `Update` proposals or inline `UpdatePath`
+/// credential swaps, and unsupported proposal types (`PSK`, `ReInit`, `ExternalInit`, `Custom`,
+/// `GroupContextExtensions`).
+pub fn extract_staged_commit_proposals(
+    group: &MlsGroup,
+    sender: &Sender,
+    staged: &StagedCommit,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<(StagedProposalSummary, Vec<(String, String)>), CommitAuthError> {
+    let Sender::Member(sender_leaf_idx) = sender else {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "external/non-member Commit rejected".into(),
+        ));
+    };
+    let sender_member = group
+        .members()
+        .find(|m| m.index == *sender_leaf_idx)
+        .ok_or_else(|| CommitAuthError::Rejected("Commit sender leaf missing from group".into()))?;
+    if let Some(path_ln) = staged.update_path_leaf_node() {
+        if path_ln.credential().serialized_content()
+            != sender_member.credential.serialized_content()
+        {
+            return Err(CommitAuthError::Rejected(
+                "Commit UpdatePath changed sender credential identity".into(),
+            ));
+        }
+    }
+
+    if staged.psk_proposals().next().is_some() {
+        return Err(CommitAuthError::Rejected(
+            "Commit carries forbidden PreSharedKey proposal".into(),
+        ));
+    }
+    for queued in staged.queued_proposals() {
+        use openmls::prelude::Proposal;
+        match queued.proposal() {
+            Proposal::Add(_) | Proposal::Remove(_) | Proposal::Update(_) => {}
+            other => {
+                return Err(CommitAuthError::Rejected(format!(
+                    "Commit carries forbidden MLS proposal kind: {other:?}"
+                )));
+            }
+        }
+    }
+
+    let mut prior_leaves = Vec::new();
+    for m in group.members() {
+        prior_leaves.push(split_leaf_credential(m.credential.serialized_content())?);
+    }
+
+    let mut adds = Vec::new();
+    let mut seen_adds = BTreeSet::new();
+    for queued in staged.add_proposals() {
+        let kp = queued.add_proposal().key_package();
+        let (did, dev) = split_leaf_credential(kp.leaf_node().credential().serialized_content())?;
+        let kp_ref = kp
+            .hash_ref(crypto)
+            .map_err(|e| CommitAuthError::Rejected(format!("KeyPackage hash_ref failed: {e:?}")))?
+            .as_slice()
+            .to_vec();
+        if !seen_adds.insert((did.clone(), dev.clone())) {
+            return Err(CommitAuthError::Rejected(
+                "Commit contains duplicate Add proposals for the same device".into(),
+            ));
+        }
+        adds.push((did, dev, kp_ref));
+    }
+
+    let mut removes = Vec::new();
+    let mut seen_removes = BTreeSet::new();
+    for queued in staged.remove_proposals() {
+        let removed_idx = queued.remove_proposal().removed();
+        let target = group
+            .members()
+            .find(|m| m.index == removed_idx)
+            .ok_or_else(|| {
+                CommitAuthError::Rejected("Commit Remove proposal targets unknown leaf".into())
+            })?;
+        let pair = split_leaf_credential(target.credential.serialized_content())?;
+        if !seen_removes.insert(pair.clone()) {
+            return Err(CommitAuthError::Rejected(
+                "Commit contains duplicate Remove proposals for the same device".into(),
+            ));
+        }
+        removes.push(pair);
+    }
+
+    for queued in staged.update_proposals() {
+        let Sender::Member(leaf_idx) = queued.sender() else {
+            return Err(CommitAuthError::Rejected(
+                "Commit Update proposal from non-member sender".into(),
+            ));
+        };
+        let old_member = group
+            .members()
+            .find(|m| m.index == *leaf_idx)
+            .ok_or_else(|| {
+                CommitAuthError::Rejected("Commit Update proposal targets unknown leaf".into())
+            })?;
+        let new_cred = queued.update_proposal().leaf_node().credential();
+        if old_member.credential.serialized_content() != new_cred.serialized_content() {
+            return Err(CommitAuthError::Rejected(
+                "Commit Update proposal changed leaf credential identity".into(),
+            ));
+        }
+    }
+
+    Ok((StagedProposalSummary { adds, removes }, prior_leaves))
+}
+
+fn require_active_admin_in_roster(
+    roster: Option<&Value>,
+    did: &str,
+    cid: &str,
+) -> Result<(), CommitAuthError> {
+    let roster = roster.ok_or_else(|| CommitAuthError::RosterUnverified {
+        conversation_id: cid.to_owned(),
+    })?;
+    if roster[did]["status"] == "active" && roster[did]["role"] == "admin" {
+        return Ok(());
+    }
+    Err(CommitAuthError::InsufficientPermissions(format!(
+        "{did} is not an active admin of {cid}"
+    )))
+}
+
+/// Verify 1:1 agreement between OpenMLS `StagedCommit` proposals and `body["manifest"]`,
+/// forbid `changeParticipantRole`/`addParticipant` in Commit manifests, and enforce role,
+/// prior-`LeaveRequest`, and single-DID `LeafRecoveryFulfillment` invariants (`acf_5ce94929`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_commit_manifest_and_authorization(
+    cid: &str,
+    kind: CommitKindPolicy,
+    entry_seq: i64,
+    body: &Value,
+    proposals: &StagedProposalSummary,
+    prior_group_leaves: &[(String, String)],
+    stored_roster: Option<&Value>,
+    verified_prior_leave: Option<&VerifiedLeaveRequestRecord>,
+    canonical_body_prior: Option<&Value>,
+) -> Result<(), CommitAuthError> {
+    let actor_did = body["actorDid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CommitAuthError::Rejected("Commit body missing actorDid".into()))?;
+    let actor_dev = body["actorDeviceId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CommitAuthError::Rejected("Commit body missing actorDeviceId".into()))?;
+
+    let manifest = body
+        .get("manifest")
+        .and_then(Value::as_object)
+        .ok_or_else(|| CommitAuthError::Rejected("Commit body missing manifest object".into()))?;
+
+    // 1. Parse and restrict `manifest.participantChanges`: forbid `changeParticipantRole` and
+    //    `addParticipant` in ALL Commit transitions so a peer Commit can never escalate roles or
+    //    mutate participant state outside MLS leaf agreement.
+    let participant_changes = match manifest.get("participantChanges") {
+        None => &[][..],
+        Some(v) => v.as_array().map(Vec::as_slice).ok_or_else(|| {
+            CommitAuthError::Rejected("Commit manifest.participantChanges must be an array".into())
+        })?,
+    };
+    let mut manifest_removed_participants: Vec<String> = Vec::new();
+    let mut seen_removed_participants = BTreeSet::new();
+    for change in participant_changes {
+        let change_type = change.get("$type").and_then(Value::as_str).unwrap_or("");
+        match change_type {
+            "blue.catbird.chat.defs#removeParticipant" => {
+                let did = change
+                    .get("userDid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommitAuthError::Rejected("Commit removeParticipant missing userDid".into())
+                    })?;
+                if !seen_removed_participants.insert(did.to_owned()) {
+                    return Err(CommitAuthError::Rejected(
+                        "Commit manifest contains duplicate removeParticipant".into(),
+                    ));
+                }
+                manifest_removed_participants.push(did.to_owned());
+            }
+            "blue.catbird.chat.defs#changeParticipantRole" => {
+                return Err(CommitAuthError::InsufficientPermissions(
+                    "changeParticipantRole is forbidden in Commit manifests".into(),
+                ));
+            }
+            "blue.catbird.chat.defs#addParticipant" => {
+                return Err(CommitAuthError::InsufficientPermissions(
+                    "addParticipant is forbidden in Commit manifests".into(),
+                ));
+            }
+            other => {
+                return Err(CommitAuthError::Rejected(format!(
+                    "unsupported participantChange `{other}` in Commit manifest"
+                )));
+            }
+        }
+    }
+
+    // 2. Parse `manifest.leafChanges` and require 1:1 agreement with `StagedCommit` proposals.
+    let leaf_changes = manifest
+        .get("leafChanges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CommitAuthError::Rejected("Commit manifest.leafChanges must be an array".into())
+        })?;
+    let mut manifest_adds: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+    let mut manifest_removes: Vec<(String, String)> = Vec::new();
+    let mut seen_manifest_adds = BTreeSet::new();
+    let mut seen_manifest_removes = BTreeSet::new();
+    for change in leaf_changes {
+        let change_type = change.get("$type").and_then(Value::as_str).unwrap_or("");
+        let did = change
+            .get("userDid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommitAuthError::Rejected("leafChange missing userDid".into()))?;
+        let dev = change
+            .get("deviceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommitAuthError::Rejected("leafChange missing deviceId".into()))?;
+        match change_type {
+            "blue.catbird.chat.defs#addLeafByRecovery" => {
+                let req_id = change
+                    .get("recoveryRequestId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommitAuthError::Rejected(
+                            "addLeafByRecovery missing recoveryRequestId".into(),
+                        )
+                    })?;
+                let kp_ref = change
+                    .get("keyPackageRef")
+                    .ok_or_else(|| {
+                        CommitAuthError::Rejected("addLeafByRecovery missing keyPackageRef".into())
+                    })
+                    .and_then(decode_wire_bytes)?;
+                if !seen_manifest_adds.insert((did.to_owned(), dev.to_owned())) {
+                    return Err(CommitAuthError::Rejected(
+                        "duplicate addLeafByRecovery in Commit manifest".into(),
+                    ));
+                }
+                manifest_adds.push((did.to_owned(), dev.to_owned(), kp_ref, req_id.to_owned()));
+            }
+            "blue.catbird.chat.defs#removeLeaf" => {
+                if !seen_manifest_removes.insert((did.to_owned(), dev.to_owned())) {
+                    return Err(CommitAuthError::Rejected(
+                        "duplicate removeLeaf in Commit manifest".into(),
+                    ));
+                }
+                manifest_removes.push((did.to_owned(), dev.to_owned()));
+            }
+            other => {
+                return Err(CommitAuthError::Rejected(format!(
+                    "unsupported leafChange `{other}` in Commit manifest"
+                )));
+            }
+        }
+    }
+
+    let mut sorted_staged_adds = proposals.adds.clone();
+    sorted_staged_adds.sort();
+    let mut sorted_manifest_adds: Vec<(String, String, Vec<u8>)> = manifest_adds
+        .iter()
+        .map(|(d, dev, kp, _)| (d.clone(), dev.clone(), kp.clone()))
+        .collect();
+    sorted_manifest_adds.sort();
+    if sorted_staged_adds != sorted_manifest_adds {
+        return Err(CommitAuthError::Rejected(
+            "StagedCommit Add proposals do not match manifest.leafChanges 1:1".into(),
+        ));
+    }
+
+    let mut sorted_staged_removes = proposals.removes.clone();
+    sorted_staged_removes.sort();
+    let mut sorted_manifest_removes = manifest_removes.clone();
+    sorted_manifest_removes.sort();
+    if sorted_staged_removes != sorted_manifest_removes {
+        return Err(CommitAuthError::Rejected(
+            "StagedCommit Remove proposals do not match manifest.leafChanges 1:1".into(),
+        ));
+    }
+
+    let removed_set: BTreeSet<(&str, &str)> = proposals
+        .removes
+        .iter()
+        .map(|(d, dev)| (d.as_str(), dev.as_str()))
+        .collect();
+
+    // 3. Enforce transition-kind-specific rules.
+    match kind {
+        CommitKindPolicy::CommitTransition => {
+            if !proposals.adds.is_empty() {
+                return Err(CommitAuthError::Rejected(
+                    "CommitTransition must not carry Add proposals".into(),
+                ));
+            }
+            if manifest.get("welcomeBundle").is_some_and(|v| !v.is_null())
+                || manifest
+                    .get("leafRecoveryRequestId")
+                    .is_some_and(|v| !v.is_null())
+            {
+                return Err(CommitAuthError::Rejected(
+                    "CommitTransition must not carry welcomeBundle or leafRecoveryRequestId".into(),
+                ));
+            }
+            if !manifest_removed_participants.is_empty() {
+                return Err(CommitAuthError::Rejected(
+                    "CommitTransition must have empty participantChanges; use #policyTransitionBody #removeParticipant".into(),
+                ));
+            }
+            let removes_other_did = proposals.removes.iter().any(|(d, _)| d != actor_did);
+            if removes_other_did {
+                require_active_admin_in_roster(stored_roster, actor_did, cid)?;
+            }
+        }
+        CommitKindPolicy::LeaveCommitFulfillment => {
+            if !proposals.adds.is_empty() {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment must not carry Add proposals".into(),
+                ));
+            }
+            if manifest.get("welcomeBundle").is_some_and(|v| !v.is_null())
+                || manifest
+                    .get("leafRecoveryRequestId")
+                    .is_some_and(|v| !v.is_null())
+            {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment must not carry welcomeBundle or leafRecoveryRequestId"
+                        .into(),
+                ));
+            }
+            let leave_request_id = body["leaveRequestId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CommitAuthError::Rejected(
+                        "LeaveCommitFulfillment missing leaveRequestId".into(),
+                    )
+                })?;
+            if manifest_removed_participants.len() != 1 {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment must remove exactly one participant".into(),
+                ));
+            }
+            let leaving_did = &manifest_removed_participants[0];
+            if leaving_did == actor_did {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment actorDid must differ from leaving requesterDid".into(),
+                ));
+            }
+            if proposals.removes.is_empty()
+                || proposals.removes.iter().any(|(d, _)| d != leaving_did)
+            {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment Remove proposals must target only leaving requesterDid"
+                        .into(),
+                ));
+            }
+            let prior_for_leaver: Vec<(&str, &str)> = prior_group_leaves
+                .iter()
+                .filter(|(d, _)| d == leaving_did)
+                .map(|(d, dev)| (d.as_str(), dev.as_str()))
+                .collect();
+            if prior_for_leaver.is_empty()
+                || !prior_for_leaver
+                    .iter()
+                    .all(|leaf| removed_set.contains(leaf))
+            {
+                return Err(CommitAuthError::Rejected(
+                    "LeaveCommitFulfillment must remove every current leaf of requesterDid".into(),
+                ));
+            }
+            if let Some(roster) = stored_roster.and_then(Value::as_object) {
+                if roster
+                    .get(leaving_did)
+                    .is_some_and(|row| row["status"] == "active" && row["role"] == "admin")
+                {
+                    let other_active_admin = roster.iter().any(|(did, row)| {
+                        did != leaving_did && row["status"] == "active" && row["role"] == "admin"
+                    });
+                    if !other_active_admin {
+                        return Err(CommitAuthError::InsufficientPermissions(
+                            "LeaveCommitFulfillment cannot remove the sole active admin".into(),
+                        ));
+                    }
+                }
+            }
+            let req = verified_prior_leave.ok_or_else(|| {
+                CommitAuthError::InsufficientPermissions(format!(
+                    "LeaveCommitFulfillment `{leave_request_id}` has no prior verified LeaveRequest"
+                ))
+            })?;
+            if req.cancelled
+                || req.conversation_id != cid
+                || req.leave_request_id != leave_request_id
+                || &req.requester_did != leaving_did
+                || req.seq <= 0
+                || req.seq >= entry_seq
+            {
+                return Err(CommitAuthError::InsufficientPermissions(
+                    "LeaveCommitFulfillment does not match an active prior verified LeaveRequest"
+                        .into(),
+                ));
+            }
+            if let Some(body_prior) = canonical_body_prior {
+                if &req.prior != body_prior {
+                    return Err(CommitAuthError::Rejected(
+                        "LeaveCommitFulfillment prior coordinate differs from LeaveRequest prior"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        CommitKindPolicy::LeafRecoveryFulfillment => {
+            if !manifest_removed_participants.is_empty() {
+                return Err(CommitAuthError::Rejected(
+                    "LeafRecoveryFulfillment must have empty participantChanges".into(),
+                ));
+            }
+            let recovery_request_id = body["recoveryRequestId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CommitAuthError::Rejected(
+                        "LeafRecoveryFulfillment missing recoveryRequestId".into(),
+                    )
+                })?;
+            if manifest
+                .get("leafRecoveryRequestId")
+                .and_then(Value::as_str)
+                != Some(recovery_request_id)
+            {
+                return Err(CommitAuthError::Rejected(
+                    "LeafRecoveryFulfillment manifest.leafRecoveryRequestId mismatch".into(),
+                ));
+            }
+            if manifest_adds.len() != 1 {
+                return Err(CommitAuthError::Rejected(
+                    "LeafRecoveryFulfillment must add exactly one leaf".into(),
+                ));
+            }
+            let (target_did, target_dev, kp_ref, manifest_req_id) = &manifest_adds[0];
+            if manifest_req_id != recovery_request_id {
+                return Err(CommitAuthError::Rejected(
+                    "addLeafByRecovery recoveryRequestId mismatch".into(),
+                ));
+            }
+            if (actor_did, actor_dev) == (target_did.as_str(), target_dev.as_str()) {
+                return Err(CommitAuthError::Rejected(
+                    "LeafRecoveryFulfillment target leaf cannot fulfill its own recovery".into(),
+                ));
+            }
+            if let Some(deliveries) = manifest
+                .get("welcomeBundle")
+                .and_then(|wb| wb.get("deliveries"))
+                .and_then(Value::as_array)
+            {
+                if deliveries.len() != 1
+                    || deliveries[0]["recipientDid"].as_str() != Some(target_did.as_str())
+                    || deliveries[0]["recipientDeviceId"].as_str() != Some(target_dev.as_str())
+                    || deliveries[0]["provenance"]["recoveryRequestId"].as_str()
+                        != Some(recovery_request_id)
+                    || decode_wire_bytes(&deliveries[0]["provenance"]["keyPackageRef"]).ok()
+                        != Some(kp_ref.clone())
+                {
+                    return Err(CommitAuthError::Rejected(
+                        "LeafRecoveryFulfillment welcomeBundle delivery does not match target leaf"
+                            .into(),
+                    ));
+                }
+            } else {
+                return Err(CommitAuthError::Rejected(
+                    "LeafRecoveryFulfillment missing welcomeBundle.deliveries".into(),
+                ));
+            }
+
+            let was_in_group = prior_group_leaves
+                .iter()
+                .any(|(d, dev)| d == target_did && dev == target_dev);
+            match proposals.removes.as_slice() {
+                [] => {
+                    if was_in_group {
+                        return Err(CommitAuthError::Rejected(
+                            "LeafRecoveryFulfillment add targets a leaf already in the group"
+                                .into(),
+                        ));
+                    }
+                    if let Some(roster) = stored_roster {
+                        if roster[target_did.as_str()]["status"] != "active" {
+                            return Err(CommitAuthError::InsufficientPermissions(format!(
+                                "LeafRecoveryFulfillment target `{target_did}` is not an active participant"
+                            )));
+                        }
+                    }
+                }
+                [(rem_did, rem_dev)] => {
+                    if rem_did != target_did || rem_dev != target_dev || !was_in_group {
+                        return Err(CommitAuthError::InsufficientPermissions(
+                            "LeafRecoveryFulfillment replace may only remove the exact target (did, deviceId)"
+                                .into(),
+                        ));
+                    }
+                    if let Some(roster) = stored_roster {
+                        if roster[target_did.as_str()]["status"] != "active" {
+                            return Err(CommitAuthError::InsufficientPermissions(format!(
+                                "LeafRecoveryFulfillment target `{target_did}` is not an active participant"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CommitAuthError::InsufficientPermissions(
+                        "LeafRecoveryFulfillment must not remove multiple leaves".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Format the canonical `mls-ds` `getServiceAuth` `aud` parameter (`<bare_ds_did>#catbird_mls`),
+/// rejecting empty or non-`did:` inputs (`acf_95965bf9`).
+pub fn format_ds_service_auth_audience(home_ds_did: &str) -> Result<String, String> {
+    let bare = home_ds_did.trim().split('#').next().unwrap_or("").trim();
+    if !bare.starts_with("did:") || bare.len() <= 4 {
+        return Err("home_ds_did is missing or not a valid DID".into());
+    }
+    Ok(format!("{bare}#{DELIVERY_SERVICE_FRAGMENT}"))
+}
+
+/// Parse and validate a `com.atproto.server.getServiceAuth` response (`acf_95965bf9`):
+/// - requires 2xx HTTP status,
+/// - caps body at [`MAX_SERVICE_AUTH_RESPONSE_BYTES`] (`16 KiB`),
+/// - requires a non-empty `"token"` string distinct from the caller's `session_token`
+///   (never falls back to forwarding the PDS session bearer!).
+pub fn parse_service_auth_response(
+    status: u16,
+    body: &[u8],
+    session_token: &str,
+) -> Result<String, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("getServiceAuth failed with HTTP {status}"));
+    }
+    if body.len() > MAX_SERVICE_AUTH_RESPONSE_BYTES {
+        return Err(format!(
+            "getServiceAuth response exceeded {MAX_SERVICE_AUTH_RESPONSE_BYTES}-byte ceiling ({} bytes)",
+            body.len()
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("getServiceAuth response JSON invalid: {e}"))?;
+    let tok = parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "getServiceAuth response missing non-empty token".to_string())?;
+    if !session_token.trim().is_empty() && tok == session_token.trim() {
+        return Err(
+            "getServiceAuth returned raw PDS session token; refusing to leak session bearer".into(),
+        );
+    }
+    Ok(tok.to_owned())
+}
+
+/// JSON-parsed check for whether a queued Labyrinth archive frame tightens history-backup policy
+/// (`acf_bb2c3500`).
+///
+/// Replaces lexical `String::contains("noBackup" | "historyBackupChange")`, which both missed
+/// JSON Unicode-escaped keys such as `"no\u0042ackup": true` and false-triggered on ordinary chat
+/// messages mentioning those words in `"text"`. Malformed JSON returns `true` (fail-closed).
+pub fn frame_tightens_policy(frame_json: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(frame_json) else {
+        return true;
+    };
+    if let Some(no_backup) = obj.get("noBackup") {
+        if no_backup.as_bool() != Some(false) {
+            return true;
+        }
+    }
+    if let Some(change) = obj.get("historyBackupChange") {
+        if change.as_bool() != Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enforce the durable outbound `labyrinth_queue` ceiling (`acf_a07ca74f`).
+pub fn check_outbound_archive_queue_capacity(
+    current_items: usize,
+    current_bytes: usize,
+    next_payload_bytes: usize,
+) -> Result<(), &'static str> {
+    if current_items >= MAX_OUTBOUND_ARCHIVE_QUEUE_ITEMS
+        || current_bytes.saturating_add(next_payload_bytes) > MAX_OUTBOUND_ARCHIVE_QUEUE_BYTES
+    {
+        return Err("LabyrinthArchiveQueueFull");
+    }
+    Ok(())
+}
+
+/// Check whether an inbound witness archive copy fits within the total `labyrinth_queue` ceiling
+/// (`acf_a07ca74f`).
+pub fn witness_archive_queue_has_capacity(
+    current_items: usize,
+    current_bytes: usize,
+    next_payload_bytes: usize,
+) -> bool {
+    current_items < MAX_TOTAL_ARCHIVE_QUEUE_ITEMS
+        && current_bytes.saturating_add(next_payload_bytes) <= MAX_TOTAL_ARCHIVE_QUEUE_BYTES
+}
+
+/// True only when an `applyWrites` non-2xx response is an explicit ATProto `RecordAlreadyExists`
+/// JSON error (`acf_d5c49aa0`). Bare HTTP `409` or `InvalidSwap` / gateway `409` HTML returns `false`.
+pub fn is_record_already_exists_response(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400 | 409) {
+        return false;
+    }
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("RecordAlreadyExists")
+}
+
+/// View of a local `requests` row for `directRequestAcceptanceEntry` verification (`acf_bfa03f0f`).
+#[derive(Debug, Clone, Copy)]
+pub struct DirectRequestAcceptanceRecordView<'a> {
+    pub request_id: &'a str,
+    pub conversation_id: &'a str,
+    pub recipient_did: &'a str,
+    pub consent: &'a str,
+}
+
+/// Validate that a synced `directRequestAcceptanceEntry` targets an existing, non-group,
+/// pending/accepted local direct request and was authored by its `recipient_did` (`acf_bfa03f0f`).
+pub fn validate_synced_direct_request_acceptance_target(
+    cid: &str,
+    conversation_kind: Option<&str>,
+    stored_roster: Option<&Value>,
+    request: Option<DirectRequestAcceptanceRecordView<'_>>,
+    actor_did: Option<&str>,
+    body_request_id: Option<&str>,
+) -> Result<(), &'static str> {
+    if conversation_kind == Some("group") {
+        return Err("directRequestAcceptanceEntry rejected on group conversation");
+    }
+    if let Some(roster_obj) = stored_roster.and_then(Value::as_object) {
+        if roster_obj.len() > 2
+            || roster_obj
+                .values()
+                .any(|row| row.get("role").and_then(Value::as_str) == Some("member"))
+        {
+            return Err("directRequestAcceptanceEntry rejected on group roster");
+        }
+    }
+    let Some(req) = request else {
+        return Err("directRequestAcceptanceEntry has no matching local direct request");
+    };
+    if req.conversation_id != cid || req.request_id.is_empty() || req.recipient_did.is_empty() {
+        return Err("local direct request row is malformed or for another conversation");
+    }
+    if !matches!(
+        req.consent,
+        "pending" | "incomingPending" | "outgoingPending" | "accepted"
+    ) {
+        return Err("local direct request is not in an acceptable consent state");
+    }
+    if actor_did != Some(req.recipient_did) || body_request_id != Some(req.request_id) {
+        return Err("not the recipient's acceptance of this request");
+    }
+    Ok(())
+}
+
+/// Parse an ASCII integer `Retry-After` header and clamp it to `[1, 900]` seconds (`acf_cb71d30e`).
+pub fn parse_clamped_retry_after_secs(header: Option<&str>) -> Option<u64> {
+    let trimmed = header?.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let secs = trimmed
+        .parse::<u64>()
+        .unwrap_or(MAX_INVENTORY_RETRY_AFTER_SECS)
+        .min(MAX_INVENTORY_RETRY_AFTER_SECS);
+    Some(secs)
+}
+
+/// Compute a clamped `inventory_retry_at_ms` deadline (`<= now_ms + 900_000`) (`acf_cb71d30e`).
+pub fn compute_clamped_retry_deadline_ms(now_ms: i64, retry_after_secs: u64) -> i64 {
+    let clamped_secs = retry_after_secs.min(MAX_INVENTORY_RETRY_AFTER_SECS);
+    let delay_ms = (clamped_secs as i64).saturating_mul(1_000);
+    now_ms.saturating_add(delay_ms)
+}
+
+/// Clamp a stored `inventory_retry_at_ms` value on read (`acf_cb71d30e`), signaling `true` when
+/// an out-of-bounds value (`> now_ms + 900_000`, e.g. a poisoned `i64::MAX` row) should be
+/// rewritten in `account_meta` so it expires cleanly after 900s instead of sliding forever.
+pub fn clamp_stored_retry_deadline_ms(now_ms: i64, stored_deadline_ms: i64) -> (i64, bool) {
+    if stored_deadline_ms <= 0 {
+        return (0, false);
+    }
+    let max_deadline = now_ms.saturating_add(MAX_INVENTORY_RETRY_AFTER_MS);
+    if stored_deadline_ms > max_deadline {
+        (max_deadline, true)
+    } else {
+        (stored_deadline_ms, false)
+    }
+}
+
+/// Check whether a cached PDS device-key entry is within the 60s TTL (`acf_314eb14b`).
+pub fn is_pds_device_key_cache_fresh(now_ms: i64, verified_at_ms: i64) -> bool {
+    (0..PDS_DEVICE_KEY_CACHE_TTL_MS).contains(&now_ms.saturating_sub(verified_at_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
+    use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
+    use openmls::prelude::*;
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_libcrux_crypto::Provider;
+    use openmls_traits::OpenMlsProvider;
+    use serde_json::json;
+
+    fn make_identity(
+        provider: &Provider,
+        did: &str,
+        dev: &str,
+    ) -> (SignatureKeyPair, CredentialWithKey) {
+        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+        signer.store(provider.storage()).unwrap();
+        let cred = CredentialWithKey {
+            credential: BasicCredential::new(format!("{did}#{dev}").into_bytes()).into(),
+            signature_key: signer.public().into(),
+        };
+        (signer, cred)
+    }
+
+    fn make_kp(
+        provider: &Provider,
+        did: &str,
+        dev: &str,
+    ) -> (SignatureKeyPair, KeyPackage, Vec<u8>) {
+        let (signer, cred) = make_identity(provider, did, dev);
+        let kp = KeyPackage::builder()
+            .leaf_node_capabilities(clean_leaf_capabilities())
+            .build(CIPHERSUITE, provider, &signer, cred)
+            .unwrap()
+            .key_package()
+            .clone();
+        let kp_ref = kp.hash_ref(provider.crypto()).unwrap().as_slice().to_vec();
+        (signer, kp, kp_ref)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_5ce94929_staged_commit_manifest_1_to_1_and_role_authorization() {
+        let cid = "00000000-0000-4000-8000-000000005ce9";
+        let alice_p = Provider::new().unwrap();
+        let bob_p = Provider::new().unwrap();
+        let carol_p = Provider::new().unwrap();
+        let dave_p = Provider::new().unwrap();
+
+        let (alice_s, alice_c) = make_identity(&alice_p, "did:plc:alice", "dev-a");
+        let (bob_s, bob_kp, _) = make_kp(&bob_p, "did:plc:bob", "dev-b");
+        let (_carol_s, carol_kp, _) = make_kp(&carol_p, "did:plc:carol", "dev-c");
+        let (_dave_s, dave_kp, dave_kp_ref) = make_kp(&dave_p, "did:plc:dave", "dev-d");
+
+        let cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .capabilities(clean_leaf_capabilities())
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let mut alice_group = MlsGroup::new(&alice_p, &alice_s, &cfg, alice_c).unwrap();
+        let (_, welcome_out, _) = alice_group
+            .add_members(&alice_p, &alice_s, &[bob_kp, carol_kp])
+            .unwrap();
+        alice_group.merge_pending_commit(&alice_p).unwrap();
+
+        let welcome_bytes = welcome_out.tls_serialize_detached().unwrap();
+        let MlsMessageBodyIn::Welcome(welcome_in) =
+            MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
+                .unwrap()
+                .extract()
+        else {
+            panic!("expected Welcome");
+        };
+        let join_cfg = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let mut bob_group = StagedWelcome::new_from_welcome(&bob_p, &join_cfg, welcome_in, None)
+            .unwrap()
+            .into_group(&bob_p)
+            .unwrap();
+
+        // Bob (member, NOT admin) creates a real OpenMLS Commit removing Carol (leaf 2).
+        let carol_idx = bob_group
+            .members()
+            .find(|m| m.credential.serialized_content() == b"did:plc:carol#dev-c")
+            .unwrap()
+            .index;
+        let (bob_kick_commit, _, _) = bob_group
+            .remove_members(&bob_p, &bob_s, &[carol_idx])
+            .unwrap();
+        let commit_bytes = bob_kick_commit.tls_serialize_detached().unwrap();
+        let proto = MlsMessageIn::tls_deserialize_exact(&commit_bytes)
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let processed = alice_group.process_message(&alice_p, proto).unwrap();
+        let sender = processed.sender().clone();
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            panic!("expected StagedCommit");
+        };
+        let (proposals, prior_leaves) =
+            extract_staged_commit_proposals(&alice_group, &sender, &staged, alice_p.crypto())
+                .unwrap();
+
+        let roster_bob_member = json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "member", "status": "active" },
+            "did:plc:carol": { "role": "member", "status": "active" },
+        });
+        let kick_body = json!({
+            "actorDid": "did:plc:bob",
+            "actorDeviceId": "dev-b",
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": [{
+                    "$type": "blue.catbird.chat.defs#removeLeaf",
+                    "userDid": "did:plc:carol",
+                    "deviceId": "dev-c",
+                }],
+            },
+        });
+
+        // 1. Non-admin Bob kicking Carol MUST fail InsufficientPermissions, and without a roster MUST fail RosterUnverified.
+        assert!(matches!(
+            verify_commit_manifest_and_authorization(
+                cid,
+                CommitKindPolicy::CommitTransition,
+                5,
+                &kick_body,
+                &proposals,
+                &prior_leaves,
+                None,
+                None,
+                None,
+            ),
+            Err(CommitAuthError::RosterUnverified { .. })
+        ));
+        assert!(matches!(
+            verify_commit_manifest_and_authorization(
+                cid,
+                CommitKindPolicy::CommitTransition,
+                5,
+                &kick_body,
+                &proposals,
+                &prior_leaves,
+                Some(&roster_bob_member),
+                None,
+                None,
+            ),
+            Err(CommitAuthError::InsufficientPermissions(_))
+        ));
+
+        // 2. Even if Bob were an admin, smuggling `changeParticipantRole` in Commit manifest MUST fail.
+        let roster_bob_admin = json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "admin", "status": "active" },
+            "did:plc:carol": { "role": "member", "status": "active" },
+        });
+        let mut role_escalation_body = kick_body.clone();
+        role_escalation_body["manifest"]["participantChanges"] = json!([
+            { "$type": "blue.catbird.chat.defs#removeParticipant", "userDid": "did:plc:carol" },
+            { "$type": "blue.catbird.chat.defs#changeParticipantRole", "userDid": "did:plc:bob", "role": "admin" }
+        ]);
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::CommitTransition,
+            5,
+            &role_escalation_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_admin),
+            None,
+            None,
+        )
+        .is_err());
+
+        // 3. Manifest omitting `removeLeaf` while StagedCommit removes Carol MUST fail 1:1 check.
+        let mut mismatched_manifest_body = kick_body.clone();
+        mismatched_manifest_body["manifest"]["leafChanges"] = json!([]);
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::CommitTransition,
+            5,
+            &mismatched_manifest_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_admin),
+            None,
+            None,
+        )
+        .is_err());
+
+        // 4. With Bob as active admin and 1:1 manifest, CommitTransition succeeds.
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::CommitTransition,
+            5,
+            &kick_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_admin),
+            None,
+            None,
+        )
+        .is_ok());
+
+        // 4b. CommitTransition carrying removeParticipant in participantChanges MUST fail
+        //     (matching mls-ds commit_leave_ops.rs:44 two-step removal contract).
+        let mut smuggled_remove_participant = kick_body.clone();
+        smuggled_remove_participant["manifest"]["participantChanges"] = json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": "did:plc:carol",
+        }]);
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::CommitTransition,
+            5,
+            &smuggled_remove_participant,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_admin),
+            None,
+            None,
+        )
+        .is_err());
+
+        // 5. Non-admin Bob CAN fulfill Carol's LeaveCommitFulfillment ONLY when a prior verified
+        //    uncancelled LeaveRequest (`seq < entry_seq`) with matching `prior` exists.
+        let prior_coord = json!({"conversationId": cid, "generation": 0, "stateVersion": 1});
+        let leave_fulfill_body = json!({
+            "actorDid": "did:plc:bob",
+            "actorDeviceId": "dev-b",
+            "leaveRequestId": "leave-req-1",
+            "prior": prior_coord,
+            "manifest": smuggled_remove_participant["manifest"],
+        });
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::LeaveCommitFulfillment,
+            5,
+            &leave_fulfill_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_member),
+            None,
+            Some(&prior_coord),
+        )
+        .is_err());
+
+        let valid_leave_req = VerifiedLeaveRequestRecord {
+            conversation_id: cid.into(),
+            leave_request_id: "leave-req-1".into(),
+            requester_did: "did:plc:carol".into(),
+            prior: prior_coord.clone(),
+            seq: 4,
+            cancelled: false,
+        };
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::LeaveCommitFulfillment,
+            5,
+            &leave_fulfill_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_member),
+            Some(&valid_leave_req),
+            Some(&prior_coord),
+        )
+        .is_ok());
+
+        // Cancelled or non-prior (`seq >= entry_seq`) LeaveRequest MUST fail.
+        let mut cancelled_req = valid_leave_req.clone();
+        cancelled_req.cancelled = true;
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::LeaveCommitFulfillment,
+            5,
+            &leave_fulfill_body,
+            &proposals,
+            &prior_leaves,
+            Some(&roster_bob_member),
+            Some(&cancelled_req),
+            Some(&prior_coord),
+        )
+        .is_err());
+
+        // 6. LeafRecoveryFulfillment: must reject sneaking an extra removal of Carol alongside
+        //    adding Dave, while allowing a genuine single-DID add of an active member.
+        bob_group.clear_pending_commit(bob_p.storage()).unwrap();
+        let mixed_bundle = bob_group
+            .commit_builder()
+            .propose_adds(vec![dave_kp.clone()])
+            .propose_removals(vec![carol_idx])
+            .load_psks(bob_p.storage())
+            .unwrap()
+            .build(bob_p.rand(), bob_p.crypto(), &bob_s, |_| true)
+            .unwrap()
+            .stage_commit(&bob_p)
+            .unwrap();
+        let mixed_bytes = mixed_bundle.into_commit().tls_serialize_detached().unwrap();
+        let mixed_proto = MlsMessageIn::tls_deserialize_exact(&mixed_bytes)
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let mixed_proc = alice_group.process_message(&alice_p, mixed_proto).unwrap();
+        let mixed_sender = mixed_proc.sender().clone();
+        let ProcessedMessageContent::StagedCommitMessage(mixed_staged) = mixed_proc.into_content()
+        else {
+            panic!("expected StagedCommit");
+        };
+        let (mixed_props, _) = extract_staged_commit_proposals(
+            &alice_group,
+            &mixed_sender,
+            &mixed_staged,
+            alice_p.crypto(),
+        )
+        .unwrap();
+        let mixed_recovery_body = json!({
+            "actorDid": "did:plc:bob",
+            "actorDeviceId": "dev-b",
+            "recoveryRequestId": "rec-1",
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": [
+                    { "$type": "blue.catbird.chat.defs#removeLeaf", "userDid": "did:plc:carol", "deviceId": "dev-c" },
+                    {
+                        "$type": "blue.catbird.chat.defs#addLeafByRecovery",
+                        "userDid": "did:plc:dave",
+                        "deviceId": "dev-d",
+                        "recoveryRequestId": "rec-1",
+                        "keyPackageRef": { "$bytes": STANDARD.encode(&dave_kp_ref) },
+                    }
+                ],
+                "leafRecoveryRequestId": "rec-1",
+                "welcomeBundle": {
+                    "deliveries": [{
+                        "recipientDid": "did:plc:dave",
+                        "recipientDeviceId": "dev-d",
+                        "provenance": {
+                            "recoveryRequestId": "rec-1",
+                            "keyPackageRef": { "$bytes": STANDARD.encode(&dave_kp_ref) },
+                        }
+                    }]
+                }
+            }
+        });
+        let roster_with_dave = json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "member", "status": "active" },
+            "did:plc:carol": { "role": "member", "status": "active" },
+            "did:plc:dave": { "role": "member", "status": "active" },
+        });
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::LeafRecoveryFulfillment,
+            5,
+            &mixed_recovery_body,
+            &mixed_props,
+            &prior_leaves,
+            Some(&roster_with_dave),
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_95965bf9_service_auth_audience_bounds_and_fail_closed() {
+        assert_eq!(
+            format_ds_service_auth_audience("did:web:chat.catbird.blue").unwrap(),
+            "did:web:chat.catbird.blue#catbird_mls"
+        );
+        assert_eq!(
+            format_ds_service_auth_audience("did:web:chat.catbird.blue#other").unwrap(),
+            "did:web:chat.catbird.blue#catbird_mls"
+        );
+        assert!(format_ds_service_auth_audience("").is_err());
+
+        // Non-2xx, oversized (>16 KiB), empty token, and echoed session bearer all fail closed.
+        assert!(parse_service_auth_response(500, br#"{"token":"jwt"}"#, "pds-session").is_err());
+        let oversized = format!(
+            r#"{{"token":"{}"}}"#,
+            "a".repeat(MAX_SERVICE_AUTH_RESPONSE_BYTES + 1)
+        );
+        assert!(parse_service_auth_response(200, oversized.as_bytes(), "pds-session").is_err());
+        assert!(parse_service_auth_response(200, br#"{"token":"   "}"#, "pds-session").is_err());
+        assert!(
+            parse_service_auth_response(200, br#"{"token":"pds-session"}"#, "pds-session").is_err()
+        );
+        assert_eq!(
+            parse_service_auth_response(200, br#"{"token":"scoped-ds-jwt"}"#, "pds-session")
+                .unwrap(),
+            "scoped-ds-jwt"
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_bb2c3500_and_a07ca74f_json_policy_tighten_and_queue_bounds() {
+        // Unicode-escaped `"no\u0042ackup": true` MUST be detected as policy-tightening!
+        assert!(frame_tightens_policy(
+            r#"{"text":"secret","no\u0042ackup":true}"#
+        ));
+        assert!(frame_tightens_policy(
+            r#"{"messageType":"system","backupPolicy":1,"noBackup":true,"history\u0042ackupChange":false}"#
+        ));
+        // Ordinary chat text containing lexical substrings MUST NOT false-trigger policy writes.
+        assert!(!frame_tightens_policy(
+            r#"{"text":"we discussed noBackup and historyBackupChange in chat","backupPolicy":1}"#
+        ));
+        // Malformed JSON fails closed (`true`).
+        assert!(frame_tightens_policy("{not valid json"));
+
+        assert!(
+            check_outbound_archive_queue_capacity(MAX_OUTBOUND_ARCHIVE_QUEUE_ITEMS, 0, 10).is_err()
+        );
+        assert!(
+            check_outbound_archive_queue_capacity(0, MAX_OUTBOUND_ARCHIVE_QUEUE_BYTES, 1).is_err()
+        );
+        assert!(check_outbound_archive_queue_capacity(10, 1024, 512).is_ok());
+        assert!(!witness_archive_queue_has_capacity(
+            MAX_TOTAL_ARCHIVE_QUEUE_ITEMS,
+            0,
+            10
+        ));
+        assert!(witness_archive_queue_has_capacity(
+            MAX_OUTBOUND_ARCHIVE_QUEUE_ITEMS,
+            1024,
+            512
+        ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_d5c49aa0_bare_409_is_never_record_already_exists() {
+        assert!(!is_record_already_exists_response(409, b""));
+        assert!(!is_record_already_exists_response(
+            409,
+            br#"{"error":"InvalidSwap"}"#
+        ));
+        assert!(!is_record_already_exists_response(
+            409,
+            b"<html>Conflict</html>"
+        ));
+        assert!(is_record_already_exists_response(
+            400,
+            br#"{"error":"RecordAlreadyExists"}"#
+        ));
+        assert!(is_record_already_exists_response(
+            409,
+            br#"{"error":"RecordAlreadyExists","message":"exists"}"#
+        ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_bfa03f0f_direct_request_acceptance_rejects_missing_or_group_or_wrong_actor() {
+        let cid = "00000000-0000-4000-8000-0000000c3399";
+        // Missing request row (`None`) MUST fail instead of vacuous `is_some_and` success!
+        assert!(validate_synced_direct_request_acceptance_target(
+            cid,
+            Some("direct"),
+            None,
+            None,
+            Some("did:plc:bob"),
+            Some("req-1"),
+        )
+        .is_err());
+
+        let valid_req = DirectRequestAcceptanceRecordView {
+            request_id: "req-1",
+            conversation_id: cid,
+            recipient_did: "did:plc:bob",
+            consent: "outgoingPending",
+        };
+        // Group conversation kind or group roster MUST fail.
+        assert!(validate_synced_direct_request_acceptance_target(
+            cid,
+            Some("group"),
+            None,
+            Some(valid_req),
+            Some("did:plc:bob"),
+            Some("req-1"),
+        )
+        .is_err());
+        let group_roster = json!({
+            "did:plc:alice": { "role": "admin", "status": "active" },
+            "did:plc:bob": { "role": "member", "status": "active" },
+        });
+        assert!(validate_synced_direct_request_acceptance_target(
+            cid,
+            None,
+            Some(&group_roster),
+            Some(valid_req),
+            Some("did:plc:bob"),
+            Some("req-1"),
+        )
+        .is_err());
+        // Declined or wrong actor/requestId MUST fail.
+        assert!(validate_synced_direct_request_acceptance_target(
+            cid,
+            Some("direct"),
+            None,
+            Some(DirectRequestAcceptanceRecordView {
+                consent: "declined",
+                ..valid_req
+            }),
+            Some("did:plc:bob"),
+            Some("req-1"),
+        )
+        .is_err());
+        assert!(validate_synced_direct_request_acceptance_target(
+            cid,
+            Some("direct"),
+            None,
+            Some(valid_req),
+            Some("did:plc:mallory"),
+            Some("req-1"),
+        )
+        .is_err());
+        // Genuine outgoingPending / incomingPending / pending / accepted direct request succeeds.
+        for consent in ["pending", "incomingPending", "outgoingPending", "accepted"] {
+            assert!(validate_synced_direct_request_acceptance_target(
+                cid,
+                Some("direct"),
+                None,
+                Some(DirectRequestAcceptanceRecordView {
+                    consent,
+                    ..valid_req
+                }),
+                Some("did:plc:bob"),
+                Some("req-1"),
+            )
+            .is_ok());
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn acf_cb71d30e_and_314eb14b_retry_after_clamp_and_device_key_cache_ttl() {
+        assert_eq!(parse_clamped_retry_after_secs(None), None);
+        assert_eq!(parse_clamped_retry_after_secs(Some("0")), None);
+        assert_eq!(parse_clamped_retry_after_secs(Some("120")), Some(120));
+        assert_eq!(parse_clamped_retry_after_secs(Some("86400")), Some(900));
+        assert_eq!(
+            parse_clamped_retry_after_secs(Some("99999999999999999999999999999")),
+            Some(900)
+        );
+        assert_eq!(
+            compute_clamped_retry_deadline_ms(1_000_000, 999_999),
+            1_000_000 + 900_000
+        );
+        assert_eq!(
+            clamp_stored_retry_deadline_ms(1_000_000, i64::MAX),
+            (1_000_000 + 900_000, true)
+        );
+        assert_eq!(
+            clamp_stored_retry_deadline_ms(1_000_000, 1_500_000),
+            (1_500_000, false)
+        );
+
+        assert!(is_pds_device_key_cache_fresh(100_000, 40_001));
+        assert!(!is_pds_device_key_cache_fresh(100_000, 40_000));
+        assert!(!is_pds_device_key_cache_fresh(100_000, 100_001));
+    }
+}

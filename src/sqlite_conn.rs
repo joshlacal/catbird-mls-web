@@ -2093,7 +2093,8 @@ impl SqliteConn {
         self.ensure_durable().map_err(map_wasm_mls_err)
     }
 
-    /// Unlink a closed database path from the encrypted OPFS SAH pool VFS.
+    /// Unlink a closed database path (and any `-journal`, `-wal`, `-shm` sidecars) from the
+    /// encrypted OPFS SAH pool VFS.
     pub fn delete_opfs_database(db_path: &str) -> Result<(), WasmSqliteError> {
         if OPEN_DATABASES.with(|paths| paths.borrow().contains(db_path)) {
             return Err(WasmSqliteError::Sqlite {
@@ -2101,26 +2102,99 @@ impl SqliteConn {
                 message: "Cannot delete an open OPFS database".into(),
             });
         }
-        let c_path =
-            CString::new(db_path).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
         let vfs = unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) };
         if vfs.is_null() {
             return Ok(());
         }
-        let rc = unsafe {
-            match (*vfs).xDelete {
-                Some(del) => del(vfs, c_path.as_ptr(), 1),
-                None => SQLITE_OK,
+        for candidate in [
+            db_path.to_owned(),
+            format!("{db_path}-journal"),
+            format!("{db_path}-wal"),
+            format!("{db_path}-shm"),
+        ] {
+            let c_path = CString::new(candidate.as_str())
+                .map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
+            let rc = unsafe {
+                match (*vfs).xDelete {
+                    Some(del) => del(vfs, c_path.as_ptr(), 1),
+                    None => SQLITE_OK,
+                }
+            };
+            if rc != SQLITE_OK && rc != SQLITE_IOERR_DELETE_NOENT {
+                return Err(WasmSqliteError::Sqlite {
+                    code: rc,
+                    message: format!("Failed to delete OPFS database path {candidate}"),
+                });
             }
-        };
-        if rc == SQLITE_OK || rc == SQLITE_IOERR_DELETE_NOENT {
-            Ok(())
-        } else {
-            Err(WasmSqliteError::Sqlite {
-                code: rc,
-                message: format!("Failed to delete OPFS database {db_path}"),
-            })
         }
+        Ok(())
+    }
+
+    /// Distinct conversation IDs currently holding rows in `labyrinth_queue`.
+    pub fn list_labyrinth_queue_conversations(&self) -> Result<Vec<String>, catbird_mls::MLSError> {
+        let rows = self
+            .query_text(
+                "SELECT DISTINCT conversation_id FROM labyrinth_queue ORDER BY conversation_id ASC",
+                &[],
+                1,
+            )
+            .map_err(map_wasm_mls_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|mut r| r.pop().flatten())
+            .filter(|cid| !cid.is_empty())
+            .collect())
+    }
+
+    /// Total `(item_count, total_payload_bytes)` stored in `labyrinth_queue`.
+    pub fn labyrinth_queue_usage(&self) -> Result<(usize, usize), catbird_mls::MLSError> {
+        let rows = self
+            .query_text(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_bytes)), 0) FROM labyrinth_queue",
+                &[],
+                2,
+            )
+            .map_err(map_wasm_mls_err)?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok((0, 0));
+        };
+        let count = row[0]
+            .as_deref()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let bytes = row[1]
+            .as_deref()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok((count, bytes))
+    }
+
+    /// Minimum sequenced `seq >= 1` among unflushed `labyrinth_queue` rows for `conversation_id`.
+    pub fn min_labyrinth_queue_seq(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<i64>, catbird_mls::MLSError> {
+        let rows = self
+            .query_text(
+                "SELECT MIN(CASE \
+                     WHEN seq >= 1 THEN seq \
+                     WHEN json_valid(CAST(payload_bytes AS TEXT)) \
+                          AND json_extract(CAST(payload_bytes AS TEXT), '$.conversation_id') = ?1 \
+                          AND CAST(json_extract(CAST(payload_bytes AS TEXT), '$.seq') AS INTEGER) >= 1 \
+                     THEN CAST(json_extract(CAST(payload_bytes AS TEXT), '$.seq') AS INTEGER) \
+                     ELSE 1 \
+                 END) \
+                 FROM labyrinth_queue \
+                 WHERE conversation_id = ?1",
+                &[(1, conversation_id)],
+                1,
+            )
+            .map_err(map_wasm_mls_err)?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|r| r[0].as_deref().and_then(|s| s.parse::<i64>().ok()))
+            .filter(|seq| *seq >= 1))
     }
 
     /// Extract the last error message from the database handle.
@@ -2795,21 +2869,24 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         conversation_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<catbird_mls::storage::LabyrinthQueueRow>, catbird_mls::MLSError> {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = if let Some(cid) = conversation_id {
             self.query_text_int_blob(
                 "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
-                 FROM labyrinth_queue WHERE conversation_id = ?1 ORDER BY created_at_ms ASC LIMIT ?2",
+                 FROM labyrinth_queue WHERE conversation_id = ?1 \
+                 ORDER BY CASE WHEN seq >= 1 THEN seq ELSE 0 END ASC, created_at_ms ASC, item_id ASC LIMIT ?2",
                 &[(1, cid)],
-                &[(2, limit as i64)],
+                &[(2, sql_limit)],
                 6,
                 &[4],
             )
         } else {
             self.query_text_int_blob(
                 "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
-                 FROM labyrinth_queue ORDER BY created_at_ms ASC LIMIT ?1",
+                 FROM labyrinth_queue \
+                 ORDER BY CASE WHEN seq >= 1 THEN seq ELSE 0 END ASC, created_at_ms ASC, item_id ASC LIMIT ?1",
                 &[],
-                &[(1, limit as i64)],
+                &[(1, sql_limit)],
                 6,
                 &[4],
             )

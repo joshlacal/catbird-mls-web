@@ -54,6 +54,9 @@ use catbird_mls::{ConversationSyncFailure, MLSError};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_client::{now_ms, uuid_v4, WasmMlsClient};
+use crate::wasm_client_invite_links::{
+    clear_staged_invite_create, forget_local_invite_secret, queue_invite_secret_upload,
+};
 use crate::wasm_client_mutations::{
     conversation_close_key, get_commit_transition, is_terminal_refusal, pending_send_key,
     prune_commit_transitions, remove_group_creation_journal,
@@ -3077,6 +3080,9 @@ impl WasmMlsClient {
             }
         }
 
+        if let Err(error) = self.retry_pending_invite_secret_uploads().await {
+            tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
+        }
         if self.is_auto_labyrinth_flush_enabled()? {
             if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
                 if flushed > 0 {
@@ -3223,7 +3229,7 @@ impl WasmMlsClient {
                         signer,
                         auth_gen,
                         cid,
-                        if recovered == 0 {
+                        if recovered.is_empty() {
                             cached_state_resp
                         } else {
                             None
@@ -3232,7 +3238,7 @@ impl WasmMlsClient {
                     .await
                     .unwrap_or(0);
                 return Ok(applied
-                    .saturating_add(recovered)
+                    .saturating_add(recovered.len() as u32)
                     .saturating_add(leaves_fulfilled));
             }
         }
@@ -4685,7 +4691,7 @@ impl WasmMlsClient {
         signer: &SignatureKeyPair,
         auth_gen: i64,
         cid: &str,
-    ) -> Result<u32, MLSError> {
+    ) -> Result<Vec<String>, MLSError> {
         let (recovered, _) = self
             .fulfill_leaf_recovery_with_state(
                 session_token,
@@ -4707,16 +4713,16 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         preloaded_state: Option<Value>,
-    ) -> Result<(u32, Option<Value>), MLSError> {
+    ) -> Result<(Vec<String>, Option<Value>), MLSError> {
         // Generation-scoped `joinAdd` fulfillments can burst (e.g. a group link shared in a
         // thread). Fulfill them sequentially so each Welcome carries the updated MLS tree,
         // bounded to 20 per sync pass so no single group starves others (`Spec §5.5`).
         const MAX_SEQUENTIAL_JOIN_ADDS: usize = 20;
-        let mut total_fulfilled = 0u32;
+        let mut fulfilled_requests = Vec::new();
         let mut next_state = preloaded_state;
         let mut last_unused_state = None;
         for step in 0..MAX_SEQUENTIAL_JOIN_ADDS {
-            let (count, hit_stale_join_add, remaining_state) = self
+            let (fulfilled_request, hit_stale_join_add, remaining_state) = self
                 .fulfill_single_leaf_recovery_with_state(
                     session_token,
                     canonical_dev_id,
@@ -4726,7 +4732,8 @@ impl WasmMlsClient {
                     next_state.take(),
                 )
                 .await?;
-            total_fulfilled = total_fulfilled.saturating_add(count);
+            let fulfilled = fulfilled_request.is_some();
+            fulfilled_requests.extend(fulfilled_request);
             last_unused_state = remaining_state;
             let has_more_join_adds = !stored_invite_links(self.require_db_mls()?.backend(), cid)?
                 .pending_join_adds
@@ -4734,7 +4741,7 @@ impl WasmMlsClient {
             if !has_more_join_adds {
                 break;
             }
-            if count == 0 {
+            if !fulfilled {
                 if hit_stale_join_add && step + 1 < MAX_SEQUENTIAL_JOIN_ADDS {
                     if let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? {
                         let (_, refreshed_state) = self
@@ -4752,7 +4759,7 @@ impl WasmMlsClient {
                 break;
             }
         }
-        Ok((total_fulfilled, last_unused_state))
+        Ok((fulfilled_requests, last_unused_state))
     }
 
     async fn fulfill_single_leaf_recovery_with_state(
@@ -4763,7 +4770,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         preloaded_state: Option<Value>,
-    ) -> Result<(u32, bool, Option<Value>), MLSError> {
+    ) -> Result<(Option<String>, bool, Option<Value>), MLSError> {
         let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
         let db = self.require_db_mls()?;
         let authorization_key = chat_wire::leaf_recovery_authorization_key(cid);
@@ -4787,7 +4794,7 @@ impl WasmMlsClient {
             local.filter(|_| !closed),
             db.backend().get_conversation(cid)?,
         ) else {
-            return Ok((0, false, preloaded_state));
+            return Ok((None, false, preloaded_state));
         };
         let prior_generation = prior_coords["generation"].as_i64().unwrap_or(-1);
         // `(did, device)` of every current leaf of the active local group; none without one.
@@ -4798,7 +4805,7 @@ impl WasmMlsClient {
             .iter()
             .any(|(did, device)| *did == self.account_did && device == canonical_dev_id)
         {
-            return Ok((0, false, preloaded_state));
+            return Ok((None, false, preloaded_state));
         }
         let convo_uuid = uuid::Uuid::parse_str(cid)
             .map_err(|e| MLSError::invalid_input(format!("conversation id: {e}")))?;
@@ -4817,7 +4824,7 @@ impl WasmMlsClient {
                 Ok(resp) => resp,
                 // A removed device is no current leaf and owes no fulfillment; its removal still
                 // arrives through `getEntries`.
-                Err(error) if is_removal_refusal(&error) => return Ok((0, false, None)),
+                Err(error) if is_removal_refusal(&error) => return Ok((None, false, None)),
                 Err(error) => return Err(error),
             },
         };
@@ -5008,7 +5015,7 @@ impl WasmMlsClient {
             break;
         }
         let Some((authorization, kp_bytes, kp_ref)) = found else {
-            return Ok((0, false, Some(resp)));
+            return Ok((None, false, Some(resp)));
         };
         let (Some(recovery_request_id), Some(target_did), Some(target_device_id)) = (
             authorization["recoveryRequestId"].as_str(),
@@ -5071,7 +5078,7 @@ impl WasmMlsClient {
             MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
                 .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
         else {
-            return Ok((0, false, Some(resp)));
+            return Ok((None, false, Some(resp)));
         };
         // A newer peer Commit must be reconciled by `getEntries` before a request bound to its
         // MLS coordinate can be fulfilled.
@@ -5084,7 +5091,7 @@ impl WasmMlsClient {
             || local_gch.as_slice() != prior_gch.as_slice()
             || local_ctag.as_slice() != prior_ctag.as_slice()
         {
-            return Ok((0, false, Some(resp)));
+            return Ok((None, false, Some(resp)));
         }
         // An add adds a device the tree does not hold; a replace removes the requester device's
         // one current leaf in the same Commit.
@@ -5252,12 +5259,12 @@ impl WasmMlsClient {
                     let ts = now_ms();
                     db.write_tx(|tx| consume_verified_join_add(tx, cid, recovery_request_id, ts))?;
                 }
-                Ok((1, false, None))
+                Ok((Some(recovery_request_id.to_owned()), false, None))
             }
             // A competing device fulfilled first or the epoch moved: for generation-scoped
             // `joinAdd`, tell the outer sequential loop to catch up entries and retry.
             Err(e) if is_terminal_refusal(&e) => {
-                Ok((0, authorization["recoveryKind"] == "joinAdd", None))
+                Ok((None, authorization["recoveryKind"] == "joinAdd", None))
             }
             Err(e) => Err(e),
         }
@@ -8913,21 +8920,24 @@ impl WasmMlsClient {
                                     &verified,
                                     entry_seq.max(0) as u64,
                                 )?;
+                                let link_id = link.invite_link_id.clone();
                                 let replace_id =
                                     verified.get("replaceInviteLinkId").and_then(Value::as_str);
-                                let created_ts = entry
-                                    .get("receivedAt")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| verified.get("signedAt").and_then(Value::as_str));
-                                table.apply_link_created_at(link, replace_id, created_ts)?;
-                                if actor_did == self.account_did {
-                                    if let Some(old_id) = replace_id {
-                                        tx.delete_account_meta(
-                                            &catbird_mls::client::invite_link::local_invite_link_secret_key(
-                                                old_id,
-                                            ),
-                                        )?;
-                                    }
+                                let created_ts = invite_link::invite_entry_received_at(entry)?;
+                                table.apply_link_created_at(link, replace_id, Some(created_ts))?;
+                                if let Some(old_id) = replace_id {
+                                    forget_local_invite_secret(tx, old_id, ts)?;
+                                }
+                                if actor_did == self.account_did
+                                    && actor_dev == canonical_dev_id
+                                    && tx
+                                        .get_account_meta(
+                                            &invite_link::local_invite_link_secret_key(&link_id),
+                                        )?
+                                        .is_some()
+                                {
+                                    queue_invite_secret_upload(tx, &link_id, ts)?;
+                                    clear_staged_invite_create(tx, cid, &link_id)?;
                                 }
                             }
                             SignedMutationKind::InviteLinkRevoke => {
@@ -8938,12 +8948,10 @@ impl WasmMlsClient {
                                         )
                                     })?;
                                 table.apply_link_revoked(link_id);
+                                forget_local_invite_secret(tx, link_id, ts)?;
                             }
                             _ => unreachable!(),
                         }
-                        tx.delete_account_meta(
-                            &catbird_mls::client::invite_link::pending_invite_link_create_key(cid),
-                        )?;
                         store_invite_links(tx, cid, &table, ts)?;
                         tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, ts)?;
                     }
@@ -9010,15 +9018,7 @@ impl WasmMlsClient {
                     }
                     None => true,
                 };
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "inviteLinkRedemptionEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = invite_link::invite_entry_received_at(entry)?;
                 let next_gen = entry_next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "inviteLinkRedemptionEntry missing next.generation".into(),
@@ -9180,15 +9180,7 @@ impl WasmMlsClient {
                         "O8: joinRequestApprovedEntry joinRequestDigest mismatch".into(),
                     ));
                 }
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "joinRequestApprovedEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = invite_link::invite_entry_received_at(entry)?;
                 let next_gen = next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "joinRequestApprovedEntry missing next.generation".into(),

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 75d720c0a3cec7a09a3137fbc07829e8b3501725
+          ref: 78ade1c8b5ff328953534f9d3808f74a67c13af9
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.

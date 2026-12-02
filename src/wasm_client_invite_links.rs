@@ -35,8 +35,8 @@ use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
 use crate::wasm_client::{mls_to_js_err, now_ms, now_secs, WasmMlsClient};
 use crate::wasm_client_group_creation::http_refusal;
 use crate::wasm_client_sync::{
-    apply_verified_invite_admission, store_invite_links, stored_invite_links, stored_roster,
-    verify_own_entry_answer, SignedChatSubmission,
+    apply_verified_invite_admission, store_invite_links, stored_invite_links,
+    stored_local_coordinates, stored_roster, verify_own_entry_answer, SignedChatSubmission,
 };
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
@@ -140,10 +140,9 @@ fn invite_response_conversation(
     if conversation.last_seq >= seq {
         return Ok(None);
     }
-    let Some(local) = tx.get_account_meta(&format!("conversation_coords:{cid}"))? else {
+    let Some(local) = stored_local_coordinates(tx, cid)? else {
         return Ok(None);
     };
-    let local: Value = serde_json::from_str(&local)?;
     // An earlier response can record its coordinate before the cursor closes a gap.
     if !chat_wire::steps_from_local(prior, next, Some(&local), true, cid)? {
         return Ok(None);
@@ -1916,6 +1915,7 @@ impl WasmMlsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wasm_client_sync::invite_sync_entry_steps;
     use catbird_mls::storage::driver_wasm::WasmAccountDb;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -1924,6 +1924,7 @@ mod tests {
         let conn = crate::sqlite_conn::SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
         let db = WasmAccountDb::new(conn);
         let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let actor = "did:plc:actor";
         let key = format!("conversation_coords:{cid}");
         let group_id = [7; 16];
         let mut row = ConversationRow {
@@ -1959,6 +1960,9 @@ mod tests {
             // The response's coordinates were applied while its contiguous cursor was held.
             tx.put_account_meta(&key, &serde_json::to_string(&next)?, 2)?;
             assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(!invite_sync_entry_steps(
+                tx, &row, 11, &prior, &next, actor, true
+            )?);
 
             // A cursor behind the response does not justify accepting different coordinates.
             let mut different = next.clone();
@@ -1975,6 +1979,9 @@ mod tests {
             tx.upsert_conversation(&row)?;
             tx.put_account_meta(&key, &serde_json::to_string(&newer)?, 3)?;
             assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(!invite_sync_entry_steps(
+                tx, &row, 11, &prior, &next, actor, true
+            )?);
             assert_eq!(
                 serde_json::from_str::<Value>(&tx.get_account_meta(&key)?.unwrap())?,
                 newer

@@ -524,9 +524,8 @@ impl MLSAPIClient for WasmApiClient {
         }
         let mut conversations = Vec::new();
         for item in output.items {
-            if let chat::defs::ConversationInventoryItem::ConversationInventoryState(
-                state_item,
-            ) = item
+            if let chat::defs::ConversationInventoryItem::ConversationInventoryState(state_item) =
+                item
             {
                 conversations.push(canonical_conversation_view(&state_item.state));
             }
@@ -691,9 +690,8 @@ impl MLSAPIClient for WasmApiClient {
                 .bytes()
                 .await
                 .map_err(|e| OrchestratorError::Api(e.to_string()))?;
-            let output: chat::get_own_devices::Output =
-                serde_json::from_slice(&body)
-                    .map_err(|e| OrchestratorError::Api(format!("getOwnDevices parse: {e}")))?;
+            let output: chat::get_own_devices::Output = serde_json::from_slice(&body)
+                .map_err(|e| OrchestratorError::Api(format!("getOwnDevices parse: {e}")))?;
             for d in output.items {
                 let device_id = d.device.device_id.to_string();
                 if !seen.insert(device_id.clone()) {
@@ -749,9 +747,8 @@ impl MLSAPIClient for WasmApiClient {
             .bytes()
             .await
             .map_err(|e| OrchestratorError::Api(e.to_string()))?;
-        let output: chat::get_conversation_state::Output =
-            serde_json::from_slice(&body)
-                .map_err(|e| OrchestratorError::Api(format!("getConversationState parse: {e}")))?;
+        let output: chat::get_conversation_state::Output = serde_json::from_slice(&body)
+            .map_err(|e| OrchestratorError::Api(format!("getConversationState parse: {e}")))?;
         Ok(output.state.coordinates.group_id.as_ref().to_vec())
     }
 

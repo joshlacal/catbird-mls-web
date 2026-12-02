@@ -1664,7 +1664,10 @@ impl SqliteConn {
         use catbird_mls::MLSError;
         use serde_json::Value;
 
-        if self.get_account_meta(SPACE_URI_REWRITE_MARKER_KEY)?.is_some() {
+        if self
+            .get_account_meta(SPACE_URI_REWRITE_MARKER_KEY)?
+            .is_some()
+        {
             return Ok(());
         }
         let encode = |value: &Value| {

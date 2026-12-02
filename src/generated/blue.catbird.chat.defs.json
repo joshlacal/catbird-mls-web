@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceRevision": "e1e2368f99d160113d915e387a86efbca26e31cf",
-    "sourceSha256": "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927",
-    "sourceTree": "77a5dc728c00b5cced1999923538aec238bddccd"
+    "sourceRevision": "e3dd5d960e210daeb06fa2bd1fef16d155ceef3c",
+    "sourceSha256": "5468775fb3f8afdf9bc1de565e25b0150d3b2c4c04eb7890cd03d7a77904ae55",
+    "sourceTree": "c50f7e58a1198b380ae52131a1e893ad72e6bf26"
   },
   "defs": {
     "accessEndedEvent": {
@@ -1343,7 +1343,7 @@
     },
     "conversationEntry": {
       "closed": true,
-      "description": "The union is closed. For each of its signed-request non-application variants, the immutable control outer-entry fingerprint is raw SHA-256 of UTF8(CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\\0) followed by canonical DAG-CBOR of exactly {entryKind,entryId:bytes16,conversationId:bytes16,seq:positive-safe-integer,requestDigest:bytes32,signature:bytes64,serverFields,receivedAt:canonical-text}. entryKind is the exact full type ID of the selected conversationEntry variant. requestDigest is raw SHA-256 of the exact variant domain-prefixed canonical unsigned signing transcript. signature is the exact 64-byte signedRequest signature. serverFields is always present: {} for an ordinary five-field control row, {recovery: exact #leafRecoveryView} for participantAcceptanceEntry, or {tombstone: exact #conversationCloseTombstone} for conversationCloseEntry. Unknown, missing, or extra fields reject at the row, selected variant, serverFields, and fingerprint-projection levels. Every nested closed-union value in an unsigned signing projection carries its exact full $type. Missing, wrong, or unknown nested tags reject before signature acceptance. Exact row/body conversation binding, closed variant consistency, canonical transcript reconstruction, and historical Ed25519 signature verification all succeed before fingerprinting. Raw JSON, generated DTO bytes, and signature-containing wrapper bytes are forbidden fingerprint inputs. accountDeletedEntry is sequencer-recorded under #mls-receipt-1.",
+      "description": "The union is closed. For each of its signed-request non-application variants, the immutable control outer-entry fingerprint is raw SHA-256 of UTF8(CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\\0) followed by canonical DAG-CBOR of exactly {entryKind,entryId:bytes16,conversationId:bytes16,seq:positive-safe-integer,requestDigest:bytes32,signature:bytes64,serverFields,receivedAt:canonical-text}. entryKind is the exact full type ID of the selected conversationEntry variant. requestDigest is raw SHA-256 of the exact variant domain-prefixed canonical unsigned signing transcript. signature is the exact 64-byte signedRequest signature. serverFields is always present: {} for an ordinary five-field control row (including inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry when recovery is absent), {recovery: exact #leafRecoveryView} for participantAcceptanceEntry and joinRequestApprovedEntry when recovery is present, {next: exact #conversationCoordinates, recovery: exact #leafRecoveryView} for inviteLinkRedemptionEntry, or {tombstone: exact #conversationCloseTombstone} for conversationCloseEntry. For inviteLinkRedemptionEntry, sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\\0) || requestDigest || canonical-DAG-CBOR(serverFields.next)); for inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry, archiveCommitment is requestDigest. Unknown, missing, or extra fields reject at the row, selected variant, serverFields, and fingerprint-projection levels. Every nested closed-union value in an unsigned signing projection carries its exact full $type. Missing, wrong, or unknown nested tags reject before signature acceptance. Exact row/body conversation binding, closed variant consistency, canonical transcript reconstruction, and historical Ed25519 signature verification all succeed before fingerprinting. Raw JSON, generated DTO bytes, and signature-containing wrapper bytes are forbidden fingerprint inputs. accountDeletedEntry is sequencer-recorded under #mls-receipt-1.",
       "refs": [
         "#applicationEntry",
         "#commitEntry",
@@ -1361,7 +1361,11 @@
         "#leaveCommitFulfillmentEntry",
         "#directRequestEntry",
         "#directRequestAcceptanceEntry",
-        "#accountDeletedEntry"
+        "#accountDeletedEntry",
+        "#inviteLinkCreatedEntry",
+        "#inviteLinkRevokedEntry",
+        "#inviteLinkRedemptionEntry",
+        "#joinRequestApprovedEntry"
       ],
       "type": "union"
     },
@@ -4413,6 +4417,951 @@
       ],
       "type": "object"
     },
+    "inviteLinkCreateBody": {
+      "description": "Group-only active-admin invite link creation. Commits pk_inv, policy, and previewSha256/previewNonce onto the signed control log without storing raw encryptedPreview in the immutable control log (I14/O7). next equals prior except stateVersion = prior.stateVersion + 1. Maximum 10 active links per group; replaceInviteLinkId atomically revokes and purges the replaced link.",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "allowedDids": {
+          "description": "Optional allowlist of canonical bare DIDs permitted to redeem this link. Must be strictly increasing by exact UTF-8 bytes and duplicate-free.",
+          "items": {
+            "ref": "#bareDid",
+            "type": "ref"
+          },
+          "maxLength": 99,
+          "minLength": 1,
+          "type": "array"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "expiresAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "inviteKeyId": {
+          "description": "43-character base64url-without-padding SHA-256 thumbprint of raw 32-byte invitePublicKey.",
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "invitePublicKey": {
+          "description": "Raw 32-byte Ed25519 public key pk_inv derived from the client-only 32-byte inviteSecret via HKDF-SHA256 with empty salt and info CATBIRD-CHAT-INVITE-LINK-SIGNING-KEY-V1.",
+          "maxLength": 32,
+          "minLength": 32,
+          "type": "bytes"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "maxUses": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "mode": {
+          "ref": "#inviteLinkMode",
+          "type": "ref"
+        },
+        "next": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "previewNonce": {
+          "description": "Fresh 12-byte CSPRNG AES-256-GCM nonce for sibling encryptedPreview.",
+          "maxLength": 12,
+          "minLength": 12,
+          "type": "bytes"
+        },
+        "previewSha256": {
+          "description": "Raw 32-byte SHA-256 digest of sibling encryptedPreview bytes (ciphertext + 16-byte AES-256-GCM tag, excluding previewNonce).",
+          "ref": "#artifactHash",
+          "type": "ref"
+        },
+        "prior": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "replaceInviteLinkId": {
+          "description": "Optional existing active inviteLinkId in this conversation to revoke and purge atomically within the same stateVersion + 1 transition.",
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-INVITE-LINK-CREATE\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "prior",
+        "next",
+        "inviteLinkId",
+        "invitePublicKey",
+        "inviteKeyId",
+        "mode",
+        "previewSha256",
+        "previewNonce",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkCreatedEntry": {
+      "description": "Control-log entry recording active-admin creation of an invite link (and optional atomic replacement of replaceInviteLinkId). serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "entryId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "receivedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "seq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sequencerReceipt": {
+          "ref": "#sequencerReceipt",
+          "type": "ref"
+        },
+        "signedRequest": {
+          "ref": "#signedInviteLinkCreate",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "sequencerReceipt",
+        "receivedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkInactiveReason": {
+      "description": "Public inactive reason returned by getInviteLinkPreview. Unknown inviteLinkIds and terminally closed conversations both map to unavailable to prevent existence oracles.",
+      "enum": [
+        "revoked",
+        "expired",
+        "exhausted",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "inviteLinkMode": {
+      "description": "open admits authorized redeemers directly to active status with a generation-scoped joinAdd recovery fulfilled by any active leaf. approvalRequired holds knocks off-coordinate in chat_join_requests until an active admin approves.",
+      "enum": [
+        "open",
+        "approvalRequired"
+      ],
+      "type": "string"
+    },
+    "inviteLinkRedemptionBody": {
+      "description": "Redeemer device-signed invite-link redemption carrying sk_inv proof-of-possession. Deliberately omits prior and next coordinates so simultaneous open-link redemptions serialize cleanly under the sequencer lock without StaleCoordinates races, and approvalRequired knocks stay strictly off-coordinate until an active admin approves.",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "keyPackageRef": {
+          "description": "RFC 9420 MakeKeyPackageRef over the inner TLS KeyPackage bound to this redemption.",
+          "maxLength": 32,
+          "minLength": 32,
+          "type": "bytes"
+        },
+        "linkProofSignature": {
+          "description": "Ed25519 signature under sk_inv over UTF8(CATBIRD-CHAT-INVITE-LINK-PROOF\\0) || canonical-DAG-CBOR({actorDeviceId:bytes16, actorDid:text, conversationId:bytes16, inviteLinkId:bytes16, keyPackageRef:bytes32, recoveryRequestId:bytes16, sequencerDid:text, transitionId:bytes16}).",
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        },
+        "recoveryRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "sequencerDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-INVITE-LINK-REDEEM\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "sequencerDid",
+        "inviteLinkId",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "recoveryRequestId",
+        "keyPackageRef",
+        "linkProofSignature",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkRedemptionEntry": {
+      "description": "Control-log entry recording an open-mode invite-link redemption (or existing pending invitee self-admission via any active link). Advances stateVersion by 1 without changing MLS epoch and opens a generation-scoped joinAdd leafRecoveryView. serverFields in the control-entry fingerprint is {next, recovery}. sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\\0) || requestDigest || canonical-DAG-CBOR(next)), binding server-sequenced next coordinates under the frozen I13 receipt schema.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "entryId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "next": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "receivedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "recovery": {
+          "ref": "#leafRecoveryView",
+          "type": "ref"
+        },
+        "seq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sequencerReceipt": {
+          "ref": "#sequencerReceipt",
+          "type": "ref"
+        },
+        "signedRequest": {
+          "ref": "#signedInviteLinkRedemption",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "next",
+        "recovery",
+        "sequencerReceipt",
+        "receivedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkRevokeBody": {
+      "description": "Group-only active-admin invite link revocation. Marks the link revoked, atomically purges encryptedPreview and previewNonce (I14/O7), cancels pending approvalRequired requests on that link as linkRevoked, releases their reserved KeyPackages, and emits joinRequestEvent(linkRevoked). next equals prior except stateVersion = prior.stateVersion + 1.",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "next": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "prior": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-INVITE-LINK-REVOKE\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "inviteLinkId",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "prior",
+        "next",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkRevokedEntry": {
+      "description": "Control-log entry recording active-admin revocation of an invite link. serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "entryId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "receivedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "seq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sequencerReceipt": {
+          "ref": "#sequencerReceipt",
+          "type": "ref"
+        },
+        "signedRequest": {
+          "ref": "#signedInviteLinkRevoke",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "sequencerReceipt",
+        "receivedAt"
+      ],
+      "type": "object"
+    },
+    "inviteLinkStatus": {
+      "enum": [
+        "active",
+        "revoked",
+        "expired",
+        "exhausted",
+        "supersededByReset"
+      ],
+      "type": "string"
+    },
+    "inviteLinkView": {
+      "description": "Active-admin view of a group invite link. Never contains inviteSecret or plaintext metadata.",
+      "properties": {
+        "allowedDids": {
+          "items": {
+            "ref": "#bareDid",
+            "type": "ref"
+          },
+          "maxLength": 99,
+          "minLength": 1,
+          "type": "array"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "createdAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "createdByDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "createdByDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "createdSeq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "expiresAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "generation": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inviteKeyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "invitePublicKey": {
+          "maxLength": 32,
+          "minLength": 32,
+          "type": "bytes"
+        },
+        "maxUses": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "mode": {
+          "ref": "#inviteLinkMode",
+          "type": "ref"
+        },
+        "previewSha256": {
+          "ref": "#artifactHash",
+          "type": "ref"
+        },
+        "replacedByInviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "revokedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "revokedByDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "revokedSeq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "status": {
+          "ref": "#inviteLinkStatus",
+          "type": "ref"
+        },
+        "useCount": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "inviteLinkId",
+        "conversationId",
+        "generation",
+        "createdSeq",
+        "createdByDid",
+        "createdByDeviceId",
+        "invitePublicKey",
+        "inviteKeyId",
+        "mode",
+        "status",
+        "useCount",
+        "previewSha256",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "joinRequestApproveBody": {
+      "description": "Active-admin approval of an off-coordinate approvalRequired join request. Commits #joinRequestApprovedEntry at stateVersion = prior.stateVersion + 1, binding joinRequestDigest (the canonical requestDigest of the requester's signedInviteLinkRedemption).",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "decision": {
+          "const": "approve",
+          "type": "string"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestDigest": {
+          "description": "Raw 32-byte canonical requestDigest of the requester's verified CATBIRD-CHAT-INVITE-LINK-REDEEM\\0 signing transcript.",
+          "ref": "#artifactHash",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "next": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "prior": {
+          "ref": "#conversationCoordinates",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "joinRequestId",
+        "joinRequestDigest",
+        "decision",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "prior",
+        "next",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
+    "joinRequestApprovedEntry": {
+      "description": "Control-log entry recording active-admin approval of an approvalRequired join request. serverFields in the control-entry fingerprint is {recovery} when recovery is present or {} when absent. sequencerReceipt.archiveCommitment is requestDigest (which commits joinRequestDigest inside signedRequest.body).",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "entryId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "receivedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "recovery": {
+          "description": "Present iff the requester's pre-signed KeyPackage remained unexpired and their device remained active at approval time; omitted otherwise (requester enters active zero-leaf and opens requestLeafRecovery on next sync).",
+          "ref": "#leafRecoveryView",
+          "type": "ref"
+        },
+        "redemptionRequest": {
+          "description": "The requester's exact verified signedInviteLinkRedemption whose canonical CATBIRD-CHAT-INVITE-LINK-REDEEM\\0 requestDigest MUST equal signedRequest.body.joinRequestDigest.",
+          "ref": "#signedInviteLinkRedemption",
+          "type": "ref"
+        },
+        "seq": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sequencerReceipt": {
+          "ref": "#sequencerReceipt",
+          "type": "ref"
+        },
+        "signedRequest": {
+          "ref": "#signedJoinRequestApprove",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "redemptionRequest",
+        "sequencerReceipt",
+        "receivedAt"
+      ],
+      "type": "object"
+    },
+    "joinRequestDecision": {
+      "enum": [
+        "approve",
+        "reject"
+      ],
+      "type": "string"
+    },
+    "joinRequestEvent": {
+      "description": "Durable event delivered to active admins (on requested/withdrawn) and to all active devices of requesterDid (on approved/rejected/linkRevoked), keeping approvalRequired knocks strictly off the conversation coordinate chain.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "kind": {
+          "ref": "#joinRequestEventKind",
+          "type": "ref"
+        },
+        "requesterDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "sequencerDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "kind",
+        "conversationId",
+        "sequencerDid",
+        "inviteLinkId",
+        "joinRequestId",
+        "requesterDid"
+      ],
+      "type": "object"
+    },
+    "joinRequestEventKind": {
+      "enum": [
+        "requested",
+        "approved",
+        "rejected",
+        "withdrawn",
+        "linkRevoked"
+      ],
+      "type": "string"
+    },
+    "joinRequestRejectBody": {
+      "description": "Active-admin rejection of a pending approvalRequired join request. Deliberately omits prior and next coordinates: rejections stay off-coordinate, do not increment stateVersion, release the reserved KeyPackage, and emit joinRequestEvent(rejected).",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "decision": {
+          "const": "reject",
+          "type": "string"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-JOIN-REQUEST-REJECT\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "joinRequestId",
+        "decision",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
+    "joinRequestStatus": {
+      "enum": [
+        "pending",
+        "approved",
+        "rejected",
+        "withdrawn",
+        "linkRevoked",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "joinRequestView": {
+      "description": "Off-coordinate approvalRequired join request view carrying the requester's verified signedInviteLinkRedemption so active admins can independently verify device and pk_inv signatures before approving.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "expiresAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyPackageRef": {
+          "maxLength": 32,
+          "minLength": 32,
+          "type": "bytes"
+        },
+        "recoveryRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "redemptionDigest": {
+          "description": "Raw 32-byte canonical requestDigest of signedRedemption, committed as joinRequestDigest when approving.",
+          "ref": "#artifactHash",
+          "type": "ref"
+        },
+        "requestedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "requesterDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "requesterDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "resolvedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "resolvedByDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "signedRedemption": {
+          "ref": "#signedInviteLinkRedemption",
+          "type": "ref"
+        },
+        "status": {
+          "ref": "#joinRequestStatus",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "joinRequestId",
+        "conversationId",
+        "inviteLinkId",
+        "requesterDid",
+        "requesterDeviceId",
+        "recoveryRequestId",
+        "keyPackageRef",
+        "redemptionDigest",
+        "signedRedemption",
+        "status",
+        "requestedAt",
+        "expiresAt"
+      ],
+      "type": "object"
+    },
+    "joinRequestWithdrawBody": {
+      "description": "Requester or active sibling device withdrawal of a pending approvalRequired join request. Always submitted to the caller's home DS (D1) and relayed S2S if cross-home. Stays off-coordinate (zero stateVersion increment), releases the reserved KeyPackage, and emits joinRequestEvent(withdrawn).",
+      "properties": {
+        "actorDeviceId": {
+          "ref": "#deviceId",
+          "type": "ref"
+        },
+        "actorDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "authGeneration": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "idempotencyKey": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "keyId": {
+          "ref": "#keyId",
+          "type": "ref"
+        },
+        "sequencerDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "signatureDomain": {
+          "const": "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\u0000",
+          "type": "string"
+        },
+        "signedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "transitionId": {
+          "ref": "#operationId",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "signatureDomain",
+        "conversationId",
+        "sequencerDid",
+        "joinRequestId",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "type": "object"
+    },
     "keyId": {
       "description": "Base64url without padding SHA-256 thumbprint of the exact raw 32-byte Ed25519 public key.",
       "maxLength": 43,
@@ -4758,9 +5707,11 @@
       "type": "union"
     },
     "leafRecoveryKind": {
+      "description": "add and replace are exact-coordinate recoveries bound to boundCoordinate with min(receivedAt + 300s, not_after) expiry. joinAdd is a generation-scoped initial-join recovery created by open invite-link redemption or admin join-request approval, bound to (conversationId, boundGeneration) with min(receivedAt + 7 days, not_after) expiry, and is not superseded by sibling stateVersion or epoch increments within the same generation.",
       "enum": [
         "add",
-        "replace"
+        "replace",
+        "joinAdd"
       ],
       "type": "string"
     },
@@ -4914,12 +5865,28 @@
           "ref": "#conversationCoordinates",
           "type": "ref"
         },
+        "boundGeneration": {
+          "description": "Present iff recoveryKind is joinAdd. Equals boundCoordinate.generation and scopes this recovery to (conversationId, generation) so sibling stateVersion and epoch increments within the same generation do not supersede it.",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
         "conversationId": {
           "ref": "#operationId",
           "type": "ref"
         },
         "expiresAt": {
           "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "description": "Present iff recoveryKind is joinAdd. Identifies the active invite link whose redemption or approval authorized this recovery.",
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "description": "Present iff this joinAdd recovery was promoted from an approvalRequired join request via resolveJoinRequest(approve).",
+          "ref": "#operationId",
           "type": "ref"
         },
         "recoveryKind": {
@@ -4947,7 +5914,7 @@
           "type": "ref"
         },
         "signedRequest": {
-          "description": "The requester device's exact signed requestLeafRecovery, present exactly when that request created this recovery. An acceptance-created recovery carries none; its participantAcceptanceEntry carries the signed acceptance. A fulfiller verifies it under the PDS-authorized key of exactly requesterDid#requesterDeviceId and binds every view and reservation field to it before any Commit.",
+          "description": "The requester device's exact signed requestLeafRecovery, present exactly when that request created this recovery. An acceptance-created recovery carries none (its participantAcceptanceEntry carries the signed acceptance); a joinAdd recovery carries none (its inviteLinkRedemptionEntry or joinRequestApprovedEntry carries the signed redemption). A fulfiller verifies it under the PDS-authorized key of exactly requesterDid#requesterDeviceId and binds every view and reservation field to it before any Commit.",
           "ref": "#signedLeafRecoveryRequest",
           "type": "ref"
         },
@@ -6178,6 +7145,48 @@
       ],
       "type": "object"
     },
+    "ownJoinRequestView": {
+      "description": "Requester's home-DS view of their own approvalRequired join request, enabling cross-device withdrawal, web reload continuity, and pending-request badges without altering getConversations inventory budgets.",
+      "properties": {
+        "conversationId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "inviteLinkId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "joinRequestId": {
+          "ref": "#operationId",
+          "type": "ref"
+        },
+        "requestedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "resolvedAt": {
+          "ref": "#canonicalDatetime",
+          "type": "ref"
+        },
+        "sequencerDid": {
+          "ref": "#bareDid",
+          "type": "ref"
+        },
+        "status": {
+          "ref": "#joinRequestStatus",
+          "type": "ref"
+        }
+      },
+      "required": [
+        "joinRequestId",
+        "conversationId",
+        "sequencerDid",
+        "inviteLinkId",
+        "status",
+        "requestedAt"
+      ],
+      "type": "object"
+    },
     "packageStatus": {
       "enum": [
         "available",
@@ -6578,7 +7587,8 @@
         "#leafRecoveryEvent",
         "#leaveRequestEvent",
         "#accessEndedEvent",
-        "#watermarkEvent"
+        "#watermarkEvent",
+        "#joinRequestEvent"
       ],
       "type": "union"
     },
@@ -7080,6 +8090,14 @@
         "#recoveryWorkSupersededByRevocationView"
       ],
       "type": "union"
+    },
+    "redeemInviteLinkOutcome": {
+      "enum": [
+        "joinedAwaitingLeaf",
+        "joinRequested",
+        "alreadyParticipant"
+      ],
+      "type": "string"
     },
     "removeLeaf": {
       "properties": {
@@ -7867,6 +8885,140 @@
           "closed": true,
           "refs": [
             "#directRequestReceiptBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedInviteLinkCreate": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#inviteLinkCreateBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedInviteLinkRedemption": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#inviteLinkRedemptionBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedInviteLinkRevoke": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#inviteLinkRevokeBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedJoinRequestApprove": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#joinRequestApproveBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedJoinRequestReject": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#joinRequestRejectBody"
+          ],
+          "type": "union"
+        },
+        "signature": {
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "bytes"
+        }
+      },
+      "required": [
+        "body",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "signedJoinRequestResolution": {
+      "closed": true,
+      "refs": [
+        "#signedJoinRequestApprove",
+        "#signedJoinRequestReject"
+      ],
+      "type": "union"
+    },
+    "signedJoinRequestWithdraw": {
+      "properties": {
+        "body": {
+          "closed": true,
+          "refs": [
+            "#joinRequestWithdrawBody"
           ],
           "type": "union"
         },

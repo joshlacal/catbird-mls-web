@@ -22,8 +22,8 @@ use catbird_mls::chat_v2::transcript::{
     decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
 };
 use catbird_mls::client::chat_wire::{self, StoredArchivedReceipt};
-use catbird_mls::direct_request_bootstrap;
 use catbird_mls::client::{QueuedLabyrinthArchivePayload, REQUIRED_LABYRINTH_OAUTH_SCOPES};
+use catbird_mls::direct_request_bootstrap;
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::{
     ConversationRow, MessageRow, OpenMlsKvProvider, OpenMlsKvStorage, RequestRow,
@@ -762,10 +762,8 @@ fn canonical_metadata_plaintext(account: &str, cid: &str, snapshot: &Value) -> V
             .map_err(|error| catbird_mls::MLSError::Internal(format!("load group: {error:?}")))?
             .expect("stored C33 group");
         let coordinate = &snapshot["coordinate"];
-        let conversation_id = uuid::Uuid::from_slice(&chat_wire::json_bytes(
-            &coordinate["conversationId"],
-        )?)
-        .unwrap();
+        let conversation_id =
+            uuid::Uuid::from_slice(&chat_wire::json_bytes(&coordinate["conversationId"])?).unwrap();
         assert_eq!(conversation_id.to_string(), cid);
         let group_id = chat_wire::json_bytes(&coordinate["groupId"])?;
         assert_eq!(group_id, row.group_id);

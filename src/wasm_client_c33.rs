@@ -564,9 +564,7 @@ impl WasmMlsClient {
                     )
                 })?,
         )
-        .map_err(|error| {
-            MLSError::Internal(format!("serialize C33 metadata snapshot: {error}"))
-        })?;
+        .map_err(|error| MLSError::Internal(format!("serialize C33 metadata snapshot: {error}")))?;
         let published_http = self
             .ds_post_raw(
                 session_token,

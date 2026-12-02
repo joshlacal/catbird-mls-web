@@ -582,8 +582,7 @@ impl WasmMLSContext {
         &self,
         owner: &str,
         cid: &str,
-    ) -> Result<Option<catbird_mls::atproto::chat::defs::ConversationCoordinates>, MLSError>
-    {
+    ) -> Result<Option<catbird_mls::atproto::chat::defs::ConversationCoordinates>, MLSError> {
         self.bind_request_owner(owner)?;
         self.request_value("departure", cid)?
             .map(|raw| {

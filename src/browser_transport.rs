@@ -418,6 +418,15 @@ fn parse_operation(value: &str) -> Result<CanonicalOperation, String> {
         "submitTransition" => CanonicalOperation::SubmitTransition,
         "subscribeEvents" => CanonicalOperation::SubscribeEvents,
         "approveDevice" => CanonicalOperation::ApproveDevice,
+        "createInviteLink" => CanonicalOperation::CreateInviteLink,
+        "revokeInviteLink" => CanonicalOperation::RevokeInviteLink,
+        "getInviteLinkPreview" => CanonicalOperation::GetInviteLinkPreview,
+        "listInviteLinks" => CanonicalOperation::ListInviteLinks,
+        "redeemInviteLink" => CanonicalOperation::RedeemInviteLink,
+        "resolveJoinRequest" => CanonicalOperation::ResolveJoinRequest,
+        "withdrawJoinRequest" => CanonicalOperation::WithdrawJoinRequest,
+        "listJoinRequests" => CanonicalOperation::ListJoinRequests,
+        "listOwnJoinRequests" => CanonicalOperation::ListOwnJoinRequests,
         _ => return Err(format!("unsupported clean-chat operation: {value}")),
     };
     Ok(operation)
@@ -462,5 +471,14 @@ fn operation_name(operation: CanonicalOperation) -> &'static str {
         CanonicalOperation::SubmitTransition => "submitTransition",
         CanonicalOperation::SubscribeEvents => "subscribeEvents",
         CanonicalOperation::ApproveDevice => "approveDevice",
+        CanonicalOperation::CreateInviteLink => "createInviteLink",
+        CanonicalOperation::RevokeInviteLink => "revokeInviteLink",
+        CanonicalOperation::GetInviteLinkPreview => "getInviteLinkPreview",
+        CanonicalOperation::ListInviteLinks => "listInviteLinks",
+        CanonicalOperation::RedeemInviteLink => "redeemInviteLink",
+        CanonicalOperation::ResolveJoinRequest => "resolveJoinRequest",
+        CanonicalOperation::WithdrawJoinRequest => "withdrawJoinRequest",
+        CanonicalOperation::ListJoinRequests => "listJoinRequests",
+        CanonicalOperation::ListOwnJoinRequests => "listOwnJoinRequests",
     }
 }

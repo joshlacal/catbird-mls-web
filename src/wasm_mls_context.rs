@@ -1740,8 +1740,7 @@ impl MlsCryptoContext for WasmMLSContext {
         &self,
         owner: &str,
         cid: &str,
-    ) -> Result<Option<catbird_mls::atproto::chat::defs::ConversationCoordinates>, MLSError>
-    {
+    ) -> Result<Option<catbird_mls::atproto::chat::defs::ConversationCoordinates>, MLSError> {
         self.protected_departure(owner, cid)
     }
     fn put_conversation_departure(

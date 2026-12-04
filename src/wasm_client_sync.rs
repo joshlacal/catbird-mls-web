@@ -3174,25 +3174,8 @@ impl WasmMlsClient {
         if let Err(error) = self.retry_pending_invite_secret_uploads().await {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
         }
-        if self.is_auto_labyrinth_flush_enabled()? {
-            if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
-                if flushed > 0 {
-                    if let Ok(convos) = self
-                        .require_db_mls()?
-                        .backend()
-                        .list_conversations(None, usize::MAX)
-                    {
-                        for c in convos {
-                            if c.last_seq >= 1 {
-                                let _ = self
-                                    .acknowledge_entries_up_to_impl(&c.conversation_id, c.last_seq)
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.finish_sync_archive(None, &canonical_dev_id, &mut failures)
+            .await?;
         if failures.is_empty() {
             Ok(applied)
         } else {
@@ -3222,6 +3205,12 @@ impl WasmMlsClient {
                 else {
                     return Ok(0);
                 };
+                if self
+                    .complete_pending_close(token, &room.conversation_id)
+                    .await?
+                {
+                    return Ok(1);
+                }
                 if self.is_conversation_closed(&room.conversation_id)? {
                     return Ok(0);
                 }
@@ -3246,7 +3235,63 @@ impl WasmMlsClient {
                 }),
             }
         }
+        self.finish_sync_archive(None, device, &mut failures)
+            .await?;
         Ok((applied, failures))
+    }
+
+    /// A previous send or read can leave archive work even on a poll with zero applied entries.
+    /// Flush first, then recompute the signed ACK from durable state for every affected joined
+    /// room. A partial archive failure can still have made other rooms' batches durable.
+    async fn finish_sync_archive(
+        &self,
+        scope: Option<&str>,
+        device: &str,
+        failures: &mut Vec<ConversationSyncFailure>,
+    ) -> Result<(), MLSError> {
+        if !self.is_auto_labyrinth_flush_enabled()? {
+            return Ok(());
+        }
+        let db = self.require_db_mls()?;
+        let rooms: BTreeSet<_> = db
+            .backend()
+            .list_labyrinth_queue(scope, usize::MAX)?
+            .into_iter()
+            .map(|row| row.conversation_id)
+            .collect();
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+            tracing::warn!(%error, "sync archive upload deferred");
+        }
+        for cid in rooms {
+            let outcome = async {
+                let _guard = self.room_sync.acquire(&cid).await;
+                let Some(room) = db.backend().get_conversation(&cid)? else {
+                    return Ok(());
+                };
+                if self.is_conversation_closed(&cid)?
+                    || !self
+                        .cached_epoch_roster(&room.group_id, room.epoch)?
+                        .leaves
+                        .iter()
+                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                {
+                    return Ok(());
+                }
+                self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                    .await
+            }
+            .await;
+            if let Err(error) = outcome {
+                failures.push(ConversationSyncFailure {
+                    conversation_id: cid,
+                    error: Box::new(error),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_auto_labyrinth_flush_enabled(&self) -> Result<bool, MLSError> {
@@ -3293,23 +3338,11 @@ impl WasmMlsClient {
             .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
         drop(guard);
-        // A prior send or live event may have advanced the cursor before its archive upload finished.
-        if self.is_auto_labyrinth_flush_enabled()?
-            && !self
-                .require_db_mls()?
-                .backend()
-                .list_labyrinth_queue(Some(cid), 1)?
-                .is_empty()
-        {
-            if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
-                if flushed > 0 {
-                    if let Some(updated) = self.require_db_mls()?.backend().get_conversation(cid)? {
-                        let _ = self
-                            .acknowledge_entries_up_to_impl(cid, updated.last_seq)
-                            .await;
-                    }
-                }
-            }
+        let mut failures = Vec::new();
+        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
+            .await?;
+        if !failures.is_empty() {
+            return Err(MLSError::SyncIncomplete { applied, failures });
         }
         Ok(applied)
     }

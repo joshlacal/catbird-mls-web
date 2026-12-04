@@ -124,6 +124,7 @@ pub struct WasmMlsClient {
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
     pub(crate) room_sync: RoomSyncLocks,
+    pub(crate) archive_flush: Rc<futures_util::lock::Mutex<()>>,
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
@@ -1629,6 +1630,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),

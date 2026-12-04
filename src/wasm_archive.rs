@@ -3682,6 +3682,7 @@ impl WasmMlsClient {
     }
 
     pub(crate) async fn flush_labyrinth_queue_impl(&self) -> Result<u32, MLSError> {
+        let _guard = self.archive_flush.lock().await;
         let Some((session_token, device_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -4079,6 +4080,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: self.room_sync.clone(),
+            archive_flush: Rc::clone(&self.archive_flush),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
             last_read_states: RefCell::new(std::collections::HashMap::new()),
             warm_send_auth: Rc::clone(&self.warm_send_auth),

@@ -161,6 +161,7 @@ struct Wave2World {
     repo_proof_fault: Option<(String, String, &'static str)>,
     did_doc_fault: Option<(String, &'static str)>,
     space_apply_fault: bool,
+    acknowledgements: BTreeMap<String, i64>,
     epoch_publish_not_authorized_once: bool,
     get_own_devices_fault_once: bool,
     delete_account_fault: bool,
@@ -1902,6 +1903,12 @@ fn dispatch_fetch_inner(
         }
         "blue.catbird.chat.acknowledgeEntries" => {
             let ack: Value = serde_json::from_slice(body).unwrap();
+            WORLD.with(|c| {
+                c.borrow_mut().acknowledgements.insert(
+                    ack["conversationId"].as_str().unwrap().to_owned(),
+                    ack["upToSeq"].as_i64().unwrap(),
+                )
+            });
             WireResponse::json(
                 200,
                 json!({"acknowledgedSeq": ack["upToSeq"], "prunedCount": 0}),
@@ -3036,11 +3043,18 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     .unwrap();
     assert!(voice_row.plaintext_json.contains(&uploaded_voice.locator));
 
-    // The send's first archive write failed. An idle room poll must retry it.
+    // A joined-room poll with no new entries still flushes old debt. The server can only
+    // acknowledge this sequence after its batch is durable; no external flush is required.
+    assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
+    assert!(
+        WORLD.with(|c| c.borrow().acknowledgements.get(cid).copied().unwrap_or(0)) < voice_row.seq
+    );
     WORLD.with(|cell| cell.borrow_mut().space_apply_fault = false);
-    assert_eq!(alice_client.sync_conversation(cid.into()).await.unwrap(), 0);
-    let flushed = alice_client.flush_labyrinth_queue().await.unwrap();
-    assert_eq!(flushed, 0);
+    assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
+    assert_eq!(
+        WORLD.with(|c| c.borrow().acknowledgements.get(cid).copied()),
+        Some(voice_row.seq)
+    );
     assert!(
         WORLD.with(|c| {
             c.borrow()

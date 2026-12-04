@@ -103,6 +103,7 @@ pub struct WasmMlsClient {
     pub(crate) db: Option<WasmAccountDb<Rc<SqliteConn>>>,
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
+    pub(crate) joined_sync: futures_util::lock::Mutex<()>,
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
@@ -967,6 +968,29 @@ impl WasmMlsClient {
         self.sync_impl().await.map_err(mls_to_js_err)
     }
 
+    /// Poll signed entries for this device’s joined rooms without starting an account inventory.
+    #[wasm_bindgen(js_name = syncJoinedConversations)]
+    pub async fn sync_joined_conversations(&self) -> Result<u32, JsValue> {
+        let Some((token, device)) = self.live_session() else {
+            return Ok(0);
+        };
+        let (signer, _) = self
+            .load_enrolled_signer_and_auth_gen()
+            .map_err(mls_to_js_err)?;
+        let (applied, failures) = self
+            .sync_joined_entries(&token, &device, &signer)
+            .await
+            .map_err(mls_to_js_err)?;
+        if failures.is_empty() {
+            Ok(applied)
+        } else {
+            Err(mls_to_js_err(MLSError::SyncIncomplete {
+                applied,
+                failures,
+            }))
+        }
+    }
+
     /// Fast active-conversation delta sync (`getEntries` + ack for `conversation_id` only),
     /// falling back to full `sync()` only when `conversation_id` is not yet locally imported.
     #[wasm_bindgen(js_name = syncConversation)]
@@ -1566,6 +1590,7 @@ impl WasmMlsClient {
             db: Some(db),
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
+            joined_sync: futures_util::lock::Mutex::new(()),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),

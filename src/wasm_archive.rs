@@ -4078,6 +4078,7 @@ impl WasmMlsClient {
                 .map(|db| WasmAccountDb::new(db.backend().clone())),
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
+            joined_sync: futures_util::lock::Mutex::new(()),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
             last_read_states: RefCell::new(std::collections::HashMap::new()),
             warm_send_auth: Rc::clone(&self.warm_send_auth),

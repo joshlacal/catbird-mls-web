@@ -434,6 +434,19 @@ fn inventory_retry_deadline(backend: &impl WasmSqlBackend, key: &str) -> Result<
         .unwrap_or(0))
 }
 
+/// Permission failures, malformed errors and throttles from other methods must stop the pass.
+fn inventory_rate_limited(error: &MLSError) -> bool {
+    let MLSError::Internal(message) = error else {
+        return false;
+    };
+    let Some(body) =
+        message.strip_prefix("GET blue.catbird.chat.getConversations returned HTTP 429: ")
+    else {
+        return false;
+    };
+    serde_json::from_str::<Value>(body).is_ok_and(|body| body["error"] == "RateLimited")
+}
+
 /// The protocol error code of an `mls-ds` refusal (a `ds_post_json` or `ds_signed_get` failure
 /// reads "<METHOD> <nsid> returned HTTP <status>: <error JSON>"); `None` for any other error.
 fn refusal_code(error: &MLSError) -> Option<String> {
@@ -3031,8 +3044,8 @@ impl WasmMlsClient {
     /// Every conversation-scoped step is isolated: a conversation that fails stops at its failing
     /// step, its cursor and acknowledgement still below a failing entry, and every other
     /// conversation still syncs. The failures are returned together as
-    /// [`MLSError::SyncIncomplete`], never dropped; only a failure of the whole account's reads
-    /// (no inventory, no Welcome list) stops `sync` outright.
+    /// [`MLSError::SyncIncomplete`], never dropped; an inventory quota refusal still permits
+    /// signed reads for locally joined device leaves. Other account-level read failures stop the pass.
     pub(crate) async fn sync_impl(&self) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
@@ -3056,7 +3069,7 @@ impl WasmMlsClient {
             };
         };
         let mut owed = Vec::new();
-        let (inventory_applied, inventory_session_id) = self
+        let inventory = self
             .sync_conversations_list(
                 &session_token,
                 &canonical_dev_id,
@@ -3065,7 +3078,25 @@ impl WasmMlsClient {
                 &mut owed,
                 &mut failures,
             )
-            .await?;
+            .await;
+        let (inventory_applied, inventory_session_id) = match inventory {
+            Ok(page) => page,
+            Err(error) if inventory_rate_limited(&error) => {
+                failures.push(ConversationSyncFailure {
+                    conversation_id: "<conversation-inventory>".into(),
+                    error: Box::new(error),
+                });
+                let (entries, mut room_failures) = self
+                    .sync_joined_entries(&session_token, &canonical_dev_id, &signer)
+                    .await?;
+                failures.append(&mut room_failures);
+                return Err(MLSError::SyncIncomplete {
+                    applied: applied.saturating_add(entries),
+                    failures,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         applied = applied.saturating_add(inventory_applied);
         let mut welcomed = BTreeSet::new();
         applied = applied.saturating_add(
@@ -3156,6 +3187,49 @@ impl WasmMlsClient {
         } else {
             Err(MLSError::SyncIncomplete { applied, failures })
         }
+    }
+
+    pub(crate) async fn sync_joined_entries(
+        &self,
+        token: &str,
+        device: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<(u32, Vec<ConversationSyncFailure>), MLSError> {
+        let Some(_pass) = self.joined_sync.try_lock() else {
+            return Ok((0, Vec::new()));
+        };
+        let rooms = self
+            .require_db_mls()?
+            .backend()
+            .list_conversations(None, i64::MAX as usize)?;
+        let mut applied = 0u32;
+        let mut failures = Vec::new();
+        for room in rooms {
+            let outcome = async {
+                if self.is_conversation_closed(&room.conversation_id)? {
+                    return Ok(0);
+                }
+                let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                if !roster
+                    .leaves
+                    .iter()
+                    .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                {
+                    return Ok(0);
+                }
+                self.sync_conversation_entries(token, device, signer, &room)
+                    .await
+            }
+            .await;
+            match outcome {
+                Ok(count) => applied = applied.saturating_add(count),
+                Err(error) => failures.push(ConversationSyncFailure {
+                    conversation_id: room.conversation_id,
+                    error: Box::new(error),
+                }),
+            }
+        }
+        Ok((applied, failures))
     }
 
     pub(crate) fn is_auto_labyrinth_flush_enabled(&self) -> Result<bool, MLSError> {
@@ -9475,6 +9549,22 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn inventory_refusal_must_match_method_status_and_code() {
+        for (method, status, code, expected) in [
+            ("getConversations", 429, "RateLimited", true),
+            ("getConversations", 403, "RateLimited", false),
+            ("getConversations", 429, "DeviceRevoked", false),
+            ("getEntries", 429, "RateLimited", false),
+        ] {
+            let body = json!({ "error": code });
+            let error = MLSError::Internal(format!(
+                "GET blue.catbird.chat.{method} returned HTTP {status}: {body}"
+            ));
+            assert_eq!(inventory_rate_limited(&error), expected);
+        }
+    }
 
     #[wasm_bindgen_test]
     fn approval_selects_only_the_target_leaf_recovery() {

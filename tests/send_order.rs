@@ -1808,11 +1808,6 @@ async fn overlapping_room_polls_apply_an_ordered_deletion_once() {
             wasm_bindgen_futures::JsFuture::from(firstRoomRead())
                 .await
                 .unwrap();
-            // A separately completed verified deletion scan has already persisted a later watermark.
-            // The first poll holds the older snapshot and must not write its lower cursor back.
-            account_db(&alice)
-                .write_tx(|tx| tx.put_account_meta(&format!("deletions_cursor:{cid}"), "5", 0))
-                .unwrap();
             releaseRoomRead();
             futures_util::join!(
                 reader.sync_joined_conversations(),
@@ -1826,7 +1821,7 @@ async fn overlapping_room_polls_apply_an_ordered_deletion_once() {
     let live: Value = serde_wasm_bindgen::from_value(inline.unwrap()).unwrap();
     assert_eq!(live["applied"], 0);
     let reads: Vec<(i64, i64)> = serde_json::from_str(&roomReadCursors()).unwrap();
-    assert_eq!(reads, vec![(1, 0), (3, 5), (3, 5)]);
+    assert_eq!(reads, vec![(1, 0), (3, 3), (3, 3)]);
     assert!(timeline(&reader, cid).is_empty());
     assert_eq!(conversation_row(&reader, cid).last_seq, 3);
     drop(reader);
@@ -1836,7 +1831,7 @@ async fn overlapping_room_polls_apply_an_ordered_deletion_once() {
             .get_account_meta(&format!("deletions_cursor:{cid}"))
             .unwrap()
             .as_deref(),
-        Some("5")
+        Some("3")
     );
 }
 

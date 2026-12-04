@@ -34,33 +34,33 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a
+          ref: 5f4ffe66d8023a1107760de2fd34f73720aa9375
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
+          ref: a74db5ccd43ed9a0a3e6a068bbbfb4014c838b46
           path: catbird-atproto
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: e1feeec7ba04448f0ca50481f585ce1b71ff8250
+          ref: 1bb2cf85bdc3c066f0b3af84536bac99d3e6c33d
           path: labyrinth
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+          ref: a9b6f98a3c3174e7c511e05d1354f99025e46503
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+          ref: 18902305a2ea0032778b5d0021ed755785a27eaf
           path: PetrelCatbird
           persist-credentials: false
       - name: Install Rust toolchain

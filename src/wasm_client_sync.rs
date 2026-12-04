@@ -3047,6 +3047,14 @@ impl WasmMlsClient {
     /// [`MLSError::SyncIncomplete`], never dropped; an inventory quota refusal still permits
     /// signed reads for locally joined device leaves. Other account-level read failures stop the pass.
     pub(crate) async fn sync_impl(&self) -> Result<u32, MLSError> {
+        self.sync_tracking_inventory(&std::cell::Cell::new(false))
+            .await
+    }
+
+    pub(crate) async fn sync_tracking_inventory(
+        &self,
+        inventory_read: &std::cell::Cell<bool>,
+    ) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -3080,7 +3088,10 @@ impl WasmMlsClient {
             )
             .await;
         let (inventory_applied, inventory_session_id) = match inventory {
-            Ok(page) => page,
+            Ok(page) => {
+                inventory_read.set(true);
+                page
+            }
             Err(error) if inventory_rate_limited(&error) => {
                 failures.push(ConversationSyncFailure {
                     conversation_id: "<conversation-inventory>".into(),
@@ -3195,9 +3206,6 @@ impl WasmMlsClient {
         device: &str,
         signer: &SignatureKeyPair,
     ) -> Result<(u32, Vec<ConversationSyncFailure>), MLSError> {
-        let Some(_pass) = self.joined_sync.try_lock() else {
-            return Ok((0, Vec::new()));
-        };
         let rooms = self
             .require_db_mls()?
             .backend()
@@ -3206,6 +3214,14 @@ impl WasmMlsClient {
         let mut failures = Vec::new();
         for room in rooms {
             let outcome = async {
+                let _guard = self.room_sync.acquire(&room.conversation_id).await;
+                let Some(room) = self
+                    .require_db_mls()?
+                    .backend()
+                    .get_conversation(&room.conversation_id)?
+                else {
+                    return Ok(0);
+                };
                 if self.is_conversation_closed(&room.conversation_id)? {
                     return Ok(0);
                 }
@@ -3217,8 +3233,9 @@ impl WasmMlsClient {
                 {
                     return Ok(0);
                 }
-                self.sync_conversation_entries(token, device, signer, &room)
+                self.read_room_entries_locked(token, device, signer, &room)
                     .await
+                    .map(|(count, _)| count)
             }
             .await;
             match outcome {
@@ -3260,18 +3277,22 @@ impl WasmMlsClient {
         let Ok((signer, _auth_gen)) = self.load_enrolled_signer_and_auth_gen() else {
             return Ok(0);
         };
+        let guard = self.room_sync.acquire(cid).await;
         let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            drop(guard);
             return self.sync_impl().await;
         };
         if self.complete_pending_close(&session_token, cid).await? {
             return Ok(1);
         }
         if self.is_retired(&convo)? {
+            drop(guard);
             return self.sync_impl().await;
         }
-        let applied = self
-            .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+        let (applied, _) = self
+            .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
+        drop(guard);
         // A prior send or live event may have advanced the cursor before its archive upload finished.
         if self.is_auto_labyrinth_flush_enabled()?
             && !self
@@ -3313,6 +3334,10 @@ impl WasmMlsClient {
         welcome_pending: bool,
     ) -> Result<u32, MLSError> {
         let cid = convo.conversation_id.as_str();
+        let _guard = self.room_sync.acquire(cid).await;
+        let Some(ref convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            return Ok(0);
+        };
         if self.complete_pending_close(session_token, cid).await? {
             return Ok(1);
         }
@@ -3320,12 +3345,7 @@ impl WasmMlsClient {
         let mut inline_state_opt: Option<Value> = None;
         if !self.is_retired(convo)? {
             let (entries_applied, state_snap) = self
-                .sync_conversation_entries_with_state(
-                    session_token,
-                    canonical_dev_id,
-                    signer,
-                    convo,
-                )
+                .read_room_entries_locked(session_token, canonical_dev_id, signer, convo)
                 .await?;
             applied = entries_applied;
             inline_state_opt = state_snap;
@@ -3485,6 +3505,7 @@ impl WasmMlsClient {
         state: &Value,
         owed: &mut Vec<(String, Value)>,
     ) -> Result<u32, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let coords = state.get("coordinates").unwrap_or(&Value::Null);
         let kind = state
             .get("conversationKind")
@@ -4395,6 +4416,7 @@ impl WasmMlsClient {
         raw_item: &Value,
         cid: &str,
     ) -> Result<bool, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let w_env = raw_item
             .get("welcome")
             .filter(|v| v.is_object())
@@ -4816,6 +4838,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
     ) -> Result<u32, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let (recovered, _) = self
             .fulfill_leaf_recovery_with_state(
                 session_token,
@@ -4839,6 +4862,7 @@ impl WasmMlsClient {
         cid: &str,
         recovery_request_id: &str,
     ) -> Result<bool, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let (recovered, _) = self
             .fulfill_leaf_recovery_with_state(
                 session_token,
@@ -4898,7 +4922,7 @@ impl WasmMlsClient {
                 if hit_stale_join_add && step + 1 < MAX_SEQUENTIAL_JOIN_ADDS {
                     if let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? {
                         let (_, refreshed_state) = self
-                            .sync_conversation_entries_with_state(
+                            .read_room_entries_locked(
                                 session_token,
                                 canonical_dev_id,
                                 signer,
@@ -7115,13 +7139,18 @@ impl WasmMlsClient {
         signer: &SignatureKeyPair,
         convo: &ConversationRow,
     ) -> Result<u32, MLSError> {
+        let cid = &convo.conversation_id;
+        let _guard = self.room_sync.acquire(cid).await;
+        let Some(ref convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            return Ok(0);
+        };
         let (applied, _) = self
-            .sync_conversation_entries_with_state(session_token, canonical_dev_id, signer, convo)
+            .read_room_entries_locked(session_token, canonical_dev_id, signer, convo)
             .await?;
         Ok(applied)
     }
 
-    pub(crate) async fn sync_conversation_entries_with_state(
+    async fn read_room_entries_locked(
         &self,
         session_token: &str,
         canonical_dev_id: &str,
@@ -7304,8 +7333,10 @@ impl WasmMlsClient {
 
             let (session_token, canonical_dev_id) = self.require_live_session()?;
             let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+            let guard = self.room_sync.acquire(&cid).await;
             let db = self.require_db_mls()?;
             let Some(convo) = db.backend().get_conversation(&cid)? else {
+                drop(guard);
                 let applied = self.sync_conversation_impl(&cid).await?;
                 return Ok(json!({
                     "eventType": event_type,
@@ -7315,6 +7346,7 @@ impl WasmMlsClient {
                 }));
             };
             if self.is_conversation_closed(&cid)? || self.is_retired(&convo)? {
+                drop(guard);
                 let applied = self.sync_conversation_impl(&cid).await?;
                 return Ok(json!({
                     "eventType": event_type,
@@ -7393,6 +7425,7 @@ impl WasmMlsClient {
                 }
             }
 
+            drop(guard);
             let applied = self.sync_conversation_impl(&cid).await?;
             return Ok(json!({
                 "eventType": event_type,
@@ -7589,14 +7622,15 @@ impl WasmMlsClient {
                     page = &overflow;
                 }
                 if verified_del_watermark > deletions_after {
-                    self.require_db_mls()?.write_tx(|tx| {
-                        tx.put_account_meta(
-                            &deletions_cursor_key,
-                            &verified_del_watermark.to_string(),
-                            now_ms(),
-                        )
+                    deletions_after = self.require_db_mls()?.write_tx(|tx| {
+                        let durable = tx
+                            .get_account_meta(&deletions_cursor_key)?
+                            .and_then(|cursor| cursor.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let next = durable.max(verified_del_watermark);
+                        tx.put_account_meta(&deletions_cursor_key, &next.to_string(), now_ms())?;
+                        Ok(next)
                     })?;
-                    deletions_after = verified_del_watermark;
                 }
             }
             let Some(page_entries) = resp.get("entries").and_then(|v| v.as_array()) else {

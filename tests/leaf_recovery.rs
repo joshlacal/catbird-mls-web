@@ -1304,7 +1304,7 @@ async fn group_creation_lost_response_replays_after_reopen() {
         .client
         .create_group(
             cid.into(),
-            SEQUENCER.into(),
+            format!("{SEQUENCER}#atproto_mls"),
             serde_wasm_bindgen::to_value(&[&bob_did]).unwrap(),
             Some("Resumable genesis".into()),
             None,
@@ -1335,6 +1335,7 @@ async fn group_creation_lost_response_replays_after_reopen() {
     assert_eq!(conversationCount(), 1);
     let snapshot = alice.snapshot(cid).await;
     let row = snapshot.0.expect("creator conversation");
+    assert_eq!(row.sequencer_did, SEQUENCER);
     let server = state(cid)["coordinates"].clone();
     assert_eq!(
         row.group_id,

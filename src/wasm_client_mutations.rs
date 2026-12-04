@@ -1071,7 +1071,7 @@ impl WasmMlsClient {
             &session_token,
             &canonical_convo_id,
             &convo_uuid,
-            &sequencer_did,
+            chat_wire::bare_sequencer_did(&sequencer_did),
             &canonical_dev_id,
             &peers,
             title,

@@ -199,8 +199,20 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
       // A device reads only the entries from its readable floor on (`readableFrom`).
       case 'blue.catbird.chat.getEntries': {
         const after = Number(url.searchParams.get('afterSeq'));
-        return reply({entries: (ds.entries[url.searchParams.get('conversationId')] || [])
-          .filter((e) => e.seq > after && e.seq >= (ds.floor[device] || 0)), hasMore: false});
+        const cid = url.searchParams.get('conversationId');
+        const result = {entries: (ds.entries[cid] || [])
+          .filter((e) => e.seq > after && e.seq >= (ds.floor[device] || 0)), hasMore: false};
+        if (ds.overlap?.cid === cid) {
+          const afterDeletion = Number(url.searchParams.get('deletionsAfter'));
+          ds.overlap.reads.push([after, afterDeletion]);
+          result.conversationState = {state: {}, pendingLeafRecoveryRequests: [],
+            accountDeletions: ds.entries[cid].filter(e => e.deletedDid && e.seq > afterDeletion)};
+          if (ds.overlap.reads.length === 1) {
+            ds.overlap.started();
+            await ds.overlap.hold;
+          }
+        }
+        return reply(result);
       }
       case 'blue.catbird.chat.acknowledgeEntries': {
         const a = JSON.parse(text);
@@ -267,6 +279,15 @@ export function appendEntry(cid, entry) {
   return e.seq;
 }
 // Remove and return one entry to model a delivery service dropping a tail row.
+export function observeRoomOverlap(cid) {
+  const entered = Promise.withResolvers(), hold = Promise.withResolvers();
+  ds.overlap = {cid, reads: [], started: entered.resolve, entered: entered.promise,
+    release: hold.resolve, hold: hold.promise};
+}
+export function firstRoomRead() { return ds.overlap.entered; }
+export function releaseRoomRead() { setTimeout(ds.overlap.release, 0); }
+export function roomReadCursors() { return JSON.stringify(ds.overlap.reads); }
+
 export function dropEntry(cid, seq) {
   const e = entryAt(cid, seq);
   ds.entries[cid] = ds.entries[cid].filter((x) => x.seq !== seq);
@@ -324,6 +345,10 @@ extern "C" {
         did_doc: &str,
         cross_home_did_doc: &str,
     );
+    fn observeRoomOverlap(cid: &str);
+    fn firstRoomRead() -> js_sys::Promise;
+    fn releaseRoomRead();
+    fn roomReadCursors() -> String;
     fn openConversation(cid: &str);
     fn holdNextSend();
     fn loseNextSendResponse();
@@ -1763,6 +1788,54 @@ fn authorized_deletion_entry(cid: &str, did: &str, device: &str, seq: u64) -> Va
 }
 
 #[wasm_bindgen_test]
+async fn overlapping_room_polls_apply_an_ordered_deletion_once() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("overlapalice"), did("overlapbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0062";
+    let (reader, sender) = conversation(&alice, &bob, cid).await;
+    send(&sender, cid, 1, "erased by Bob").await.unwrap();
+    let entry = entry_at(cid, 2);
+    drop(sender);
+    let deletion = authorized_deletion_entry(cid, &bob, BOB_DEVICE, 3);
+    setEntry(cid, &deletion.to_string());
+    let event = json!({"$type":"blue.catbird.chat.defs#messageAvailableEvent",
+        "conversationId":cid,"seq":2,"entry":entry})
+    .to_string();
+
+    observeRoomOverlap(cid);
+    let (focused, (joined, full, inline)) =
+        futures_util::join!(reader.sync_conversation(cid.into()), async {
+            wasm_bindgen_futures::JsFuture::from(firstRoomRead())
+                .await
+                .unwrap();
+            releaseRoomRead();
+            futures_util::join!(
+                reader.sync_joined_conversations(),
+                reader.sync(),
+                reader.ingest_live_event(event)
+            )
+        });
+    assert_eq!(focused.unwrap(), 2);
+    assert_eq!(joined.unwrap(), 0);
+    assert_eq!(full.unwrap(), 0);
+    let live: Value = serde_wasm_bindgen::from_value(inline.unwrap()).unwrap();
+    assert_eq!(live["applied"], 0);
+    let reads: Vec<(i64, i64)> = serde_json::from_str(&roomReadCursors()).unwrap();
+    assert_eq!(reads, vec![(1, 0), (3, 3), (3, 3)]);
+    assert!(timeline(&reader, cid).is_empty());
+    assert_eq!(conversation_row(&reader, cid).last_seq, 3);
+    drop(reader);
+    assert_eq!(
+        account_db(&alice)
+            .backend()
+            .get_account_meta(&format!("deletions_cursor:{cid}"))
+            .unwrap()
+            .as_deref(),
+        Some("3")
+    );
+}
+
+#[wasm_bindgen_test]
 async fn verified_deletions_purge_across_an_unreadable_gap_without_acknowledging_it() {
     let _restore = install_ds();
     let (alice, bob, carol) = (did("gapalice"), did("gapbob"), did("gapcarol"));
@@ -1842,6 +1915,60 @@ fn pause_archive(did: &str) {
         tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status).unwrap(), 0)
     })
     .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn an_unpositioned_archive_item_holds_only_its_rooms_acknowledgment() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("unknownseqalice"), did("unknownseqbob"));
+    let affected = "00000000-0000-4000-8000-00000000ae01";
+    let healthy = "00000000-0000-4000-8000-00000000ae02";
+    drop(conversation(&alice, &bob, affected).await);
+    drop(conversation(&alice, &bob, healthy).await);
+    {
+        let db = account_db(&alice);
+        let raw = db
+            .backend()
+            .get_labyrinth_state("status_json")
+            .unwrap()
+            .unwrap();
+        let mut status: Value = serde_json::from_slice(&raw).unwrap();
+        status["backup_enabled"] = json!(true);
+        status["archive_established"] = json!(true);
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status).unwrap(), 0)?;
+            tx.enqueue_labyrinth_item(&catbird_mls::storage::LabyrinthQueueRow {
+                item_id: "00000000-0000-4000-8000-00000000ae03".into(),
+                conversation_id: affected.into(),
+                group_id_hex: "00".into(),
+                seq: 0,
+                payload_bytes: b"{}".to_vec(),
+                created_at_ms: 1,
+            })
+        })
+        .unwrap();
+    }
+    let reader = open(&alice, ALICE_DEVICE).await;
+    reader.sync_joined_conversations().await.unwrap();
+    reader
+        .acknowledge_entries_up_to(affected.into(), 1)
+        .await
+        .unwrap();
+    reader
+        .acknowledge_entries_up_to(healthy.into(), 1)
+        .await
+        .unwrap();
+    assert_eq!(ackedUpTo(affected, ALICE_DEVICE), 0);
+    assert_eq!(ackedUpTo(healthy, ALICE_DEVICE), 1);
+    drop(reader);
+    assert_eq!(
+        account_db(&alice)
+            .backend()
+            .list_labyrinth_queue(Some(affected), 10)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// A batch whose receipts span a sequencer receipt-key rotation verifies each receipt under the

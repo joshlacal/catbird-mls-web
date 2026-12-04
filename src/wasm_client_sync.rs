@@ -434,6 +434,19 @@ fn inventory_retry_deadline(backend: &impl WasmSqlBackend, key: &str) -> Result<
         .unwrap_or(0))
 }
 
+/// Permission failures, malformed errors and throttles from other methods must stop the pass.
+fn inventory_rate_limited(error: &MLSError) -> bool {
+    let MLSError::Internal(message) = error else {
+        return false;
+    };
+    let Some(body) =
+        message.strip_prefix("GET blue.catbird.chat.getConversations returned HTTP 429: ")
+    else {
+        return false;
+    };
+    serde_json::from_str::<Value>(body).is_ok_and(|body| body["error"] == "RateLimited")
+}
+
 /// The protocol error code of an `mls-ds` refusal (a `ds_post_json` or `ds_signed_get` failure
 /// reads "<METHOD> <nsid> returned HTTP <status>: <error JSON>"); `None` for any other error.
 fn refusal_code(error: &MLSError) -> Option<String> {
@@ -2922,12 +2935,14 @@ impl WasmMlsClient {
                     &row.payload_bytes,
                 )
                 .ok()
+                .filter(|p| p.conversation_id == cid && p.seq >= 1)
                 .map(|p| p.seq)
-                .filter(|s| *s >= 1)
             };
-            if let Some(s) = candidate {
-                min_seq = Some(min_seq.map_or(s, |cur| cur.min(s)));
-            }
+            // An unpositioned legacy item may be the first entry in this room.
+            let Some(seq) = candidate else {
+                return Ok(Some(1));
+            };
+            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
         }
         Ok(min_seq)
     }
@@ -3031,9 +3046,17 @@ impl WasmMlsClient {
     /// Every conversation-scoped step is isolated: a conversation that fails stops at its failing
     /// step, its cursor and acknowledgement still below a failing entry, and every other
     /// conversation still syncs. The failures are returned together as
-    /// [`MLSError::SyncIncomplete`], never dropped; only a failure of the whole account's reads
-    /// (no inventory, no Welcome list) stops `sync` outright.
+    /// [`MLSError::SyncIncomplete`], never dropped; an inventory quota refusal still permits
+    /// signed reads for locally joined device leaves. Other account-level read failures stop the pass.
     pub(crate) async fn sync_impl(&self) -> Result<u32, MLSError> {
+        self.sync_tracking_inventory(&std::cell::Cell::new(false))
+            .await
+    }
+
+    pub(crate) async fn sync_tracking_inventory(
+        &self,
+        inventory_read: &std::cell::Cell<bool>,
+    ) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -3056,7 +3079,7 @@ impl WasmMlsClient {
             };
         };
         let mut owed = Vec::new();
-        let (inventory_applied, inventory_session_id) = self
+        let inventory = self
             .sync_conversations_list(
                 &session_token,
                 &canonical_dev_id,
@@ -3065,7 +3088,28 @@ impl WasmMlsClient {
                 &mut owed,
                 &mut failures,
             )
-            .await?;
+            .await;
+        let (inventory_applied, inventory_session_id) = match inventory {
+            Ok(page) => {
+                inventory_read.set(true);
+                page
+            }
+            Err(error) if inventory_rate_limited(&error) => {
+                failures.push(ConversationSyncFailure {
+                    conversation_id: "<conversation-inventory>".into(),
+                    error: Box::new(error),
+                });
+                let (entries, mut room_failures) = self
+                    .sync_joined_entries(&session_token, &canonical_dev_id, &signer)
+                    .await?;
+                failures.append(&mut room_failures);
+                return Err(MLSError::SyncIncomplete {
+                    applied: applied.saturating_add(entries),
+                    failures,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         applied = applied.saturating_add(inventory_applied);
         let mut welcomed = BTreeSet::new();
         applied = applied.saturating_add(
@@ -3132,30 +3176,124 @@ impl WasmMlsClient {
         if let Err(error) = self.retry_pending_invite_secret_uploads().await {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
         }
-        if self.is_auto_labyrinth_flush_enabled()? {
-            if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
-                if flushed > 0 {
-                    if let Ok(convos) = self
-                        .require_db_mls()?
-                        .backend()
-                        .list_conversations(None, usize::MAX)
-                    {
-                        for c in convos {
-                            if c.last_seq >= 1 {
-                                let _ = self
-                                    .acknowledge_entries_up_to_impl(&c.conversation_id, c.last_seq)
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.finish_sync_archive(None, &canonical_dev_id, &mut failures)
+            .await?;
         if failures.is_empty() {
             Ok(applied)
         } else {
             Err(MLSError::SyncIncomplete { applied, failures })
         }
+    }
+
+    pub(crate) async fn sync_joined_entries(
+        &self,
+        token: &str,
+        device: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<(u32, Vec<ConversationSyncFailure>), MLSError> {
+        let rooms = self
+            .require_db_mls()?
+            .backend()
+            .list_conversations(None, i64::MAX as usize)?;
+        let mut applied = 0u32;
+        let mut failures = Vec::new();
+        for room in rooms {
+            let outcome = async {
+                let _guard = self.room_sync.acquire(&room.conversation_id).await;
+                let Some(room) = self
+                    .require_db_mls()?
+                    .backend()
+                    .get_conversation(&room.conversation_id)?
+                else {
+                    return Ok(0);
+                };
+                if self
+                    .complete_pending_close(token, &room.conversation_id)
+                    .await?
+                {
+                    return Ok(1);
+                }
+                if self.is_conversation_closed(&room.conversation_id)? {
+                    return Ok(0);
+                }
+                let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                if !roster
+                    .leaves
+                    .iter()
+                    .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                {
+                    return Ok(0);
+                }
+                self.read_room_entries_locked(token, device, signer, &room)
+                    .await
+                    .map(|(count, _)| count)
+            }
+            .await;
+            match outcome {
+                Ok(count) => applied = applied.saturating_add(count),
+                Err(error) => failures.push(ConversationSyncFailure {
+                    conversation_id: room.conversation_id,
+                    error: Box::new(error),
+                }),
+            }
+        }
+        self.finish_sync_archive(None, device, &mut failures)
+            .await?;
+        Ok((applied, failures))
+    }
+
+    /// A previous send or read can leave archive work even on a poll with zero applied entries.
+    /// Flush first, then recompute the signed ACK from durable state for every affected joined
+    /// room. A partial archive failure can still have made other rooms' batches durable.
+    async fn finish_sync_archive(
+        &self,
+        scope: Option<&str>,
+        device: &str,
+        failures: &mut Vec<ConversationSyncFailure>,
+    ) -> Result<(), MLSError> {
+        if !self.is_auto_labyrinth_flush_enabled()? {
+            return Ok(());
+        }
+        let db = self.require_db_mls()?;
+        let rooms: BTreeSet<_> = db
+            .backend()
+            .list_labyrinth_queue(scope, usize::MAX)?
+            .into_iter()
+            .map(|row| row.conversation_id)
+            .collect();
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+            tracing::warn!(%error, "sync archive upload deferred");
+        }
+        for cid in rooms {
+            let outcome = async {
+                let _guard = self.room_sync.acquire(&cid).await;
+                let Some(room) = db.backend().get_conversation(&cid)? else {
+                    return Ok(());
+                };
+                if self.is_conversation_closed(&cid)?
+                    || !self
+                        .cached_epoch_roster(&room.group_id, room.epoch)?
+                        .leaves
+                        .iter()
+                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                {
+                    return Ok(());
+                }
+                self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                    .await
+            }
+            .await;
+            if let Err(error) = outcome {
+                failures.push(ConversationSyncFailure {
+                    conversation_id: cid,
+                    error: Box::new(error),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_auto_labyrinth_flush_enabled(&self) -> Result<bool, MLSError> {
@@ -3186,35 +3324,27 @@ impl WasmMlsClient {
         let Ok((signer, _auth_gen)) = self.load_enrolled_signer_and_auth_gen() else {
             return Ok(0);
         };
+        let guard = self.room_sync.acquire(cid).await;
         let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            drop(guard);
             return self.sync_impl().await;
         };
         if self.complete_pending_close(&session_token, cid).await? {
             return Ok(1);
         }
         if self.is_retired(&convo)? {
+            drop(guard);
             return self.sync_impl().await;
         }
-        let applied = self
-            .sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+        let (applied, _) = self
+            .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
-        // A prior send or live event may have advanced the cursor before its archive upload finished.
-        if self.is_auto_labyrinth_flush_enabled()?
-            && !self
-                .require_db_mls()?
-                .backend()
-                .list_labyrinth_queue(Some(cid), 1)?
-                .is_empty()
-        {
-            if let Ok(flushed) = self.flush_labyrinth_queue_impl().await {
-                if flushed > 0 {
-                    if let Some(updated) = self.require_db_mls()?.backend().get_conversation(cid)? {
-                        let _ = self
-                            .acknowledge_entries_up_to_impl(cid, updated.last_seq)
-                            .await;
-                    }
-                }
-            }
+        drop(guard);
+        let mut failures = Vec::new();
+        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
+            .await?;
+        if !failures.is_empty() {
+            return Err(MLSError::SyncIncomplete { applied, failures });
         }
         Ok(applied)
     }
@@ -3239,6 +3369,10 @@ impl WasmMlsClient {
         welcome_pending: bool,
     ) -> Result<u32, MLSError> {
         let cid = convo.conversation_id.as_str();
+        let _guard = self.room_sync.acquire(cid).await;
+        let Some(ref convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            return Ok(0);
+        };
         if self.complete_pending_close(session_token, cid).await? {
             return Ok(1);
         }
@@ -3246,12 +3380,7 @@ impl WasmMlsClient {
         let mut inline_state_opt: Option<Value> = None;
         if !self.is_retired(convo)? {
             let (entries_applied, state_snap) = self
-                .sync_conversation_entries_with_state(
-                    session_token,
-                    canonical_dev_id,
-                    signer,
-                    convo,
-                )
+                .read_room_entries_locked(session_token, canonical_dev_id, signer, convo)
                 .await?;
             applied = entries_applied;
             inline_state_opt = state_snap;
@@ -3411,6 +3540,7 @@ impl WasmMlsClient {
         state: &Value,
         owed: &mut Vec<(String, Value)>,
     ) -> Result<u32, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let coords = state.get("coordinates").unwrap_or(&Value::Null);
         let kind = state
             .get("conversationKind")
@@ -4321,6 +4451,7 @@ impl WasmMlsClient {
         raw_item: &Value,
         cid: &str,
     ) -> Result<bool, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let w_env = raw_item
             .get("welcome")
             .filter(|v| v.is_object())
@@ -4742,6 +4873,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
     ) -> Result<u32, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let (recovered, _) = self
             .fulfill_leaf_recovery_with_state(
                 session_token,
@@ -4765,6 +4897,7 @@ impl WasmMlsClient {
         cid: &str,
         recovery_request_id: &str,
     ) -> Result<bool, MLSError> {
+        let _guard = self.room_sync.acquire(cid).await;
         let (recovered, _) = self
             .fulfill_leaf_recovery_with_state(
                 session_token,
@@ -4824,7 +4957,7 @@ impl WasmMlsClient {
                 if hit_stale_join_add && step + 1 < MAX_SEQUENTIAL_JOIN_ADDS {
                     if let Some(convo) = self.require_db_mls()?.backend().get_conversation(cid)? {
                         let (_, refreshed_state) = self
-                            .sync_conversation_entries_with_state(
+                            .read_room_entries_locked(
                                 session_token,
                                 canonical_dev_id,
                                 signer,
@@ -7041,13 +7174,18 @@ impl WasmMlsClient {
         signer: &SignatureKeyPair,
         convo: &ConversationRow,
     ) -> Result<u32, MLSError> {
+        let cid = &convo.conversation_id;
+        let _guard = self.room_sync.acquire(cid).await;
+        let Some(ref convo) = self.require_db_mls()?.backend().get_conversation(cid)? else {
+            return Ok(0);
+        };
         let (applied, _) = self
-            .sync_conversation_entries_with_state(session_token, canonical_dev_id, signer, convo)
+            .read_room_entries_locked(session_token, canonical_dev_id, signer, convo)
             .await?;
         Ok(applied)
     }
 
-    pub(crate) async fn sync_conversation_entries_with_state(
+    async fn read_room_entries_locked(
         &self,
         session_token: &str,
         canonical_dev_id: &str,
@@ -7230,8 +7368,10 @@ impl WasmMlsClient {
 
             let (session_token, canonical_dev_id) = self.require_live_session()?;
             let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+            let guard = self.room_sync.acquire(&cid).await;
             let db = self.require_db_mls()?;
             let Some(convo) = db.backend().get_conversation(&cid)? else {
+                drop(guard);
                 let applied = self.sync_conversation_impl(&cid).await?;
                 return Ok(json!({
                     "eventType": event_type,
@@ -7241,6 +7381,7 @@ impl WasmMlsClient {
                 }));
             };
             if self.is_conversation_closed(&cid)? || self.is_retired(&convo)? {
+                drop(guard);
                 let applied = self.sync_conversation_impl(&cid).await?;
                 return Ok(json!({
                     "eventType": event_type,
@@ -7319,6 +7460,7 @@ impl WasmMlsClient {
                 }
             }
 
+            drop(guard);
             let applied = self.sync_conversation_impl(&cid).await?;
             return Ok(json!({
                 "eventType": event_type,
@@ -7515,14 +7657,15 @@ impl WasmMlsClient {
                     page = &overflow;
                 }
                 if verified_del_watermark > deletions_after {
-                    self.require_db_mls()?.write_tx(|tx| {
-                        tx.put_account_meta(
-                            &deletions_cursor_key,
-                            &verified_del_watermark.to_string(),
-                            now_ms(),
-                        )
+                    deletions_after = self.require_db_mls()?.write_tx(|tx| {
+                        let durable = tx
+                            .get_account_meta(&deletions_cursor_key)?
+                            .and_then(|cursor| cursor.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let next = durable.max(verified_del_watermark);
+                        tx.put_account_meta(&deletions_cursor_key, &next.to_string(), now_ms())?;
+                        Ok(next)
                     })?;
-                    deletions_after = verified_del_watermark;
                 }
             }
             let Some(page_entries) = resp.get("entries").and_then(|v| v.as_array()) else {
@@ -9475,6 +9618,22 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn inventory_refusal_must_match_method_status_and_code() {
+        for (method, status, code, expected) in [
+            ("getConversations", 429, "RateLimited", true),
+            ("getConversations", 403, "RateLimited", false),
+            ("getConversations", 429, "DeviceRevoked", false),
+            ("getEntries", 429, "RateLimited", false),
+        ] {
+            let body = json!({ "error": code });
+            let error = MLSError::Internal(format!(
+                "GET blue.catbird.chat.{method} returned HTTP {status}: {body}"
+            ));
+            assert_eq!(inventory_rate_limited(&error), expected);
+        }
+    }
 
     #[wasm_bindgen_test]
     fn approval_selects_only_the_target_leaf_recovery() {

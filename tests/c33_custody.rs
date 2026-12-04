@@ -130,6 +130,7 @@ export function installDs(respond, accept, receipt, repoOp, didDocs, preparation
       }
       // A device's sync reads exactly what the test serves it.
       case 'blue.catbird.chat.getConversations':
+        if (ds.inventoryLimited) return reply({error:'RateLimited', message:'RateLimited'},429);
         return reply({items: ds.inventory[param('actorDeviceId')] || [], hasMore: false});
       case 'blue.catbird.chat.getPendingWelcomes':
         return reply({items: ds.welcomes[param('actorDeviceId')] || [], hasMore: false});
@@ -190,6 +191,7 @@ export function losePublishResponse() { ds.lose += 1; }
 export function replyToPublish(kind) { ds.reply = kind; }
 export function answerAccept(kind) { ds.accept = kind; }
 export function answerTransition(kind) { ds.transition = kind; }
+export function limitInventory() { ds.inventoryLimited = true; }
 export function answerClose(kind) { ds.close = kind; }
 export function sequencedTransition() { return JSON.stringify(ds.sequenced); }
 export function alsoSelect(did) { ds.also.push(did); }
@@ -219,6 +221,7 @@ extern "C" {
     fn answerAccept(kind: &str);
     fn answerTransition(kind: &str);
     fn answerClose(kind: &str);
+    fn limitInventory();
     fn sequencedTransition() -> String;
     fn alsoSelect(did: &str);
     fn serveInventory(device_id: &str, items: &str);
@@ -2037,6 +2040,51 @@ async fn a_lost_or_forged_close_answer_resolves_by_exact_replay() {
         stored_coords(&bob, cid),
         chat_wire::canonicalize_wire_coordinate(&retired["body"]["retired"], Some(cid)).unwrap()
     );
+}
+
+#[wasm_bindgen_test]
+async fn joined_polls_and_limited_inventory_replay_a_lost_close_once() {
+    for (iter, use_inventory) in [false, true].into_iter().enumerate() {
+        let _restore = install_ds();
+        let (alice, bob) = (
+            did(["retryaliceone", "retryalicetwo"][iter]),
+            did(["retrybobone", "retrybobtwo"][iter]),
+        );
+        let cid = [
+            "00000000-0000-4000-8000-0000000c3327",
+            "00000000-0000-4000-8000-0000000c3328",
+        ][iter];
+        let (client, raws) = published(&alice, &bob, &[cid]).await;
+        serve_openings(&raws, &alice, &bob);
+        sync(&client).await.unwrap();
+        answerClose("lose");
+        client.decline_direct_request(cid.into()).await.unwrap();
+        drop(client);
+        let journal = format!("conversation_close:{cid}");
+        let stored = account_meta(&bob, &journal).unwrap();
+        let client = open(&bob, BOB_DEVICE).await;
+        answerClose("echo");
+        let reads_before = dsCalls("blue.catbird.chat.getEntries");
+        if use_inventory {
+            limitInventory();
+            for _ in 0..2 {
+                let error = sync(&client).await.unwrap_err();
+                assert!(error.contains("<conversation-inventory>"), "{error}");
+            }
+        } else {
+            assert_eq!(client.sync_joined_conversations().await.unwrap(), 1);
+            assert_eq!(client.sync_joined_conversations().await.unwrap(), 0);
+        }
+        assert_eq!(dsCalls("blue.catbird.chat.getEntries"), reads_before);
+        let closes = sent(dsCloses());
+        assert_eq!(closes, vec![format!("{{\"signedRequest\":{stored}}}"); 2]);
+        drop(client);
+        assert_eq!(account_meta(&bob, &journal), None);
+        assert_eq!(
+            account_meta(&bob, &format!("conversation_closed:{cid}")).as_deref(),
+            Some("true")
+        );
+    }
 }
 
 /// Alice's Commit C1 is sequenced but its answer lost. Before any sync she tries another

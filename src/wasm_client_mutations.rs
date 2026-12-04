@@ -3320,6 +3320,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         conversation_id: &str,
     ) -> Result<u32, MLSError> {
+        let _guard = self.room_sync.acquire(conversation_id).await;
         self.fulfill_pending_group_leave_for_conversation_with_state(
             session_token,
             canonical_dev_id,

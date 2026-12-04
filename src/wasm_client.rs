@@ -88,6 +88,26 @@ pub(crate) struct CachedPdsDeviceKeys {
     pub(crate) verified_at_ms: i64,
 }
 
+/// Only rooms currently being read or awaited need a lock. HTTP views of this client share it.
+#[derive(Clone, Default)]
+pub(crate) struct RoomSyncLocks(
+    Rc<RefCell<HashMap<String, std::sync::Weak<futures_util::lock::Mutex<()>>>>>,
+);
+
+impl RoomSyncLocks {
+    pub(crate) fn acquire(&self, cid: &str) -> futures_util::lock::OwnedMutexLockFuture<()> {
+        let mut rooms = self.0.borrow_mut();
+        rooms.retain(|_, lock| lock.strong_count() != 0);
+        let slot = rooms.entry(cid.to_ascii_lowercase()).or_default();
+        let lock = slot.upgrade().unwrap_or_else(|| {
+            let lock = std::sync::Arc::new(futures_util::lock::Mutex::new(()));
+            *slot = std::sync::Arc::downgrade(&lock);
+            lock
+        });
+        lock.lock_owned()
+    }
+}
+
 /// Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
 #[wasm_bindgen]
 pub struct WasmMlsClient {
@@ -103,6 +123,8 @@ pub struct WasmMlsClient {
     pub(crate) db: Option<WasmAccountDb<Rc<SqliteConn>>>,
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
+    pub(crate) room_sync: RoomSyncLocks,
+    pub(crate) archive_flush: Rc<futures_util::lock::Mutex<()>>,
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
@@ -967,6 +989,47 @@ impl WasmMlsClient {
         self.sync_impl().await.map_err(mls_to_js_err)
     }
 
+    /// Preserve a failed sync's inventory outcome for the foreground scheduler. A successful
+    /// account read can be followed by a Welcome, control, archive, or individual room error.
+    #[wasm_bindgen(js_name = syncForPoll)]
+    pub async fn sync_for_poll(&self) -> Result<u32, JsValue> {
+        let inventory_read = std::cell::Cell::new(false);
+        self.sync_tracking_inventory(&inventory_read)
+            .await
+            .map_err(|failure| {
+                let error = js_sys::Error::new(&failure.to_string());
+                let _ = js_sys::Reflect::set(
+                    &error,
+                    &"inventoryRead".into(),
+                    &inventory_read.get().into(),
+                );
+                JsValue::from(error)
+            })
+    }
+
+    /// Poll signed entries for this device’s joined rooms without starting an account inventory.
+    #[wasm_bindgen(js_name = syncJoinedConversations)]
+    pub async fn sync_joined_conversations(&self) -> Result<u32, JsValue> {
+        let Some((token, device)) = self.live_session() else {
+            return Ok(0);
+        };
+        let (signer, _) = self
+            .load_enrolled_signer_and_auth_gen()
+            .map_err(mls_to_js_err)?;
+        let (applied, failures) = self
+            .sync_joined_entries(&token, &device, &signer)
+            .await
+            .map_err(mls_to_js_err)?;
+        if failures.is_empty() {
+            Ok(applied)
+        } else {
+            Err(mls_to_js_err(MLSError::SyncIncomplete {
+                applied,
+                failures,
+            }))
+        }
+    }
+
     /// Fast active-conversation delta sync (`getEntries` + ack for `conversation_id` only),
     /// falling back to full `sync()` only when `conversation_id` is not yet locally imported.
     #[wasm_bindgen(js_name = syncConversation)]
@@ -1566,6 +1629,8 @@ impl WasmMlsClient {
             db: Some(db),
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),

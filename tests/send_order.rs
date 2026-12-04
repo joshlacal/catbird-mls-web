@@ -1917,6 +1917,60 @@ fn pause_archive(did: &str) {
     .unwrap();
 }
 
+#[wasm_bindgen_test]
+async fn an_unpositioned_archive_item_holds_only_its_rooms_acknowledgment() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("unknownseqalice"), did("unknownseqbob"));
+    let affected = "00000000-0000-4000-8000-00000000ae01";
+    let healthy = "00000000-0000-4000-8000-00000000ae02";
+    drop(conversation(&alice, &bob, affected).await);
+    drop(conversation(&alice, &bob, healthy).await);
+    {
+        let db = account_db(&alice);
+        let raw = db
+            .backend()
+            .get_labyrinth_state("status_json")
+            .unwrap()
+            .unwrap();
+        let mut status: Value = serde_json::from_slice(&raw).unwrap();
+        status["backup_enabled"] = json!(true);
+        status["archive_established"] = json!(true);
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status).unwrap(), 0)?;
+            tx.enqueue_labyrinth_item(&catbird_mls::storage::LabyrinthQueueRow {
+                item_id: "00000000-0000-4000-8000-00000000ae03".into(),
+                conversation_id: affected.into(),
+                group_id_hex: "00".into(),
+                seq: 0,
+                payload_bytes: b"{}".to_vec(),
+                created_at_ms: 1,
+            })
+        })
+        .unwrap();
+    }
+    let reader = open(&alice, ALICE_DEVICE).await;
+    reader.sync_joined_conversations().await.unwrap();
+    reader
+        .acknowledge_entries_up_to(affected.into(), 1)
+        .await
+        .unwrap();
+    reader
+        .acknowledge_entries_up_to(healthy.into(), 1)
+        .await
+        .unwrap();
+    assert_eq!(ackedUpTo(affected, ALICE_DEVICE), 0);
+    assert_eq!(ackedUpTo(healthy, ALICE_DEVICE), 1);
+    drop(reader);
+    assert_eq!(
+        account_db(&alice)
+            .backend()
+            .list_labyrinth_queue(Some(affected), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// A batch whose receipts span a sequencer receipt-key rotation verifies each receipt under the
 /// retained method its own `kid` names (G3). Fail-before: the whole batch reused the first
 /// receipt's key, so the `#mls-receipt-2` entry failed and sync stopped there.

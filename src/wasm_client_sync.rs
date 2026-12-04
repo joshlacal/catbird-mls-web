@@ -2935,12 +2935,14 @@ impl WasmMlsClient {
                     &row.payload_bytes,
                 )
                 .ok()
+                .filter(|p| p.conversation_id == cid && p.seq >= 1)
                 .map(|p| p.seq)
-                .filter(|s| *s >= 1)
             };
-            if let Some(s) = candidate {
-                min_seq = Some(min_seq.map_or(s, |cur| cur.min(s)));
-            }
+            // An unpositioned legacy item may be the first entry in this room.
+            let Some(seq) = candidate else {
+                return Ok(Some(1));
+            };
+            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
         }
         Ok(min_seq)
     }

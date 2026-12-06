@@ -684,24 +684,18 @@ impl WebArchiveGateway {
     async fn send_space(
         request: reqwest::RequestBuilder,
     ) -> Result<LabyrinthSpaceResponse, String> {
-        let response = request.send().await.map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        let mut content_type = None;
-        let mut headers = Vec::new();
-        for (name, value) in response.headers() {
-            if let Ok(val_str) = value.to_str() {
-                if name.as_str().eq_ignore_ascii_case("content-type") {
-                    content_type = Some(val_str.to_owned());
-                }
-                headers.push((name.as_str().to_owned(), val_str.to_owned()));
-            }
-        }
-        let body = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let out = crate::wasm_client_sync::send_bounded_http(
+            request,
+            MAX_BODY,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await?;
         Ok(LabyrinthSpaceResponse {
-            status,
-            content_type,
-            headers,
-            body,
+            status: out.status,
+            content_type: out.content_type,
+            headers: out.headers,
+            body: out.body,
         })
     }
 

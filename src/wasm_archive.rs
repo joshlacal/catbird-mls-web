@@ -152,18 +152,17 @@ pub(crate) struct WebArchiveGateway {
 
 impl WebArchiveGateway {
     async fn send(request: reqwest::RequestBuilder) -> Result<GatewayResponse, String> {
-        let response = request.send().await.map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let out = super::wasm_client_sync::send_bounded_http(
+            request,
+            MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await?;
         Ok(GatewayResponse {
-            status,
-            content_type,
-            body,
+            status: out.status,
+            content_type: out.content_type,
+            body: out.body,
         })
     }
 
@@ -210,7 +209,9 @@ impl WebArchiveGateway {
             .resolve_did_document(&self.session_token, did)
             .await
             .map_err(|error| labyrinth::Error::Backend(error.to_string()))?
-            .ok_or_else(|| labyrinth::Error::Malformed("mailboxKeys DID document missing"))?;
+            .ok_or(labyrinth::Error::Malformed(
+                "mailboxKeys DID document missing",
+            ))?;
         let doc = DidDocument::parse_json(did, &doc_bytes)
             .map_err(|_| labyrinth::Error::Malformed("mailboxKeys DID document"))?;
         let atproto_key = doc.atproto_key.as_ref().ok_or(labyrinth::Error::Malformed(
@@ -1147,7 +1148,7 @@ fn hide_deleted_accounts_wasm(
         Some(marker) => m.archived_receipt.as_ref().is_some_and(|r| {
             !marker.covers(
                 i64::try_from(r.signed.payload.seq).unwrap_or(i64::MAX),
-                i64::try_from(r.signed.payload.issued_at_ms).ok(),
+                Some(r.signed.payload.issued_at_ms),
             )
         }),
         None => true,
@@ -2217,21 +2218,16 @@ impl WasmMlsClient {
                     chat_wire::urlencode_form_component(c)
                 ));
             }
-            let resp = self
-                .http
-                .get(&url)
-                .fetch_cache_no_store()
-                .send()
-                .await
-                .map_err(|_| {
-                    MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into())
-                })?;
-            let status = resp.status().as_u16();
-            let bytes = super::wasm_client_sync::bounded_pds_response(
-                resp,
+            let out = super::wasm_client_sync::send_bounded_http(
+                self.http.get(&url).fetch_cache_no_store(),
                 catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES,
+                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
             )
-            .await?;
+            .await
+            .map_err(|_| MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into()))?;
+            let status = out.status;
+            let bytes = out.body;
             if status >= 400 {
                 let err_code = serde_json::from_slice::<Value>(&bytes)
                     .ok()
@@ -2307,15 +2303,18 @@ impl WasmMlsClient {
                 chat_wire::urlencode_form_component(sender_did)
             )
         };
-        let head = self
-            .http
-            .get(repo_url("getLatestCommit"))
-            .fetch_cache_no_store()
-            .send()
-            .await
-            .map_err(|_| unavailable())?;
-        let status = head.status().as_u16();
-        let head = super::wasm_client_sync::bounded_pds_response(head, 64 * 1024).await?;
+        let head_out = super::wasm_client_sync::send_bounded_http(
+            self.http
+                .get(repo_url("getLatestCommit"))
+                .fetch_cache_no_store(),
+            64 * 1024,
+            64 * 1024,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        let status = head_out.status;
+        let head = head_out.body;
         if Self::is_pds_repo_tombstone_response(status, &head) {
             return Ok(true);
         }
@@ -2339,24 +2338,22 @@ impl WasmMlsClient {
             let Some(block) = inventory.next_block() else {
                 break inventory.finish().map_err(|_| unavailable())?;
             };
-            let response = self
-                .http
-                .get(format!(
-                    "{}&cids={}",
-                    repo_url("getBlocks"),
-                    chat_wire::urlencode_form_component(&block)
-                ))
-                .fetch_cache_no_store()
-                .send()
-                .await
-                .map_err(|_| unavailable())?;
-            let status = response.status().as_u16();
-            let limit = if (200..300).contains(&status) {
-                catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES
-            } else {
-                64 * 1024
-            };
-            let bytes = super::wasm_client_sync::bounded_pds_response(response, limit).await?;
+            let block_out = super::wasm_client_sync::send_bounded_http(
+                self.http
+                    .get(format!(
+                        "{}&cids={}",
+                        repo_url("getBlocks"),
+                        chat_wire::urlencode_form_component(&block)
+                    ))
+                    .fetch_cache_no_store(),
+                catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES,
+                64 * 1024,
+                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+            let status = block_out.status;
+            let bytes = block_out.body;
             let unsupported = matches!(status, 404 | 405 | 501)
                 || (status == 400
                     && serde_json::from_slice::<Value>(&bytes)
@@ -2368,21 +2365,18 @@ impl WasmMlsClient {
                             )
                         }));
             if first_block && unsupported {
-                let repo = self
-                    .http
-                    .get(repo_url("getRepo"))
-                    .fetch_cache_no_store()
-                    .send()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if !repo.status().is_success() {
+                let repo_out = super::wasm_client_sync::send_bounded_http(
+                    self.http.get(repo_url("getRepo")).fetch_cache_no_store(),
+                    catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES,
+                    64 * 1024,
+                    crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+                )
+                .await
+                .map_err(|_| unavailable())?;
+                if !(200..300).contains(&repo_out.status) {
                     return Err(unavailable());
                 }
-                let bytes = super::wasm_client_sync::bounded_pds_response(
-                    repo,
-                    catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES,
-                )
-                .await?;
+                let bytes = repo_out.body;
                 break catbird_mls::labyrinth::repo_proof::verify_revocation_inventory(
                     &bytes,
                     sender_did,
@@ -3695,10 +3689,10 @@ impl WasmMlsClient {
                 }
             }
         }
-        // Scan the whole local queue for older opt-outs before selecting a bounded upload batch.
-        // Queue order is creation time, which need not match the sequencer's message order.
-        let rows = db.backend().list_labyrinth_queue(None, usize::MAX)?;
-        if rows.is_empty() {
+        // Page `labyrinth_queue` per conversation (`LIMIT 100` in `seq ASC` order) instead of
+        // loading `usize::MAX` rows into WASM memory at once (`acf_a07ca74f`, `acf_bb2c3500`).
+        let queued_convos = db.backend().list_labyrinth_queue_conversations()?;
+        if queued_convos.is_empty() {
             return Ok(0);
         }
         let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
@@ -3720,7 +3714,7 @@ impl WasmMlsClient {
             Box::new(PdsDirectory::new(repos)),
             Box::new(DsDirectoryStore::new(
                 Arc::new(GatewayXrpcTransport::new(
-                    gateway,
+                    gateway.clone(),
                     signer.clone(),
                     self.account_did.clone(),
                     device_id,
@@ -3729,71 +3723,101 @@ impl WasmMlsClient {
             )),
         );
 
+        let page_limit = crate::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT;
         let mut first_error = None;
         let mut groups: BTreeMap<_, Vec<(String, QueuedLabyrinthArchivePayload)>> = BTreeMap::new();
-        let mut decoded = Vec::new();
-        for row in rows {
-            match serde_json::from_slice::<QueuedLabyrinthArchivePayload>(&row.payload_bytes) {
-                Ok(payload) if payload.conversation_id == row.conversation_id => {
-                    decoded.push((row.item_id, payload))
-                }
-                _ => {
-                    first_error.get_or_insert(MLSError::Internal(format!(
-                        "undecodable Labyrinth archive queue row {}",
-                        row.item_id
-                    )));
-                }
+        let mut selected: Vec<(String, QueuedLabyrinthArchivePayload)> = Vec::new();
+        for cid in queued_convos {
+            if selected.len() >= page_limit {
+                break;
             }
-        }
-        // A malformed row could be an earlier opt-out. Do not publish any selected row until
-        // every queued policy frame can be inspected.
-        if let Some(error) = first_error.take() {
-            return Err(error);
-        }
-        // Queue order is creation time, not sequencer order. Apply every old opt-out before
-        // selecting any row, but let an opt-in wait for the verified entry replay.
-        // Coalesce policy tightening + up to 100-item `should_enqueue` pruning into at most ONE
-        // OPFS `write_tx` (zero `write_tx`s when no queued frame tightens or dequeues).
-        let needs_policy_write = decoded.iter().any(|(_, payload)| {
-            payload.labyrinth_frame_json.contains("noBackup")
-                || payload.labyrinth_frame_json.contains("historyBackupChange")
-        });
-        let selected: Vec<(String, QueuedLabyrinthArchivePayload)> = if !needs_policy_write {
-            let backend = db.backend();
-            let mut candidates = Vec::with_capacity(decoded.len().min(100));
-            let mut to_dequeue = Vec::new();
-            for (item_id, payload) in decoded.into_iter().take(100) {
-                if wasm_archive_policy::should_enqueue(backend, &payload)? {
-                    candidates.push((item_id, payload));
-                } else {
-                    to_dequeue.push(item_id);
+            loop {
+                let rows = db.backend().list_labyrinth_queue(Some(&cid), page_limit)?;
+                if rows.is_empty() {
+                    break;
                 }
-            }
-            if !to_dequeue.is_empty() {
-                db.write_tx(|tx| {
-                    for item_id in &to_dequeue {
-                        tx.dequeue_labyrinth_item(item_id)?;
+                let page_row_count = rows.len();
+                let mut decoded = Vec::with_capacity(page_row_count);
+                let mut corrupt_in_convo = false;
+                for row in rows {
+                    match serde_json::from_slice::<QueuedLabyrinthArchivePayload>(
+                        &row.payload_bytes,
+                    ) {
+                        Ok(payload) if payload.conversation_id == row.conversation_id => {
+                            decoded.push((row.item_id, payload));
+                        }
+                        _ => {
+                            first_error.get_or_insert(MLSError::Internal(format!(
+                                "undecodable Labyrinth archive queue row {}",
+                                row.item_id
+                            )));
+                            corrupt_in_convo = true;
+                            break;
+                        }
                     }
-                    Ok(())
-                })?;
-            }
-            candidates
-        } else {
-            db.write_tx(|tx| {
-                for (_, payload) in &decoded {
-                    wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
                 }
-                let mut allowed_items = Vec::with_capacity(decoded.len().min(100));
-                for (item_id, payload) in decoded.into_iter().take(100) {
-                    if wasm_archive_policy::should_enqueue(tx, &payload)? {
-                        allowed_items.push((item_id, payload));
+                // A malformed row could be an earlier opt-out in `cid`: never publish later frames
+                // in this conversation until every queued policy frame in `cid` decodes cleanly.
+                if corrupt_in_convo {
+                    break;
+                }
+                let remaining_budget = page_limit.saturating_sub(selected.len());
+                let needs_policy_write = decoded.iter().any(|(_, payload)| {
+                    wasm_archive_policy::frame_tightens_policy(&payload.labyrinth_frame_json)
+                });
+                let page_selected: Vec<(String, QueuedLabyrinthArchivePayload)> =
+                    if !needs_policy_write {
+                        let backend = db.backend();
+                        let mut candidates =
+                            Vec::with_capacity(decoded.len().min(remaining_budget));
+                        let mut to_dequeue = Vec::new();
+                        for (item_id, payload) in decoded {
+                            if wasm_archive_policy::should_enqueue(backend, &payload)? {
+                                if candidates.len() < remaining_budget {
+                                    candidates.push((item_id, payload));
+                                }
+                            } else {
+                                to_dequeue.push(item_id);
+                            }
+                        }
+                        if !to_dequeue.is_empty() {
+                            db.write_tx(|tx| {
+                                for item_id in &to_dequeue {
+                                    tx.dequeue_labyrinth_item(item_id)?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        candidates
                     } else {
-                        tx.dequeue_labyrinth_item(&item_id)?;
-                    }
+                        db.write_tx(|tx| {
+                            for (_, payload) in &decoded {
+                                wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
+                            }
+                            let mut allowed_items =
+                                Vec::with_capacity(decoded.len().min(remaining_budget));
+                            for (item_id, payload) in decoded {
+                                if wasm_archive_policy::should_enqueue(tx, &payload)? {
+                                    if allowed_items.len() < remaining_budget {
+                                        allowed_items.push((item_id, payload));
+                                    }
+                                } else {
+                                    tx.dequeue_labyrinth_item(&item_id)?;
+                                }
+                            }
+                            Ok(allowed_items)
+                        })?
+                    };
+                let all_pruned_full_page = page_selected.is_empty() && page_row_count == page_limit;
+                selected.extend(page_selected);
+                if !all_pruned_full_page || selected.len() >= page_limit {
+                    break;
                 }
-                Ok(allowed_items)
-            })?
-        };
+            }
+        }
+        if selected.is_empty() {
+            return first_error.map_or(Ok(0), Err);
+        }
         for (item_id, payload) in selected {
             let space = payload.space_uri.clone().unwrap_or_else(|| {
                 SpaceRef::conversation(
@@ -3820,6 +3844,7 @@ impl WasmMlsClient {
             match self
                 .archive_group(
                     &session_token,
+                    &gateway,
                     &directory,
                     &signer,
                     &space,
@@ -3837,9 +3862,11 @@ impl WasmMlsClient {
         first_error.map_or(Ok(flushed), Err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn archive_group(
         &self,
         session_token: &str,
+        gateway: &Arc<WebArchiveGateway>,
         directory: &CompositeDirectory,
         signer: &Arc<WebArchiveSigner>,
         space: &str,
@@ -3962,7 +3989,8 @@ impl WasmMlsClient {
             }
         };
 
-        let mut prepared_writes: Vec<(&str, Vec<u8>, Value)> = Vec::with_capacity(items.len());
+        let mut prepared_writes: Vec<(&str, &QueuedLabyrinthArchivePayload, Vec<u8>, Value)> =
+            Vec::with_capacity(items.len());
         let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
             // A concurrent sync may have erased this item while recipient keys were fetched.
@@ -3989,7 +4017,7 @@ impl WasmMlsClient {
                 .and_then(|arr| arr.first())
                 .cloned()
                 .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
-            prepared_writes.push((item_id.as_str(), body, write_item));
+            prepared_writes.push((item_id.as_str(), payload, body, write_item));
         }
         if !covered_item_ids.is_empty() {
             db.write_tx(|tx| {
@@ -4004,7 +4032,7 @@ impl WasmMlsClient {
         let mut flushed = 0u32;
         for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
             if chunk.len() > 1 {
-                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, w)| w).collect();
+                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, _, w)| w).collect();
                 let combined_body = serde_json::to_vec(&json!({
                     "space": space,
                     "repo": self.account_did,
@@ -4017,7 +4045,7 @@ impl WasmMlsClient {
                     .await?;
                 if (200..300).contains(&status) {
                     db.write_tx(|tx| {
-                        for (item_id, _, _) in chunk {
+                        for (item_id, _, _, _) in chunk {
                             tx.dequeue_labyrinth_item(item_id)?;
                         }
                         Ok(())
@@ -4026,26 +4054,49 @@ impl WasmMlsClient {
                     continue;
                 }
             }
-            // Single-item path or per-item fallback (e.g. partial 409 RecordAlreadyExists).
+            // Single-item path or per-item fallback. Bare HTTP 409 is NEVER treated as archived
+            // (`acf_d5c49aa0`); only an explicit `RecordAlreadyExists` error triggers an
+            // authenticated Space `getRecord` read-back verifying commitment & MEK payload match.
             let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
             let mut chunk_err = None;
-            for (item_id, single_body, _) in chunk {
+            for (item_id, payload, single_body, write_item) in chunk {
                 let (status, response) = self
                     .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
                     .await?;
-                let exists = status == 409
-                    || (status == 400
-                        && serde_json::from_slice::<Value>(&response)
-                            .is_ok_and(|v| v["error"] == "RecordAlreadyExists"));
-                if !(200..300).contains(&status) && !exists {
-                    chunk_err = Some(MLSError::Internal(format!(
-                        "batch applyWrites returned HTTP {status}: {}",
-                        String::from_utf8_lossy(&response)
-                    )));
-                    break;
+                if (200..300).contains(&status) {
+                    succeeded_ids.push(*item_id);
+                    flushed = flushed.saturating_add(1);
+                    continue;
                 }
-                succeeded_ids.push(*item_id);
-                flushed = flushed.saturating_add(1);
+                if crate::security_policy::is_record_already_exists_response(status, &response) {
+                    let rkey = write_item["rkey"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MLSError::Internal("applyWrites write item missing rkey".into())
+                        })?;
+                    match self
+                        .verify_existing_space_batch_record(
+                            gateway, space, rkey, payload, &mek, signer,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            succeeded_ids.push(*item_id);
+                            flushed = flushed.saturating_add(1);
+                            continue;
+                        }
+                        Err(err) => {
+                            chunk_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                chunk_err = Some(MLSError::Internal(format!(
+                    "batch applyWrites returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&response)
+                )));
+                break;
             }
             if !succeeded_ids.is_empty() {
                 db.write_tx(|tx| {
@@ -4060,6 +4111,105 @@ impl WasmMlsClient {
             }
         }
         Ok(flushed)
+    }
+
+    async fn verify_existing_space_batch_record(
+        &self,
+        gateway: &Arc<WebArchiveGateway>,
+        space: &str,
+        rkey: &str,
+        payload: &QueuedLabyrinthArchivePayload,
+        mek: &Mek,
+        signer: &Arc<WebArchiveSigner>,
+    ) -> Result<(), MLSError> {
+        let enc = chat_wire::urlencode_form_component;
+        gateway.verified_inventories.borrow_mut().remove(space);
+        let path = format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={}&collection={}&rkey={}",
+            enc(space),
+            enc(&self.account_did),
+            enc(nsid::BATCH),
+            enc(rkey),
+        );
+        let resp = gateway
+            .execute_authenticated_space(LabyrinthSpaceRequest {
+                method: "GET".into(),
+                nsid: "com.atproto.space.getRecord".into(),
+                path,
+                headers: Vec::new(),
+                content_type: None,
+                body: None,
+            })
+            .await
+            .map_err(|e| {
+                MLSError::Cryptography(format!(
+                    "RecordAlreadyExists read-back getRecord({space}, {rkey}) failed: {e}"
+                ))
+            })?;
+        if resp.status != 200 {
+            return Err(MLSError::Cryptography(format!(
+                "RecordAlreadyExists read-back getRecord({space}, {rkey}) returned HTTP {}",
+                resp.status
+            )));
+        }
+        let get_json: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MLSError::Cryptography(format!("RecordAlreadyExists getRecord JSON invalid: {e}"))
+        })?;
+        let val = get_json.get("value").cloned().ok_or_else(|| {
+            MLSError::Cryptography("RecordAlreadyExists getRecord missing value".into())
+        })?;
+        let existing_batch: labyrinth::records::Batch =
+            serde_json::from_value(val).map_err(|e| {
+                MLSError::Cryptography(format!("RecordAlreadyExists Batch record malformed: {e}"))
+            })?;
+        let messages = existing_batch.to_messages().map_err(|e| {
+            MLSError::Cryptography(format!("RecordAlreadyExists Batch to_messages failed: {e}"))
+        })?;
+        if existing_batch.thread_id != payload.conversation_id || messages.len() != 1 {
+            return Err(MLSError::Cryptography(
+                "RecordAlreadyExists Space Batch thread_id or message count mismatch".into(),
+            ));
+        }
+        let sealed = &messages[0];
+        if sealed.message_id != payload.message_id || sealed.sender_transport_pub != signer.public {
+            return Err(MLSError::Cryptography(
+                "RecordAlreadyExists Space Batch message_id or sender transport key mismatch"
+                    .into(),
+            ));
+        }
+        let expected_nonce_32: [u8; 32] = STANDARD
+            .decode(payload.frame_nonce_b64.as_deref().ok_or_else(|| {
+                MLSError::Cryptography("archive payload missing frame nonce".into())
+            })?)
+            .map_err(|e| MLSError::Cryptography(format!("archive frame nonce: {e}")))?
+            .try_into()
+            .map_err(|_| MLSError::Cryptography("archive frame nonce must be 32 bytes".into()))?;
+        let stored_receipt: chat_wire::StoredArchivedReceipt =
+            serde_json::from_str(payload.sequencer_receipt_json.as_deref().ok_or_else(|| {
+                MLSError::Cryptography("archive payload missing verified I13 receipt".into())
+            })?)
+            .map_err(|e| MLSError::Cryptography(format!("archive I13 receipt: {e}")))?;
+        let expected_archived = stored_receipt.to_labyrinth_archived()?;
+        if sealed.sequencer_receipt.as_ref() != Some(&expected_archived) {
+            return Err(MLSError::Cryptography(
+                "RecordAlreadyExists Space Batch sequencerReceipt/commitment mismatch".into(),
+            ));
+        }
+        let (opened_nonce, opened_frame) =
+            labyrinth::message::open_sender_committed(sealed, &payload.conversation_id, mek)
+                .map_err(|e| {
+                    MLSError::Cryptography(format!(
+                        "RecordAlreadyExists Space Batch failed MEK/signature verification: {e}"
+                    ))
+                })?;
+        if opened_nonce != expected_nonce_32
+            || opened_frame.as_slice() != payload.labyrinth_frame_json.as_bytes()
+        {
+            return Err(MLSError::Cryptography(
+                "RecordAlreadyExists Space Batch frame commitment plaintext mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// This client's account, endpoints, HTTP client, and shared protected database.
@@ -4089,6 +4239,7 @@ impl WasmMlsClient {
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
             local_state_was_reset: self.local_state_was_reset,
+            pending_erasure_db_path: None,
         }
     }
 }

@@ -611,22 +611,22 @@ impl WasmAuthClient {
             did_list.join(",")
         );
         let client = reqwest::Client::new();
-        let resp = client
-            .get(&url)
-            .bearer_auth(&jwt)
-            .send()
-            .await
-            .map_err(|e| JsValue::from_str(&format!("check_opt_in_status failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+        let out = crate::wasm_client_sync::send_bounded_http(
+            client.get(&url).bearer_auth(&jwt),
+            crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| JsValue::from_str(&format!("check_opt_in_status failed: {e}")))?;
+        if !(200..300).contains(&out.status) {
+            let body = String::from_utf8_lossy(&out.body);
             return Err(JsValue::from_str(&format!(
-                "check_opt_in_status failed ({status}): {body}"
+                "check_opt_in_status failed ({}): {body}",
+                out.status
             )));
         }
-        let output: serde_json::Value = resp
-            .json()
-            .await
+        let output: serde_json::Value = serde_json::from_slice(&out.body)
             .map_err(|e| JsValue::from_str(&format!("check_opt_in_status parse failed: {e}")))?;
         let mut results = Vec::new();
         if let Some(devices) = output["devices"].as_array() {

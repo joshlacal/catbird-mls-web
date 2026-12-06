@@ -20,7 +20,6 @@ use catbird_mls::client::{
     EnrollmentReceipt, LabyrinthBackupStatus, SpacesEligibilityInput,
     UploadedConversationAttachment,
 };
-use catbird_mls::groups::lifecycle::MemberRole;
 use catbird_mls::requests::c33::{
     validate_direct_request_key_package_lifetime, DIRECT_REQUEST_KP_MIN_LIFETIME_SECS,
     RECOVERY_KP_MAX_LIFETIME_SECS,
@@ -134,6 +133,7 @@ pub struct WasmMlsClient {
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
     pub(crate) local_state_was_reset: bool,
+    pub(crate) pending_erasure_db_path: Option<String>,
 }
 
 #[wasm_bindgen]
@@ -176,14 +176,22 @@ impl WasmMlsClient {
         SqliteConn::initialize_opfs().await.map_err(|e| {
             JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
         })?;
-        Self::open(
+        let client = Self::open(
             account_did,
             device_id,
             home_ds_did,
             home_ds_endpoint,
             pds_endpoint,
             db_key_hex,
-        )
+        )?;
+        client.ensure_legacy_credential_idb_purged_once().await;
+        Ok(client)
+    }
+
+    /// Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores (`acf_0664d674`).
+    #[wasm_bindgen(js_name = purgeLegacyCredentialDatabases)]
+    pub async fn purge_legacy_credential_databases(prefix: Option<String>) {
+        purge_legacy_credential_idb_best_effort(prefix.as_deref()).await;
     }
 
     /// Delete the closed per-account OPFS database (`catbird-mls/<did_hash>.db`) so the host app
@@ -228,9 +236,34 @@ impl WasmMlsClient {
         self.last_read_states.borrow_mut().clear();
         if let Some(db) = self.db.take() {
             let db_path = db.backend().db_path().to_owned();
-            let _ = db.write_tx(|tx| tx.wipe_all_tables());
+            // `SqliteConn::wipe_all_tables` opens its own `BEGIN IMMEDIATE` transaction; calling it
+            // inside `db.write_tx` previously caused a nested-transaction failure that `let _ =`
+            // silently swallowed (`acf_f2dac9ee`).
+            let wipe_res = db.backend().wipe_all_tables();
             drop(db);
-            let _ = SqliteConn::delete_opfs_database(&db_path);
+            let delete_res = SqliteConn::delete_opfs_database(&db_path);
+            let mut failures = Vec::new();
+            if let Err(err) = wipe_res {
+                failures.push(format!("wipe_all_tables: {err}"));
+            }
+            if let Err(err) = delete_res {
+                failures.push(format!("delete_opfs_database: {err}"));
+            }
+            if !failures.is_empty() {
+                self.pending_erasure_db_path = Some(db_path);
+                return Err(MLSError::InvalidState(format!(
+                    "LocalErasureIncomplete: {}",
+                    failures.join("; ")
+                )));
+            }
+            self.pending_erasure_db_path = None;
+        } else if let Some(db_path) = self.pending_erasure_db_path.clone() {
+            SqliteConn::delete_opfs_database(&db_path).map_err(|err| {
+                MLSError::InvalidState(format!(
+                    "LocalErasureIncomplete: delete_opfs_database: {err}"
+                ))
+            })?;
+            self.pending_erasure_db_path = None;
         }
         Ok(())
     }
@@ -593,9 +626,11 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = retireCurrentDevice)]
     pub async fn retire_current_device(&mut self) -> Result<(), JsValue> {
-        self.retire_current_device_pre_wipe()
-            .await
-            .map_err(mls_to_js_err)?;
+        if self.db.is_some() {
+            self.retire_current_device_pre_wipe()
+                .await
+                .map_err(mls_to_js_err)?;
+        }
         self.wipe_and_close_local_storage().map_err(mls_to_js_err)
     }
 
@@ -603,9 +638,11 @@ impl WasmMlsClient {
     /// `mls-ds` `deleteAccountData`, and owned conversation Space records BEFORE wiping local OPFS.
     #[wasm_bindgen(js_name = deleteAccountData)]
     pub async fn delete_account_data(&mut self) -> Result<(), JsValue> {
-        self.delete_account_data_remote_impl()
-            .await
-            .map_err(mls_to_js_err)?;
+        if self.db.is_some() {
+            self.delete_account_data_remote_impl()
+                .await
+                .map_err(mls_to_js_err)?;
+        }
         self.wipe_and_close_local_storage().map_err(mls_to_js_err)
     }
 
@@ -931,20 +968,17 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
-    /// Enforce `D3` (`M-F01`) admin-only member removal and dispatch `#commitTransitionBody` on live sessions.
+    /// Enforce `D3` (`M-F01`) admin-only member removal derived strictly from the stored verified
+    /// roster (`acf_5ce94929`; `_is_admin` is retained at the WASM boundary for ABI compatibility
+    /// and ignored so JS callers cannot spoof admin privileges).
     #[wasm_bindgen(js_name = removeGroupMember)]
     pub async fn remove_group_member(
         &self,
-        is_admin: bool,
+        _is_admin: bool,
         conversation_id: String,
         target_did: String,
     ) -> Result<(), JsValue> {
-        let role = if is_admin {
-            MemberRole::Admin
-        } else {
-            MemberRole::Member
-        };
-        self.remove_group_member_impl(role, &conversation_id, &target_did)
+        self.remove_group_member_impl(&conversation_id, &target_did)
             .await
             .map_err(mls_to_js_err)
     }
@@ -1638,6 +1672,7 @@ impl WasmMlsClient {
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             local_state_was_reset,
+            pending_erasure_db_path: None,
         })
     }
 
@@ -1654,7 +1689,7 @@ impl WasmMlsClient {
         SqliteConn::initialize_opfs().await.map_err(|e| {
             JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
         })?;
-        Self::open_with_db_path(
+        let client = Self::open_with_db_path(
             account_did,
             device_id,
             home_ds_did,
@@ -1662,7 +1697,99 @@ impl WasmMlsClient {
             pds_endpoint,
             db_key_hex,
             db_path,
-        )
+        )?;
+        client.ensure_legacy_credential_idb_purged_once().await;
+        Ok(client)
+    }
+
+    pub(crate) async fn ensure_legacy_credential_idb_purged_once(&self) {
+        const PURGED_KEY: &str = "legacy_idb_credentials_purged_v1";
+        let already = self
+            .db
+            .as_ref()
+            .and_then(|db| db.backend().get_account_meta(PURGED_KEY).ok().flatten());
+        if already.as_deref() == Some("true") {
+            return;
+        }
+        purge_legacy_credential_idb_best_effort(None).await;
+        if let Some(db) = self.db.as_ref() {
+            let ts = now_ms();
+            let _ = db.write_tx(|tx| tx.put_account_meta(PURGED_KEY, "true", ts));
+        }
+    }
+}
+
+pub(crate) async fn purge_legacy_credential_idb_best_effort(extra_prefix: Option<&str>) {
+    let global = js_sys::global();
+    let Ok(idb_val) = js_sys::Reflect::get(&global, &JsValue::from_str("indexedDB")) else {
+        return;
+    };
+    if idb_val.is_null() || idb_val.is_undefined() {
+        return;
+    }
+    let Ok(factory) = idb_val.dyn_into::<web_sys::IdbFactory>() else {
+        return;
+    };
+    let mut names = BTreeSet::from([
+        "catbird-mls-credentials".to_string(),
+        "catbird_mls-credentials".to_string(),
+    ]);
+    if let Some(prefix) = extra_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        names.insert(format!("{prefix}-credentials"));
+    }
+    for name in names {
+        let Ok(req) = factory.delete_database(&name) else {
+            continue;
+        };
+        let mut on_success_slot = None;
+        let mut on_error_slot = None;
+        let mut on_blocked_slot = None;
+        let mut timer_id = JsValue::UNDEFINED;
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let r1 = resolve.clone();
+            let r2 = resolve.clone();
+            let r3 = resolve.clone();
+            let on_success = Closure::once(move |_: web_sys::Event| {
+                let _ = r1.call0(&JsValue::NULL);
+            });
+            let on_error = Closure::once(move |_: web_sys::Event| {
+                let _ = r2.call0(&JsValue::NULL);
+            });
+            let on_blocked = Closure::once(move |_: web_sys::Event| {
+                let _ = r3.call0(&JsValue::NULL);
+            });
+            req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+            req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            req.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
+            on_success_slot = Some(on_success);
+            on_error_slot = Some(on_error);
+            on_blocked_slot = Some(on_blocked);
+            if let Ok(set_timeout) =
+                js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                if let Ok(id) =
+                    set_timeout.call2(&JsValue::NULL, &resolve, &JsValue::from_f64(250.0))
+                {
+                    timer_id = id;
+                }
+            } else {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        if !timer_id.is_undefined() {
+            if let Ok(clear_timeout) =
+                js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                let _ = clear_timeout.call1(&JsValue::NULL, &timer_id);
+            }
+        }
+        req.set_onsuccess(None);
+        req.set_onerror(None);
+        req.set_onblocked(None);
+        drop((on_success_slot, on_error_slot, on_blocked_slot));
     }
 }
 

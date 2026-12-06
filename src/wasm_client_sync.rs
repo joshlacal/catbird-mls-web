@@ -426,12 +426,33 @@ fn binds_only(body: &Value, cid: &str) -> bool {
         })
 }
 
-fn inventory_retry_deadline(backend: &impl WasmSqlBackend, key: &str) -> Result<i64, MLSError> {
-    Ok(backend
+fn inventory_retry_deadline(
+    backend: &impl WasmSqlBackend,
+    key: &str,
+    now: i64,
+) -> Result<(i64, bool), MLSError> {
+    let raw = backend
         .get_account_meta(key)?
         .map(|value| value.parse::<i64>().map_err(|_| MLSError::StorageError))
         .transpose()?
-        .unwrap_or(0))
+        .unwrap_or(0);
+    Ok(crate::security_policy::clamp_stored_retry_deadline_ms(
+        now, raw,
+    ))
+}
+
+fn map_commit_auth_err(err: crate::security_policy::CommitAuthError) -> MLSError {
+    match err {
+        crate::security_policy::CommitAuthError::RosterUnverified { conversation_id } => {
+            MLSError::RosterUnverified { conversation_id }
+        }
+        crate::security_policy::CommitAuthError::InsufficientPermissions(msg) => {
+            MLSError::insufficient_permissions(msg)
+        }
+        crate::security_policy::CommitAuthError::Rejected(msg) => {
+            MLSError::Cryptography(format!("Commit entry: {msg}"))
+        }
+    }
 }
 
 /// Permission failures, malformed errors and throttles from other methods must stop the pass.
@@ -722,6 +743,173 @@ pub(crate) fn apply_verified_roster_effects(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum BoundedHttpError {
+    Transport(String),
+    Timeout(u64),
+    BodyTooLarge { limit: usize },
+}
+
+impl std::fmt::Display for BoundedHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(msg) => f.write_str(msg),
+            Self::Timeout(ms) => write!(f, "HTTP request timed out after {ms}ms"),
+            Self::BodyTooLarge { limit } => {
+                write!(f, "HTTP response exceeded {limit}-byte streaming ceiling")
+            }
+        }
+    }
+}
+
+pub(crate) struct BoundedHttpOutput {
+    pub(crate) status: u16,
+    pub(crate) final_url: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// Race an async browser HTTP future against a worker/window `setTimeout` deadline (`acf_102dce9c`).
+/// Dropping the losing HTTP future drops `reqwest`'s WASM `AbortGuard` (`AbortController.abort()`)
+/// and cancels the `ReadableStreamDefaultReader`; dropping `TimerGuard` calls `clearTimeout`.
+pub(crate) async fn race_with_timeout<T>(
+    fut: impl std::future::Future<Output = Result<T, BoundedHttpError>>,
+    timeout_ms: u64,
+) -> Result<T, BoundedHttpError> {
+    use futures_util::future::{select, Either};
+    use wasm_bindgen::JsCast as _;
+
+    struct TimerGuard {
+        id: wasm_bindgen::JsValue,
+        _cb: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    }
+    impl Drop for TimerGuard {
+        fn drop(&mut self) {
+            if !self.id.is_undefined() {
+                if let Ok(clear_fn) = js_sys::Reflect::get(
+                    &js_sys::global(),
+                    &wasm_bindgen::JsValue::from_str("clearTimeout"),
+                )
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    let _ = clear_fn.call1(&wasm_bindgen::JsValue::NULL, &self.id);
+                }
+            }
+        }
+    }
+
+    let mut guard = TimerGuard {
+        id: wasm_bindgen::JsValue::UNDEFINED,
+        _cb: None,
+    };
+    let mut has_timer = false;
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Ok(set_fn) = js_sys::Reflect::get(
+            &js_sys::global(),
+            &wasm_bindgen::JsValue::from_str("setTimeout"),
+        )
+        .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let r = resolve.clone();
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                let _ = r.call0(&wasm_bindgen::JsValue::NULL);
+            });
+            if let Ok(id) = set_fn.call2(
+                &wasm_bindgen::JsValue::NULL,
+                cb.as_ref().unchecked_ref(),
+                &wasm_bindgen::JsValue::from_f64(timeout_ms as f64),
+            ) {
+                guard.id = id;
+                guard._cb = Some(cb);
+                has_timer = true;
+            }
+        }
+    });
+    if !has_timer {
+        return fut.await;
+    }
+    let timeout_fut = wasm_bindgen_futures::JsFuture::from(promise);
+    match select(std::pin::pin!(fut), std::pin::pin!(timeout_fut)).await {
+        Either::Left((res, _)) => res,
+        Either::Right((_elapsed, _dropped_http_fut)) => Err(BoundedHttpError::Timeout(timeout_ms)),
+    }
+}
+
+pub(crate) async fn send_bounded_http_typed(
+    request: reqwest::RequestBuilder,
+    max_2xx_bytes: usize,
+    max_err_bytes: usize,
+    timeout_ms: u64,
+) -> Result<BoundedHttpOutput, BoundedHttpError> {
+    use futures_util::StreamExt;
+
+    let req = request.timeout(std::time::Duration::from_millis(timeout_ms));
+    race_with_timeout(
+        async move {
+            let response = req
+                .send()
+                .await
+                .map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
+            let status = response.status().as_u16();
+            let final_url = response.url().as_str().to_owned();
+            let mut content_type = None;
+            let mut headers = Vec::new();
+            for (name, value) in response.headers() {
+                if let Ok(val_str) = value.to_str() {
+                    if name.as_str().eq_ignore_ascii_case("content-type") {
+                        content_type = Some(val_str.to_owned());
+                    }
+                    headers.push((name.as_str().to_owned(), val_str.to_owned()));
+                }
+            }
+            let is_2xx = (200..300).contains(&status);
+            let limit = if is_2xx { max_2xx_bytes } else { max_err_bytes };
+            if is_2xx
+                && response
+                    .content_length()
+                    .is_some_and(|len| len > limit as u64)
+            {
+                return Err(BoundedHttpError::BodyTooLarge { limit });
+            }
+            let mut stream = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
+                if chunk.len() > limit.saturating_sub(bytes.len()) {
+                    if is_2xx {
+                        return Err(BoundedHttpError::BodyTooLarge { limit });
+                    }
+                    let take = limit.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..take]);
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(BoundedHttpOutput {
+                status,
+                final_url,
+                content_type,
+                headers,
+                body: bytes,
+            })
+        },
+        timeout_ms,
+    )
+    .await
+}
+
+pub(crate) async fn send_bounded_http(
+    request: reqwest::RequestBuilder,
+    max_2xx_bytes: usize,
+    max_err_bytes: usize,
+    timeout_ms: u64,
+) -> Result<BoundedHttpOutput, String> {
+    send_bounded_http_typed(request, max_2xx_bytes, max_err_bytes, timeout_ms)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn bounded_pds_response(
     response: reqwest::Response,
     limit: usize,
@@ -791,6 +979,7 @@ pub(crate) fn advance_wasm_counter_epoch(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_wasm_peer_send_counter(
     tx: &(impl WasmSqlBackend + ?Sized),
     cid: &str,
@@ -976,55 +1165,55 @@ impl WasmMlsClient {
     }
 
     /// Mint a fresh DS service-auth token, returning `(jwt, was_real_service_token)`.
+    /// Fails closed (`acf_95965bf9`): never falls back to forwarding `session_token`, binds `aud`
+    /// to `<home_ds_did>#catbird_mls`, and bounds the PDS response to `<= 16 KiB`.
     async fn mint_fresh_ds_auth_token(
         &self,
         session_token: &str,
         nsid: &str,
     ) -> Result<(String, bool), MLSError> {
-        let aud_clean = self
-            .home_ds_did
-            .split('#')
-            .next()
-            .unwrap_or(&self.home_ds_did);
+        let audience = crate::security_policy::format_ds_service_auth_audience(&self.home_ds_did)
+            .map_err(MLSError::invalid_input)?;
         // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
         // the `Ref` alive across the awaits below, so a concurrent
         // `bindPetrelAuth` would panic with "already borrowed".
         let petrel_auth = self.petrel_auth.borrow().clone();
         if let Some(auth) = petrel_auth {
-            let audience = format!("{aud_clean}#{}", crate::wasm_auth::DELIVERY_SERVICE_ID);
             let tok = auth
                 .service_token(&self.account_did, &audience, nsid)
                 .await
                 .map_err(MLSError::Internal)?;
+            if tok.trim().is_empty() {
+                return Err(MLSError::Internal(
+                    "Petrel service_token returned an empty token".into(),
+                ));
+            }
             return Ok((tok, true));
         }
         let url = format!(
             "{}/xrpc/com.atproto.server.getServiceAuth?aud={}&lxm={}",
             self.pds_base(),
-            chat_wire::urlencode_form_component(aud_clean),
+            chat_wire::urlencode_form_component(&audience),
             chat_wire::urlencode_form_component(nsid),
         );
-        if let Ok(resp) = self
-            .http
-            .get(&url)
-            .bearer_auth(session_token)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(tok) = val.get("token").and_then(|v| v.as_str()) {
-                            if !tok.trim().is_empty() {
-                                return Ok((tok.to_string(), true));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok((session_token.to_string(), false))
+        let out = send_bounded_http(
+            self.http
+                .get(&url)
+                .bearer_auth(session_token)
+                .header("Accept", "application/json"),
+            crate::security_policy::MAX_SERVICE_AUTH_RESPONSE_BYTES,
+            crate::security_policy::MAX_SERVICE_AUTH_RESPONSE_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("getServiceAuth({nsid}) failed: {e}")))?;
+        let tok = crate::security_policy::parse_service_auth_response(
+            out.status,
+            &out.body,
+            session_token,
+        )
+        .map_err(|e| MLSError::Internal(format!("getServiceAuth({nsid}): {e}")))?;
+        Ok((tok, true))
     }
 
     /// Pre-warm a 1-slot single-use (`<40s` max age, never reused) `sendMessage` service-auth
@@ -1108,21 +1297,20 @@ impl WasmMlsClient {
     ) -> Result<Vec<u8>, MLSError> {
         let jwt = self.mint_ds_auth_token(session_token, nsid).await?;
         let url = format!("{}/xrpc/{nsid}", self.ds_base());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&jwt)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read {nsid} body: {e}")))?
-            .to_vec();
+        let out = send_bounded_http(
+            self.http
+                .post(&url)
+                .bearer_auth(&jwt)
+                .header("Content-Type", "application/json")
+                .body(body),
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
+        let status = out.status;
+        let bytes = out.body;
         if !(200..300).contains(&status) {
             return Err(MLSError::Internal(format!(
                 "POST {nsid} returned HTTP {status}: {}",
@@ -1283,7 +1471,13 @@ impl WasmMlsClient {
             )
         });
         if let Some(key) = &inventory_key {
-            if now_ms() < inventory_retry_deadline(self.require_db_mls()?.backend(), key)? {
+            let now = now_ms();
+            let db = self.require_db_mls()?;
+            let (deadline, needs_rewrite) = inventory_retry_deadline(db.backend(), key, now)?;
+            if needs_rewrite {
+                db.write_tx(|tx| tx.put_account_meta(key, &deadline.to_string(), now))?;
+            }
+            if now < deadline {
                 return Err(MLSError::Internal(format!(
                     r#"GET {nsid} returned HTTP 429: {{"error":"RateLimited","message":"RateLimited"}}"#
                 )));
@@ -1308,37 +1502,39 @@ impl WasmMlsClient {
         for h in &headers {
             req = req.header(&h.name, &h.value);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("GET {nsid} failed: {e}")))?;
-        let status = resp.status().as_u16();
+        let out = send_bounded_http(
+            req,
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("GET {nsid} failed: {e}")))?;
+        let status = out.status;
         // Only this signed account inventory read uses the service's discovery quota.
+        // Clamp `Retry-After` to `<= 900s` on both write and read (`acf_cb71d30e`).
         let retry_after = if inventory_key.is_some() && status == 429 {
-            resp.headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|seconds| *seconds > 0)
+            let header_val = out
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, val)| val.as_str());
+            crate::security_policy::parse_clamped_retry_after_secs(header_val)
         } else {
             None
         };
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read {nsid} body: {e}")))?
-            .to_vec();
+        let bytes = out.body;
         if !(200..300).contains(&status) {
             if let (Some(key), Some(seconds)) = (inventory_key, retry_after) {
                 if serde_json::from_slice::<Value>(&bytes)
                     .is_ok_and(|body| body["error"] == "RateLimited")
                 {
-                    let delay_ms = i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
                     let now = now_ms();
-                    let deadline = now.saturating_add(delay_ms);
+                    let deadline =
+                        crate::security_policy::compute_clamped_retry_deadline_ms(now, seconds);
                     self.require_db_mls()?.write_tx(|tx| {
-                        if deadline > inventory_retry_deadline(tx, &key)? {
+                        let (existing, rewrite) = inventory_retry_deadline(tx, &key, now)?;
+                        if rewrite || deadline > existing {
                             tx.put_account_meta(&key, &deadline.to_string(), now)?;
                         }
                         Ok(())
@@ -1387,22 +1583,19 @@ impl WasmMlsClient {
             return Ok((resp.status().as_u16(), resp.into_body().to_vec()));
         }
         let url = format!("{}{path}", self.pds_base());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(session_token)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("POST {path} failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read {path} body: {e}")))?
-            .to_vec();
-        Ok((status, bytes))
+        let out = send_bounded_http(
+            self.http
+                .post(&url)
+                .bearer_auth(session_token)
+                .header("Content-Type", "application/json")
+                .body(body),
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("POST {path} failed: {e}")))?;
+        Ok((out.status, out.body))
     }
 
     pub(crate) async fn pds_get(
@@ -1437,25 +1630,15 @@ impl WasmMlsClient {
             return Ok((status, content_type, resp.into_body().to_vec()));
         }
         let url = format!("{}{path}", self.pds_base());
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(session_token)
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read {path} body: {e}")))?
-            .to_vec();
-        Ok((status, content_type, bytes))
+        let out = send_bounded_http(
+            self.http.get(&url).bearer_auth(session_token),
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+        Ok((out.status, out.content_type, out.body))
     }
 
     pub(crate) async fn resolve_did_document(
@@ -1466,108 +1649,94 @@ impl WasmMlsClient {
         let clean_did = catbird_mls::client::did_url::bare_did(did);
         let url = catbird_mls::client::did_url::did_document_url(clean_did)
             .map_err(MLSError::invalid_input)?;
-        let failure = match self.http.get(&url).send().await {
-            Ok(resp) if resp.url().as_str() != url => {
+        let failure = match send_bounded_http_typed(
+            self.http.get(&url),
+            MAX_DID_DOCUMENT_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        {
+            Err(BoundedHttpError::BodyTooLarge { .. }) => {
+                return Err(MLSError::Cryptography(format!(
+                    "DID document for `{clean_did}` exceeds {MAX_DID_DOCUMENT_BYTES} bytes"
+                )));
+            }
+            Ok(out) if out.final_url != url => {
                 return Err(MLSError::Cryptography(format!(
                     "DID document fetch for `{clean_did}` was redirected; redirects are refused"
                 )));
             }
-            Ok(resp) if resp.status().as_u16() == 200 => {
-                if resp
-                    .content_length()
-                    .is_some_and(|size| size > MAX_DID_DOCUMENT_BYTES as u64)
-                {
+            Ok(out) if out.status == 200 => {
+                let body = out.body;
+                if body.len() > MAX_DID_DOCUMENT_BYTES {
                     return Err(MLSError::Cryptography(format!(
                         "DID document for `{clean_did}` exceeds {MAX_DID_DOCUMENT_BYTES} bytes"
                     )));
                 }
-                match resp.bytes().await {
-                    Err(error) => MLSError::Internal(format!(
-                        "read DID document body for `{clean_did}`: {error}"
-                    )),
-                    Ok(body) => {
-                        if body.len() > MAX_DID_DOCUMENT_BYTES {
-                            return Err(MLSError::Cryptography(format!(
-                                "DID document for `{clean_did}` exceeds {MAX_DID_DOCUMENT_BYTES} bytes"
-                            )));
-                        }
-                        let doc_bytes = chat_wire::extract_did_doc_from_resolve_response(&body)?;
-                        let doc: Value = serde_json::from_slice(&doc_bytes).map_err(|e| {
-                            MLSError::Cryptography(format!(
-                                "invalid DID document JSON for `{clean_did}`: {e}"
-                            ))
-                        })?;
-                        if doc.get("id").and_then(Value::as_str) != Some(clean_did) {
-                            return Err(MLSError::Cryptography(format!(
-                                "resolved DID document id {:?} does not match expected `{clean_did}`",
-                                doc.get("id")
-                            )));
-                        }
-                        let doc_text = std::str::from_utf8(&doc_bytes).map_err(|_| {
-                            MLSError::Cryptography("DID document is not UTF-8".into())
-                        })?;
-                        let current_atproto_key = atproto_key_multibase(&doc, clean_did);
-                        let now = now_ms();
-                        let db = self.require_db_mls()?;
-                        let backend = db.backend();
-                        let cache_fresh_and_unchanged = backend
-                            .get_account_meta(&did_doc_cache_key(clean_did))?
-                            .as_deref()
-                            == Some(doc_text)
-                            && backend
-                                .get_account_meta(&did_doc_meta_key(clean_did))?
-                                .and_then(|raw| {
-                                    serde_json::from_str::<WasmDidDocCacheMeta>(&raw).ok()
-                                })
-                                .is_some_and(|m| {
-                                    m.source == DID_DOC_CACHE_SOURCE
-                                        && m.atproto_key == current_atproto_key
-                                        && (0..60_000)
-                                            .contains(&now.saturating_sub(m.fetched_at_ms))
-                                });
-                        if !cache_fresh_and_unchanged {
-                            let meta = WasmDidDocCacheMeta {
-                                source: DID_DOC_CACHE_SOURCE.to_owned(),
-                                fetched_at_ms: now,
-                                atproto_key: current_atproto_key.clone(),
-                            };
-                            let meta_json = serde_json::to_string(&meta).map_err(|e| {
-                                MLSError::Internal(format!(
-                                    "serialize DID document cache meta: {e}"
-                                ))
-                            })?;
-                            db.write_tx(|tx| {
-                                let previous = tx
-                                    .get_account_meta(&did_doc_meta_key(clean_did))?
-                                    .and_then(|raw| {
-                                        serde_json::from_str::<WasmDidDocCacheMeta>(&raw).ok()
-                                    })
-                                    .filter(|meta| meta.source == DID_DOC_CACHE_SOURCE)
-                                    .and_then(|meta| meta.atproto_key);
-                                if previous.is_some() && previous != current_atproto_key {
-                                    tx.put_account_meta(
-                                        &did_identity_changed_key(clean_did),
-                                        "1",
-                                        now,
-                                    )?;
-                                }
-                                tx.put_account_meta(&did_doc_cache_key(clean_did), doc_text, now)?;
-                                tx.put_account_meta(&did_doc_meta_key(clean_did), &meta_json, now)
-                            })?;
-                        }
-                        return Ok(Some(doc_bytes));
-                    }
+                let doc_bytes = chat_wire::extract_did_doc_from_resolve_response(&body)?;
+                let doc: Value = serde_json::from_slice(&doc_bytes).map_err(|e| {
+                    MLSError::Cryptography(format!(
+                        "invalid DID document JSON for `{clean_did}`: {e}"
+                    ))
+                })?;
+                if doc.get("id").and_then(Value::as_str) != Some(clean_did) {
+                    return Err(MLSError::Cryptography(format!(
+                        "resolved DID document id {:?} does not match expected `{clean_did}`",
+                        doc.get("id")
+                    )));
                 }
+                let doc_text = std::str::from_utf8(&doc_bytes)
+                    .map_err(|_| MLSError::Cryptography("DID document is not UTF-8".into()))?;
+                let current_atproto_key = atproto_key_multibase(&doc, clean_did);
+                let now = now_ms();
+                let db = self.require_db_mls()?;
+                let backend = db.backend();
+                let cache_fresh_and_unchanged = backend
+                    .get_account_meta(&did_doc_cache_key(clean_did))?
+                    .as_deref()
+                    == Some(doc_text)
+                    && backend
+                        .get_account_meta(&did_doc_meta_key(clean_did))?
+                        .and_then(|raw| serde_json::from_str::<WasmDidDocCacheMeta>(&raw).ok())
+                        .is_some_and(|m| {
+                            m.source == DID_DOC_CACHE_SOURCE
+                                && m.atproto_key == current_atproto_key
+                                && (0..60_000).contains(&now.saturating_sub(m.fetched_at_ms))
+                        });
+                if !cache_fresh_and_unchanged {
+                    let meta = WasmDidDocCacheMeta {
+                        source: DID_DOC_CACHE_SOURCE.to_owned(),
+                        fetched_at_ms: now,
+                        atproto_key: current_atproto_key.clone(),
+                    };
+                    let meta_json = serde_json::to_string(&meta).map_err(|e| {
+                        MLSError::Internal(format!("serialize DID document cache meta: {e}"))
+                    })?;
+                    db.write_tx(|tx| {
+                        let previous = tx
+                            .get_account_meta(&did_doc_meta_key(clean_did))?
+                            .and_then(|raw| serde_json::from_str::<WasmDidDocCacheMeta>(&raw).ok())
+                            .filter(|meta| meta.source == DID_DOC_CACHE_SOURCE)
+                            .and_then(|meta| meta.atproto_key);
+                        if previous.is_some() && previous != current_atproto_key {
+                            tx.put_account_meta(&did_identity_changed_key(clean_did), "1", now)?;
+                        }
+                        tx.put_account_meta(&did_doc_cache_key(clean_did), doc_text, now)?;
+                        tx.put_account_meta(&did_doc_meta_key(clean_did), &meta_json, now)
+                    })?;
+                }
+                return Ok(Some(doc_bytes));
             }
-            Ok(resp) if (300..400).contains(&resp.status().as_u16()) => {
+            Ok(out) if (300..400).contains(&out.status) => {
                 return Err(MLSError::Cryptography(format!(
                     "DID document fetch for `{clean_did}` was redirected (HTTP {}); redirects are refused",
-                    resp.status().as_u16()
+                    out.status
                 )));
             }
-            Ok(resp) => MLSError::Internal(format!(
+            Ok(out) => MLSError::Internal(format!(
                 "DID document fetch for `{clean_did}` failed with HTTP {}",
-                resp.status().as_u16()
+                out.status
             )),
             Err(error) => MLSError::Internal(format!(
                 "DID document fetch for `{clean_did}` failed: {error}"
@@ -1730,18 +1899,28 @@ impl WasmMlsClient {
             chat_wire::urlencode_form_component(collection),
             chat_wire::urlencode_form_component(rkey),
         );
-        let proof_resp = self.http.get(&proof_url).send().await.map_err(|e| {
-            MLSError::Internal(format!(
-                "sync.getRecord(at://{did}/{collection}/{rkey}) failed: {e}"
-            ))
+        let out = send_bounded_http_typed(
+            self.http.get(&proof_url),
+            max_bytes,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| match e {
+            BoundedHttpError::BodyTooLarge { .. } => MLSError::Cryptography(format!(
+                "sync.getRecord(at://{did}/{collection}/{rkey}) exceeded {max_bytes}-byte ceiling"
+            )),
+            other => MLSError::Internal(format!(
+                "sync.getRecord(at://{did}/{collection}/{rkey}) failed: {other}"
+            )),
         })?;
-        if !proof_resp.status().is_success() {
+        if !(200..300).contains(&out.status) {
             return Err(MLSError::Cryptography(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) failed with HTTP {}",
-                proof_resp.status().as_u16()
+                out.status
             )));
         }
-        let bytes = bounded_pds_response(proof_resp, max_bytes).await?;
+        let bytes = out.body;
         if bytes.is_empty() || bytes.len() > max_bytes {
             return Err(MLSError::Cryptography(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) size {} out of bounds (limit {max_bytes})",
@@ -1751,6 +1930,7 @@ impl WasmMlsClient {
         Ok(bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn publish_self_deletion_revocation_wasm(
         &self,
         session_token: &str,
@@ -1857,14 +2037,24 @@ impl WasmMlsClient {
                     chat_wire::urlencode_form_component(c)
                 ));
             }
-            let resp = self.http.get(&list_url).send().await.map_err(|e| {
-                MLSError::Internal(format!(
-                    "I4 PDS listRecords({did}, {collection}) failed: {e}"
-                ))
+            let out = send_bounded_http_typed(
+                self.http.get(&list_url),
+                crate::security_policy::MAX_PDS_LIST_RECORDS_PAGE_BYTES,
+                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|e| match e {
+                BoundedHttpError::BodyTooLarge { limit } => MLSError::Cryptography(format!(
+                    "I4 PDS listRecords({did}, {collection}) exceeded {limit}-byte page ceiling"
+                )),
+                other => MLSError::Internal(format!(
+                    "I4 PDS listRecords({did}, {collection}) failed: {other}"
+                )),
             })?;
-            let status = resp.status().as_u16();
+            let status = out.status;
             if status >= 400 {
-                let err_body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                let err_body = out.body;
                 if page_idx == 0 && Self::is_pds_repo_tombstone_response(status, &err_body) {
                     return Ok(None);
                 }
@@ -1875,10 +2065,7 @@ impl WasmMlsClient {
                     "I4: PDS listRecords({did}, {collection}) returned HTTP {status}"
                 )));
             }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            let body = out.body;
             let parsed_list: Value = serde_json::from_slice(&body).map_err(|e| {
                 MLSError::Cryptography(format!(
                     "I4 listRecords({did}, {collection}) JSON parse failed: {e}"
@@ -2284,12 +2471,24 @@ impl WasmMlsClient {
             chat_wire::urlencode_form_component(did),
         );
         // Public proof read on the account's independently resolved PDS: never attach a bearer.
-        let response = self.http.get(&url).send().await.map_err(|e| {
-            DeclarationReadError::Unreachable(MLSError::Internal(format!(
-                "chat.declaration sync.getRecord for `{did}` failed: {e}"
-            )))
+        let out = send_bounded_http_typed(
+            self.http.get(&url),
+            deletion_authority::MAX_REVOCATION_PROOF_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| match e {
+            BoundedHttpError::BodyTooLarge { limit } => {
+                DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                    "chat.declaration sync.getRecord for `{did}` exceeded {limit}-byte ceiling"
+                )))
+            }
+            other => DeclarationReadError::Unreachable(MLSError::Internal(format!(
+                "chat.declaration sync.getRecord for `{did}` failed: {other}"
+            ))),
         })?;
-        let status = response.status().as_u16();
+        let status = out.status;
         if status >= 500 || matches!(status, 408 | 429) {
             return Err(DeclarationReadError::Unreachable(MLSError::Internal(
                 format!("chat.declaration sync.getRecord for `{did}` failed with HTTP {status}"),
@@ -2302,11 +2501,7 @@ impl WasmMlsClient {
                 ),
             )));
         }
-        let body = response.bytes().await.map_err(|e| {
-            DeclarationReadError::Unreachable(MLSError::Internal(format!(
-                "read chat.declaration proof for `{did}`: {e}"
-            )))
-        })?;
+        let body = out.body;
         let (proved, rev) = catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
             &body,
             did,
@@ -2563,7 +2758,17 @@ impl WasmMlsClient {
                         &format!("conversation_coords:{}", req.conversation_id),
                         &coords_str,
                         ts,
-                    )
+                    )?;
+                    if let Some(mut roster) = stored_roster(tx, &req.conversation_id)? {
+                        if let Some(obj) = roster.as_object_mut() {
+                            obj.insert(
+                                self.account_did.clone(),
+                                json!({ "role": "admin", "status": "active" }),
+                            );
+                        }
+                        store_roster(tx, &req.conversation_id, &roster, ts)?;
+                    }
+                    Ok(())
                 })?;
                 self.archive_accepted_opening_messages(&req.conversation_id)
                     .await?;
@@ -2746,20 +2951,29 @@ impl WasmMlsClient {
                 "not this conversation's next policy version",
             ));
         }
-        let request = self
-            .require_db_mls()?
-            .backend()
-            .list_requests(None)?
-            .into_iter()
-            .find(|r| r.conversation_id == cid);
-        if request.is_some_and(|r| {
-            body["actorDid"] != r.recipient_did.as_str()
-                || body["requestId"] != r.request_id.as_str()
-        }) {
-            return Err(acceptance_refused(
-                "not the recipient's acceptance of this request",
-            ));
-        }
+        let db = self.require_db_mls()?;
+        let backend = db.backend();
+        let conversation_kind =
+            backend.get_account_meta(&crate::security_policy::conversation_kind_key(cid))?;
+        let roster = stored_roster(backend, cid)?;
+        let requests = backend.list_requests(None)?;
+        let request = requests.iter().find(|r| r.conversation_id == cid);
+        crate::security_policy::validate_synced_direct_request_acceptance_target(
+            cid,
+            conversation_kind.as_deref(),
+            roster.as_ref(),
+            request.map(
+                |r| crate::security_policy::DirectRequestAcceptanceRecordView {
+                    request_id: r.request_id.as_str(),
+                    conversation_id: r.conversation_id.as_str(),
+                    recipient_did: r.recipient_did.as_str(),
+                    consent: r.consent.as_str(),
+                },
+            ),
+            body["actorDid"].as_str(),
+            body["requestId"].as_str(),
+        )
+        .map_err(acceptance_refused)?;
         let sequencer_did = self
             .require_db_mls()?
             .backend()
@@ -2922,27 +3136,14 @@ impl WasmMlsClient {
         if !self.is_auto_labyrinth_flush_enabled()? {
             return Ok(None);
         }
-        let rows = self
-            .require_db_mls()?
-            .backend()
-            .list_labyrinth_queue(Some(cid), usize::MAX)?;
-        let mut min_seq: Option<i64> = None;
-        for row in rows {
-            let candidate = if row.seq >= 1 {
-                Some(row.seq)
-            } else {
-                serde_json::from_slice::<catbird_mls::client::QueuedLabyrinthArchivePayload>(
-                    &row.payload_bytes,
-                )
-                .ok()
-                .filter(|p| p.conversation_id == cid && p.seq >= 1)
-                .map(|p| p.seq)
-            };
-            // An unpositioned legacy item may be the first entry in this room.
-            let Some(seq) = candidate else {
-                return Ok(Some(1));
-            };
-            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
+        let backend = self.require_db_mls()?.backend();
+        let mut min_seq = backend.min_labyrinth_queue_seq(cid)?;
+        if let Some(floor) = backend
+            .get_account_meta(&crate::security_policy::unflushed_witness_floor_key(cid))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|s| *s >= 1)
+        {
+            min_seq = Some(min_seq.map_or(floor, |cur| cur.min(floor)));
         }
         Ok(min_seq)
     }
@@ -3060,6 +3261,8 @@ impl WasmMlsClient {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
+        // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
+        self.pds_device_key_cache.borrow_mut().clear();
         if let Err(error) = self.retry_pending_wasm_archive_on_sync().await {
             tracing::warn!(
                 %error,
@@ -3153,6 +3356,12 @@ impl WasmMlsClient {
             .backend()
             .list_conversations(None, 200)?;
         for convo in convos {
+            if failures
+                .iter()
+                .any(|failure| failure.conversation_id == convo.conversation_id)
+            {
+                continue;
+            }
             let welcome_pending = welcomed.contains(&convo.conversation_id);
             match self
                 .sync_one_conversation(
@@ -3455,6 +3664,19 @@ impl WasmMlsClient {
         if welcome_pending {
             return Ok(applied);
         }
+        // A device retired by removal (whose verified roster no longer lists this account as
+        // active) does not owe own-leaf recovery; it waits for a re-invitation and verified
+        // acceptance/Welcome rather than acting on an unverified `getConversationState` view.
+        let locally_inactive_participant = stored_roster(self.require_db_mls()?.backend(), cid)?
+            .is_some_and(|roster| {
+                roster
+                    .get(&self.account_did)
+                    .and_then(|entry| entry["status"].as_str())
+                    != Some("active")
+            });
+        if locally_inactive_participant {
+            return Ok(applied);
+        }
         let state = match inline_state_opt {
             Some(state) => state,
             None => match self
@@ -3601,6 +3823,13 @@ impl WasmMlsClient {
             ));
         }
         if kind == "group" {
+            if has_local {
+                let kind_key = crate::security_policy::conversation_kind_key(cid);
+                if db.backend().get_account_meta(&kind_key)?.as_deref() != Some("group") {
+                    let ts = now_ms();
+                    db.write_tx(|tx| tx.put_account_meta(&kind_key, "group", ts))?;
+                }
+            }
             let me = state["participants"]
                 .as_array()
                 .into_iter()
@@ -4213,6 +4442,21 @@ impl WasmMlsClient {
                 &metadata_snapshot_str,
                 ts,
             )?;
+            tx.put_account_meta(
+                &crate::security_policy::conversation_kind_key(cid),
+                "direct",
+                ts,
+            )?;
+            let mut c33_roster = serde_json::Map::new();
+            c33_roster.insert(
+                sender_did.to_string(),
+                json!({ "role": "admin", "status": "active" }),
+            );
+            c33_roster.insert(
+                recipient_did.to_string(),
+                json!({ "role": "admin", "status": "pending" }),
+            );
+            store_roster(tx, cid, &Value::Object(c33_roster), ts)?;
             tx.put_labyrinth_state(
                 &format!("c33_opening_receipt:{cid}:{first_message_id}"),
                 dr_rcpt_json.as_bytes(),
@@ -5954,6 +6198,11 @@ impl WasmMlsClient {
                 &successor.to_string(),
                 ts,
             )?;
+            tx.put_account_meta(
+                &crate::security_policy::conversation_kind_key(cid),
+                "group",
+                ts,
+            )?;
             store_roster(tx, cid, roster, ts)?;
             clear_invite_links(tx, cid)?;
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))
@@ -7012,8 +7261,60 @@ impl WasmMlsClient {
             return Err(refused("signed for a different conversation"));
         }
         let next = chat_wire::canonicalize_wire_coordinate(&body["next"], None)?;
+        let canonical_prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], Some(cid))?;
         let commit = chat_wire::json_bytes(&body["commit"]["bytes"])?;
         let own_leaf = format!("{}#{canonical_dev_id}", self.account_did).into_bytes();
+        let policy_kind = match kind {
+            SignedMutationKind::CommitTransition => {
+                crate::security_policy::CommitKindPolicy::CommitTransition
+            }
+            SignedMutationKind::LeaveCommitFulfillment => {
+                crate::security_policy::CommitKindPolicy::LeaveCommitFulfillment
+            }
+            SignedMutationKind::LeafRecoveryFulfillment => {
+                crate::security_policy::CommitKindPolicy::LeafRecoveryFulfillment
+            }
+            _ => return Err(refused("unexpected Commit kind")),
+        };
+        let verified_prior_leave = if !own && kind == SignedMutationKind::LeaveCommitFulfillment {
+            let leave_req_id = body["leaveRequestId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| refused("LeaveCommitFulfillment missing leaveRequestId"))?;
+            self.resolve_verified_prior_leave_request(
+                session_token,
+                &sequencer_did,
+                cid,
+                leave_req_id,
+                entry_seq,
+                canonical_dev_id,
+                signer,
+            )
+            .await?
+        } else {
+            None
+        };
+        // Evict cached PDS device keys for Commit actors and affected participants (`acf_314eb14b`).
+        {
+            let mut cache = self.pds_device_key_cache.borrow_mut();
+            if let Some(adid) = body["actorDid"].as_str() {
+                cache.remove(adid);
+            }
+            if let Some(changes) = body["manifest"]["participantChanges"].as_array() {
+                for ch in changes {
+                    if let Some(d) = ch["userDid"].as_str() {
+                        cache.remove(d);
+                    }
+                }
+            }
+            if let Some(leaves) = body["manifest"]["leafChanges"].as_array() {
+                for ch in leaves {
+                    if let Some(d) = ch["userDid"].as_str() {
+                        cache.remove(d);
+                    }
+                }
+            }
+        }
         let ts = now_ms();
         self.require_db_mls()?.write_tx(|tx| {
             let mut c = tx
@@ -7134,6 +7435,27 @@ impl WasmMlsClient {
                     return Err(refused("carries no MLS Commit"));
                 };
                 chat_wire::verify_staged_commit_pds_map_i4(&group, &sender, &staged, peer_map)?;
+                let (proposals, prior_leaves) =
+                    crate::security_policy::extract_staged_commit_proposals(
+                        &group,
+                        &sender,
+                        &staged,
+                        provider.crypto(),
+                    )
+                    .map_err(map_commit_auth_err)?;
+                let roster = stored_roster(tx, cid)?;
+                crate::security_policy::verify_commit_manifest_and_authorization(
+                    cid,
+                    policy_kind,
+                    entry_seq,
+                    &body,
+                    &proposals,
+                    &prior_leaves,
+                    roster.as_ref(),
+                    verified_prior_leave.as_ref(),
+                    Some(&canonical_prior),
+                )
+                .map_err(map_commit_auth_err)?;
                 kicked = staged.self_removed()
                     || staged.remove_proposals().any(|proposal| {
                         let removed = proposal.remove_proposal().removed();
@@ -7234,12 +7556,188 @@ impl WasmMlsClient {
             if merged {
                 apply_verified_roster_effects(tx, cid, kind, &body, ts)?;
             }
+            if kind == SignedMutationKind::LeaveCommitFulfillment {
+                if let Some(leave_req_id) = body["leaveRequestId"].as_str() {
+                    tx.delete_account_meta(&crate::security_policy::verified_leave_request_key(
+                        cid,
+                        leave_req_id,
+                    ))?;
+                }
+            }
             prune_commit_transitions(tx, cid, c.generation, c.epoch, kicked)?;
             c.last_seq = c.last_seq.max(entry_seq);
             c.updated_at_ms = ts;
             tx.upsert_conversation(&c)?;
             Ok(kicked)
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_verified_prior_leave_request(
+        &self,
+        session_token: &str,
+        sequencer_did: &str,
+        cid: &str,
+        leave_request_id: &str,
+        before_seq: i64,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Option<crate::security_policy::VerifiedLeaveRequestRecord>, MLSError> {
+        let meta_key = crate::security_policy::verified_leave_request_key(cid, leave_request_id);
+        if let Some(raw) = self
+            .require_db_mls()?
+            .backend()
+            .get_account_meta(&meta_key)?
+        {
+            let record: crate::security_policy::VerifiedLeaveRequestRecord =
+                serde_json::from_str(&raw).map_err(MLSError::from)?;
+            return Ok(Some(record));
+        }
+
+        // Historical fallback (e.g. a device that joined via Welcome after `leaveRequestEntry`
+        // was sequenced at `seq < before_seq`): scan ordered `getEntries` strictly before
+        // `before_seq`, verify the `leaveRequestEntry` signature + I13 receipt, and confirm no
+        // verified `leaveCancellationEntry` cancelled it before `before_seq`.
+        let mut temp_peer_map = BTreeMap::new();
+        let mut found_req: Option<crate::security_policy::VerifiedLeaveRequestRecord> = None;
+        let mut after_seq = 0i64;
+        for _page in 0..50 {
+            let after = after_seq.to_string();
+            let page = self
+                .ds_signed_get(
+                    session_token,
+                    canonical_dev_id,
+                    "blue.catbird.chat.getEntries",
+                    &[
+                        ("actorDeviceId", canonical_dev_id),
+                        ("afterSeq", &after),
+                        ("conversationId", cid),
+                        ("limit", "100"),
+                    ],
+                    signer,
+                )
+                .await?;
+            let Some(entries) = page
+                .get("entries")
+                .or_else(|| page.get("items"))
+                .and_then(Value::as_array)
+            else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            let mut max_page_seq = after_seq;
+            for entry in entries {
+                let Some(seq) = entry["seq"].as_i64() else {
+                    continue;
+                };
+                max_page_seq = max_page_seq.max(seq);
+                if seq >= before_seq {
+                    break;
+                }
+                let Ok(ekind) = chat_wire::signed_entry_kind(entry) else {
+                    continue;
+                };
+                if ekind == SignedMutationKind::LeaveRequest
+                    && entry
+                        .pointer("/signedRequest/body/leaveRequestId")
+                        .and_then(Value::as_str)
+                        == Some(leave_request_id)
+                {
+                    let signed = &entry["signedRequest"];
+                    let actor = signed
+                        .pointer("/body/actorDid")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let dev = signed
+                        .pointer("/body/actorDeviceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let key = self
+                        .pds_device_key(session_token, &mut temp_peer_map, actor, dev)
+                        .await?;
+                    let (vbody, rdigest) = chat_wire::verify_signed_mutation_body_and_digest(
+                        signed,
+                        SignedMutationKind::LeaveRequest,
+                        &key,
+                    )?;
+                    self.verify_control_entry_receipt(
+                        session_token,
+                        sequencer_did,
+                        cid,
+                        entry,
+                        &vbody,
+                        &rdigest,
+                    )
+                    .await?;
+                    let canon_prior =
+                        chat_wire::canonicalize_wire_coordinate(&vbody["prior"], Some(cid))?;
+                    found_req = Some(crate::security_policy::VerifiedLeaveRequestRecord {
+                        conversation_id: cid.to_owned(),
+                        leave_request_id: leave_request_id.to_owned(),
+                        requester_did: actor.to_owned(),
+                        prior: canon_prior,
+                        seq,
+                        cancelled: false,
+                    });
+                } else if ekind == SignedMutationKind::LeaveCancellation
+                    && entry
+                        .pointer("/signedRequest/body/leaveRequestId")
+                        .and_then(Value::as_str)
+                        == Some(leave_request_id)
+                {
+                    if let Some(ref mut req) = found_req {
+                        if seq > req.seq {
+                            let signed = &entry["signedRequest"];
+                            let actor = signed
+                                .pointer("/body/actorDid")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let dev = signed
+                                .pointer("/body/actorDeviceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if actor == req.requester_did {
+                                if let Ok(key) = self
+                                    .pds_device_key(session_token, &mut temp_peer_map, actor, dev)
+                                    .await
+                                {
+                                    if let Ok((vbody, rdigest)) =
+                                        chat_wire::verify_signed_mutation_body_and_digest(
+                                            signed,
+                                            SignedMutationKind::LeaveCancellation,
+                                            &key,
+                                        )
+                                    {
+                                        if vbody["conversationId"].as_str() == Some(cid)
+                                            && self
+                                                .verify_control_entry_receipt(
+                                                    session_token,
+                                                    sequencer_did,
+                                                    cid,
+                                                    entry,
+                                                    &vbody,
+                                                    &rdigest,
+                                                )
+                                                .await
+                                                .is_ok()
+                                        {
+                                            req.cancelled = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if max_page_seq <= after_seq || max_page_seq >= before_seq {
+                break;
+            }
+            after_seq = max_page_seq;
+        }
+        Ok(found_req)
     }
 
     /// Applies `convo`'s ordered entries past its cursor ([`Self::apply_conversation_entries`]).
@@ -7893,7 +8391,6 @@ impl WasmMlsClient {
                 }
             }
         }
-        const PDS_DEVICE_KEY_CACHE_TTL_MS: i64 = 5 * 60 * 1_000;
         let cache_now = now_ms();
         let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
         for did in candidate_dids.keys() {
@@ -7903,12 +8400,13 @@ impl WasmMlsClient {
                     .borrow()
                     .get(did)
                     .filter(|c| {
-                        (0..PDS_DEVICE_KEY_CACHE_TTL_MS)
-                            .contains(&cache_now.saturating_sub(c.verified_at_ms))
-                            && claimed_app_devices.get(did).is_none_or(|devs| {
-                                devs.iter()
-                                    .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
-                            })
+                        crate::security_policy::is_pds_device_key_cache_fresh(
+                            cache_now,
+                            c.verified_at_ms,
+                        ) && claimed_app_devices.get(did).is_none_or(|devs| {
+                            devs.iter()
+                                .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
+                        })
                     })
                     .map(|c| c.pairs.clone());
                 if let Some(pairs) = cached_hit {
@@ -8443,7 +8941,7 @@ impl WasmMlsClient {
                                     .map_err(|e| MLSError::Internal(e.to_string()))?;
                                 tx.put_labyrinth_state(&evidence_key, &archive_bytes, item.ts)?;
                                 if sender_did != self.account_did {
-                                    wasm_archive_policy::enqueue(tx, &archive)?;
+                                    wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
                                 } else {
                                     wasm_archive_policy::observe_frame(tx, &archive)?;
                                 }
@@ -8580,6 +9078,15 @@ impl WasmMlsClient {
             }
 
             if entry_type == ACCOUNT_DELETED_ENTRY_KIND {
+                if let Some(del_did) = entry
+                    .get("deletedDid")
+                    .or_else(|| entry.get("actorDid"))
+                    .and_then(Value::as_str)
+                {
+                    self.pds_device_key_cache.borrow_mut().remove(del_did);
+                } else {
+                    self.pds_device_key_cache.borrow_mut().clear();
+                }
                 if let Some(reason) = self
                     .process_account_deletion_impl(
                         session_token,
@@ -8653,6 +9160,15 @@ impl WasmMlsClient {
                             "true",
                             ts,
                         )?;
+                        if let Some(mut roster) = stored_roster(tx, cid)? {
+                            if let Some(obj) = roster.as_object_mut() {
+                                obj.insert(
+                                    did.to_owned(),
+                                    json!({ "role": "admin", "status": "active" }),
+                                );
+                            }
+                            store_roster(tx, cid, &roster, ts)?;
+                        }
                     }
                     if let Some(mut c) = tx.get_conversation(cid)? {
                         c.last_seq = c.last_seq.max(entry_seq);
@@ -9067,7 +9583,7 @@ impl WasmMlsClient {
                     // Witness copy: pre-removal history must not depend on its sender flushing.
                     // An own-account message stays the sending device's archive duty.
                     if sender_did != self.account_did {
-                        wasm_archive_policy::enqueue(tx, &archive)?;
+                        wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
                     } else {
                         // A sibling's own message is its sending device's archive duty, but its
                         // authenticated policy frame still applies to this device.
@@ -9565,6 +10081,7 @@ impl WasmMlsClient {
                 break;
             }
             if kind == SignedMutationKind::ResetActivation {
+                self.pds_device_key_cache.borrow_mut().clear();
                 self.apply_reset_activation(cid, &verified, entry_seq, canonical_dev_id)?;
                 pass.was_retired = true;
                 pass.max_seq = pass.max_seq.max(entry_seq);
@@ -9619,13 +10136,73 @@ impl WasmMlsClient {
                 None => None,
             };
             let mut invitations_closed = chat_wire::removed_participants(kind, &verified);
+            if !invitations_closed.is_empty() {
+                let mut cache = self.pds_device_key_cache.borrow_mut();
+                for did in &invitations_closed {
+                    cache.remove(did);
+                }
+            }
             if is_acceptance {
                 invitations_closed.push(actor.to_owned());
             }
+            let verified_leave_record = if kind == SignedMutationKind::LeaveRequest {
+                let leave_req_id = verified["leaveRequestId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("LeaveRequest missing leaveRequestId".into())
+                    })?;
+                let canon_prior =
+                    chat_wire::canonicalize_wire_coordinate(&verified["prior"], Some(cid))?;
+                Some((
+                    crate::security_policy::verified_leave_request_key(cid, leave_req_id),
+                    crate::security_policy::VerifiedLeaveRequestRecord {
+                        conversation_id: cid.to_owned(),
+                        leave_request_id: leave_req_id.to_owned(),
+                        requester_did: actor.to_owned(),
+                        prior: canon_prior,
+                        seq: entry_seq,
+                        cancelled: false,
+                    },
+                ))
+            } else {
+                None
+            };
+            let cancel_leave_key = if kind == SignedMutationKind::LeaveCancellation {
+                let leave_req_id = verified["leaveRequestId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("LeaveCancellation missing leaveRequestId".into())
+                    })?;
+                Some(crate::security_policy::verified_leave_request_key(
+                    cid,
+                    leave_req_id,
+                ))
+            } else {
+                None
+            };
             db.write_tx(|tx| {
                 let mut c = tx
                     .get_conversation(cid)?
                     .ok_or_else(|| MLSError::group_not_found(cid))?;
+                if let Some((ref key, ref record)) = verified_leave_record {
+                    tx.put_account_meta(key, &serde_json::to_string(record)?, ts)?;
+                }
+                if let Some(ref key) = cancel_leave_key {
+                    if let Some(raw) = tx.get_account_meta(key)? {
+                        let mut record: crate::security_policy::VerifiedLeaveRequestRecord =
+                            serde_json::from_str(&raw)?;
+                        if record.requester_did != actor || entry_seq <= record.seq {
+                            return Err(MLSError::Cryptography(
+                                "LeaveCancellation does not match requester or sequence of LeaveRequest"
+                                    .into(),
+                            ));
+                        }
+                        record.cancelled = true;
+                        tx.put_account_meta(key, &serde_json::to_string(&record)?, ts)?;
+                    }
+                }
                 if kind == SignedMutationKind::MetadataTransition && steps {
                     let snapshot = &verified["metadataSnapshot"];
                     let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;

@@ -861,6 +861,29 @@ async fn group(members: &[(&str, &str)], cid: &str) -> Vec<WasmMlsClient> {
     clients
 }
 
+fn seed_roster_for_accounts(accounts: &[&str], cid: &str, admins: &[&str], members: &[&str]) {
+    let mut roster = serde_json::Map::new();
+    for &did in admins {
+        roster.insert(
+            did.to_owned(),
+            json!({ "role": "admin", "status": "active" }),
+        );
+    }
+    for &did in members {
+        roster.insert(
+            did.to_owned(),
+            json!({ "role": "member", "status": "active" }),
+        );
+    }
+    let encoded = Value::Object(roster).to_string();
+    let key = chat_wire::conversation_roster_key(cid);
+    for &acct in accounts {
+        account_db(acct)
+            .write_tx(|tx| tx.put_account_meta(&key, &encoded, 0))
+            .unwrap();
+    }
+}
+
 /// Alice and Bob's [`group`].
 async fn conversation(alice: &str, bob: &str, cid: &str) -> (WasmMlsClient, WasmMlsClient) {
     let mut clients = group(&[(alice, ALICE_DEVICE), (bob, BOB_DEVICE)], cid)
@@ -1658,6 +1681,12 @@ async fn undecryptable_current_epoch_entry_is_tombstoned_and_a_later_commit_appl
     ];
     let mut clients = group(&members, cid).await.into_iter();
     let (alice_client, bob_client) = (clients.next().unwrap(), clients.next().unwrap());
+    drop((alice_client, bob_client, clients));
+    seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice, &bob], &[&carol]);
+    let (alice_client, bob_client) = (
+        open(&alice, ALICE_DEVICE).await,
+        open(&bob, BOB_DEVICE).await,
+    );
     // A `mls-ds` without the send-order rule sequences the late send.
     enforceSendOrder(false);
     holdNextSend();
@@ -2517,7 +2546,12 @@ async fn a_peer_commit_applies_only_from_its_verified_body() {
     ];
     let mut clients = group(&members, cid).await.into_iter();
     let (alice_client, bob_client) = (clients.next().unwrap(), clients.next().unwrap());
-    drop(clients);
+    drop((alice_client, bob_client, clients));
+    seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice, &bob], &[&carol]);
+    let (alice_client, bob_client) = (
+        open(&alice, ALICE_DEVICE).await,
+        open(&bob, BOB_DEVICE).await,
+    );
     bob_client
         .remove_group_member(true, cid.into(), carol.clone())
         .await
@@ -3109,10 +3143,10 @@ async fn an_unmerged_own_commit_echo_applies_only_its_journal() {
     let (alice, bob) = (did("journalalice"), did("journalbob"));
     let cid = "00000000-0000-4000-8000-0000000c0015";
     let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
-    drop(alice_client);
+    drop((alice_client, bob_client));
+    seed_roster_for_accounts(&[&alice], cid, &[&alice], &[&bob]);
     let initial = stored_coords(&alice, cid);
     let alice_client = open(&alice, ALICE_DEVICE).await;
-    drop(bob_client);
     loseNextTransition();
     alice_client
         .remove_group_member(true, cid.into(), bob.clone())
@@ -3849,6 +3883,12 @@ async fn retained_sender_counter_gap_is_recorded_across_membership_commit() {
     ];
     let mut clients = group(&members, cid).await.into_iter();
     let (alice_client, bob_client) = (clients.next().unwrap(), clients.next().unwrap());
+    drop((alice_client, bob_client, clients));
+    seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice, &bob], &[&carol]);
+    let (alice_client, bob_client) = (
+        open(&alice, ALICE_DEVICE).await,
+        open(&bob, BOB_DEVICE).await,
+    );
     send(&bob_client, cid, 1, "before membership change")
         .await
         .unwrap();
@@ -3881,7 +3921,6 @@ async fn retained_sender_counter_gap_is_recorded_across_membership_commit() {
         (Some(2), 4, false)
     );
 }
-
 /// Removing a member on web must mirror native `catbird-mls` and `mls-ds` (`commit_leave_ops.rs:44`):
 /// Step 1 emits a generic `#commitTransitionBody` whose `manifest.participantChanges` is empty and
 /// `manifest.leafChanges` drops the target's leaves; Step 2 emits a separate `#policyTransitionBody`
@@ -4151,4 +4190,72 @@ async fn list_members_reports_verified_roster_roles_not_self_as_admin() {
         "member",
         "non-admin must not see self as admin"
     );
+}
+
+/// `acf_5ce94929`: `remove_group_member` derives admin authority strictly from `stored_roster`
+/// (ignoring a spoofed `is_admin: true` argument), and `apply_synced_commit` rejects a peer
+/// `CommitTransition` removing another member when the actor is recorded only as `"member"` in
+/// the recipient's verified roster.
+#[wasm_bindgen_test]
+async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer_commit() {
+    let _restore = install_ds();
+    let (alice, bob, carol) = (did("spoofadmina"), did("spoofadminb"), did("spoofadminc"));
+    let cid = "00000000-0000-4000-8000-0000000c009b";
+    let members = [
+        (alice.as_str(), ALICE_DEVICE),
+        (bob.as_str(), BOB_DEVICE),
+        (carol.as_str(), CAROL_DEVICE),
+    ];
+    let clients = group(&members, cid).await;
+    drop(clients);
+
+    // 1. Without a verified roster, `remove_group_member(true, ...)` fails `RosterUnverified`.
+    let bob_client = open(&bob, BOB_DEVICE).await;
+    let unverified_err = bob_client
+        .remove_group_member(true, cid.into(), carol.clone())
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        unverified_err.contains("no verified roster"),
+        "expected RosterUnverified, got: {unverified_err}"
+    );
+    drop(bob_client);
+
+    // 2. With Bob recorded only as `"member"`, `remove_group_member(true, ...)` STILL fails!
+    seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice], &[&bob, &carol]);
+    let bob_client = open(&bob, BOB_DEVICE).await;
+    let perm_err = bob_client
+        .remove_group_member(true, cid.into(), carol.clone())
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        perm_err.contains("not an active admin"),
+        "expected InsufficientPermissions, got: {perm_err}"
+    );
+    drop(bob_client);
+
+    // 3. Even if Bob locally tampering with his own DB sends a signed removal Commit to a rogue DS,
+    //    Alice (whose verified roster records Bob as `"member"`) rejects Bob's peer Commit!
+    seed_roster_for_accounts(&[&bob], cid, &[&alice, &bob], &[&carol]);
+    let bob_client = open(&bob, BOB_DEVICE).await;
+    bob_client
+        .remove_group_member(true, cid.into(), carol.clone())
+        .await
+        .unwrap();
+    drop(bob_client);
+
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+    let sync_err_val = alice_client.sync().await.unwrap_err();
+    let sync_err = sync_err_val
+        .as_string()
+        .unwrap_or_else(|| format!("{sync_err_val:?}"));
+    assert!(
+        sync_err.contains("not an active admin"),
+        "Alice must reject non-admin peer removal Commit, got: {sync_err}"
+    );
+    assert_eq!(conversation_row(&alice_client, cid).last_seq, 1);
 }

@@ -449,7 +449,7 @@ fn inventory_rate_limited(error: &MLSError) -> bool {
 
 /// The protocol error code of an `mls-ds` refusal (a `ds_post_json` or `ds_signed_get` failure
 /// reads "<METHOD> <nsid> returned HTTP <status>: <error JSON>"); `None` for any other error.
-fn refusal_code(error: &MLSError) -> Option<String> {
+pub(crate) fn refusal_code(error: &MLSError) -> Option<String> {
     let MLSError::Internal(message) = error else {
         return None;
     };
@@ -3390,6 +3390,36 @@ impl WasmMlsClient {
                 _ => false,
             };
             if !retired {
+                let mut state_for_recovery = inline_state_opt;
+                let (removed_any, removal_gap) = self
+                    .complete_participant_removals_with_state(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        cid,
+                        state_for_recovery.as_ref(),
+                    )
+                    .await?;
+                if removed_any {
+                    // A policy transition mutated server coordinates, invalidating the snapshot.
+                    state_for_recovery = None;
+                }
+                if removal_gap {
+                    if let Some(convo_now) =
+                        self.require_db_mls()?.backend().get_conversation(cid)?
+                    {
+                        let (gap_applied, _) = self
+                            .read_room_entries_locked(
+                                session_token,
+                                canonical_dev_id,
+                                signer,
+                                &convo_now,
+                            )
+                            .await?;
+                        applied = applied.saturating_add(gap_applied);
+                    }
+                }
                 let (recovered, cached_state_resp) = self
                     .fulfill_leaf_recovery_with_state(
                         session_token,
@@ -3397,7 +3427,7 @@ impl WasmMlsClient {
                         signer,
                         auth_gen,
                         cid,
-                        inline_state_opt,
+                        state_for_recovery,
                         None,
                     )
                     .await?;
@@ -7014,6 +7044,13 @@ impl WasmMlsClient {
                             pending.kv_batch.apply(tx)?;
                             group = load()?;
                             merged = true;
+                            if kind == SignedMutationKind::CommitTransition {
+                                if let Some(target_did) = &pending.removed_participant_did {
+                                    crate::wasm_client_mutations::put_participant_removal(
+                                        tx, cid, target_did,
+                                    )?;
+                                }
+                            }
                         }
                     }
                     None if local_epoch < epoch => {

@@ -51,7 +51,7 @@ use crate::wasm_archive_policy;
 use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREATION_RESIGNED};
 use crate::wasm_client_sync::{
     apply_verified_roster_effects, consume_verified_join_add, purge_pending_join_adds_for_dids,
-    record_invite_link_removals, store_roster,
+    record_invite_link_removals, refusal_code, store_roster, stored_roster,
 };
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE, CIPHERSUITE_NAME};
@@ -296,6 +296,60 @@ pub(crate) fn prune_commit_transitions(
         }
     }
     Ok(())
+}
+
+/// `account_meta` index of `conversation_id`'s outstanding zero-leaf participant removals:
+/// a sorted, deduplicated JSON array of user DIDs awaiting Step 2 (`#policyTransitionBody`
+/// `#removeParticipant`) after their MLS leaves are removed.
+fn participant_removals_key(conversation_id: &str) -> String {
+    format!("participant_removals:{conversation_id}")
+}
+
+fn participant_removal_dids(tx: &impl WasmSqlBackend, cid: &str) -> Result<Vec<String>, MLSError> {
+    tx.get_account_meta(&participant_removals_key(cid))?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|e| MLSError::Internal(format!("parse participant removal intents: {e}")))
+}
+
+fn put_participant_removal_dids(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    dids: &[String],
+) -> Result<(), MLSError> {
+    let key = participant_removals_key(cid);
+    if dids.is_empty() {
+        return tx.delete_account_meta(&key);
+    }
+    tx.put_account_meta(&key, &serde_json::to_string(dids)?, now_ms())
+}
+
+pub(crate) fn put_participant_removal(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    target_did: &str,
+) -> Result<(), MLSError> {
+    let mut dids = participant_removal_dids(tx, cid)?;
+    if !dids.iter().any(|d| d == target_did) {
+        dids.push(target_did.to_owned());
+        dids.sort();
+    }
+    put_participant_removal_dids(tx, cid, &dids)
+}
+
+fn remove_participant_removal(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    target_did: &str,
+) -> Result<(), MLSError> {
+    let mut dids = participant_removal_dids(tx, cid)?;
+    dids.retain(|d| d != target_did);
+    put_participant_removal_dids(tx, cid, &dids)
+}
+
+fn clear_participant_removals(tx: &impl WasmSqlBackend, cid: &str) -> Result<(), MLSError> {
+    tx.delete_account_meta(&participant_removals_key(cid))
 }
 
 /// `account_meta` journal of this device's signed close of `conversation_id`: the exact
@@ -1287,6 +1341,7 @@ impl WasmMlsClient {
             retry_at_ms: 0,
             retry_count: 0,
             retry_code: None,
+            last_server_refusal: None,
         };
         db.write_tx(|tx| put_group_creation(tx, &pending).map(|_| ()))?;
         self.resume_pending_group_creation(session_token, canonical_convo_id)
@@ -2379,9 +2434,7 @@ impl WasmMlsClient {
                             }
                         }
                         if target_leaves.is_empty() {
-                            return Err(MLSError::MemberNotFound {
-                                member_id: target_did.to_string(),
-                            });
+                            None
                         } else {
                             let prior_metadata =
                                 wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
@@ -2522,10 +2575,7 @@ impl WasmMlsClient {
                 "next": next_coords,
                 "aad": commit_aad_val,
                 "manifest": {
-                    "participantChanges": [{
-                        "$type": "blue.catbird.chat.defs#removeParticipant",
-                        "userDid": target_did,
-                    }],
+                    "participantChanges": [],
                     "leafChanges": removed_leaves,
                 },
                 "commit": {
@@ -2545,17 +2595,266 @@ impl WasmMlsClient {
                 kv_batch,
                 removed_participant_did: Some(target_did.to_string()),
             };
-            self.submit_own_commit(
+            let applied = self
+                .submit_own_commit(
+                    &session_token,
+                    &canonical_dev_id,
+                    auth_gen,
+                    &signer,
+                    &body,
+                    pending,
+                )
+                .await?;
+            if !applied {
+                if let Some(convo_now) = db.backend().get_conversation(conversation_id)? {
+                    self.sync_conversation_entries(
+                        &session_token,
+                        &canonical_dev_id,
+                        &signer,
+                        &convo_now,
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            // A zero-leaf participant (e.g. a pending invitee) needs only Step 2 (policy).
+            db.write_tx(|tx| put_participant_removal(tx, conversation_id, target_did))?;
+        }
+
+        // Step 2 removes the zero-leaf participant by signed `#policyTransitionBody`; `sync`
+        // resumes it after a lost response or a Commit recovered from its journal.
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        let (_, gap) = self
+            .complete_participant_removals(
                 &session_token,
                 &canonical_dev_id,
-                auth_gen,
                 &signer,
-                &body,
-                pending,
+                auth_gen,
+                conversation_id,
             )
             .await?;
+        if gap {
+            if let Some(convo_now) = db.backend().get_conversation(conversation_id)? {
+                self.sync_conversation_entries(
+                    &session_token,
+                    &canonical_dev_id,
+                    &signer,
+                    &convo_now,
+                )
+                .await?;
+            }
         }
         Ok(())
+    }
+
+    /// Remove zero-leaf participants whose leaf-removal Commit is applied, by a
+    /// `#policyTransitionBody` at the server's current coordinate. Runs after a nominal
+    /// removal and during conversation `sync`, so a Commit accepted without its response
+    /// (and recovered from its journal) still completes. Returns `(mutated, gap)`.
+    pub(crate) async fn complete_participant_removals(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        conversation_id: &str,
+    ) -> Result<(bool, bool), MLSError> {
+        self.complete_participant_removals_with_state(
+            session_token,
+            canonical_dev_id,
+            signer,
+            auth_gen,
+            conversation_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_participant_removals_with_state(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        conversation_id: &str,
+        prefetched_state: Option<&Value>,
+    ) -> Result<(bool, bool), MLSError> {
+        let db = self.require_db_mls()?;
+        let intents = participant_removal_dids(db.backend(), conversation_id)?;
+        if intents.is_empty() {
+            return Ok((false, false));
+        }
+        if self.is_conversation_closed(conversation_id)? {
+            db.write_tx(|tx| clear_participant_removals(tx, conversation_id))?;
+            return Ok((false, false));
+        }
+        let mut state: Option<Value> = prefetched_state.cloned();
+        let mut mutated = false;
+        let mut gap = false;
+        for target_did in intents {
+            // Wait while the leaf-removal Commit is in flight; forget a rejected one.
+            let local = {
+                let backend = db.backend();
+                if let Some(convo) = backend.get_conversation(conversation_id)? {
+                    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(backend))?;
+                    if let Some(group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        let prefix = format!("{target_did}#");
+                        let has_leaf = group.members().any(|m| {
+                            std::str::from_utf8(m.credential.serialized_content())
+                                .is_ok_and(|id| id.starts_with(&prefix))
+                        });
+                        let has_journal =
+                            !commit_transition_ids(backend, conversation_id)?.is_empty();
+                        Some((has_leaf, has_journal))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            match local {
+                Some((false, _)) => {}
+                Some((true, true)) => continue,
+                None | Some((true, false)) => {
+                    db.write_tx(|tx| remove_participant_removal(tx, conversation_id, &target_did))?;
+                    continue;
+                }
+            }
+
+            let current = match state.take() {
+                Some(current) => current,
+                None => match self
+                    .ds_signed_get(
+                        session_token,
+                        canonical_dev_id,
+                        "blue.catbird.chat.getConversationState",
+                        &[
+                            ("actorDeviceId", canonical_dev_id),
+                            ("conversationId", conversation_id),
+                        ],
+                        signer,
+                    )
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(err) if refusal_code(&err).as_deref() == Some("ConversationNotFound") => {
+                        db.write_tx(|tx| {
+                            remove_participant_removal(tx, conversation_id, &target_did)
+                        })?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            let participant = current
+                .pointer("/state/participants")
+                .and_then(Value::as_array)
+                .and_then(|participants| {
+                    participants
+                        .iter()
+                        .find(|p| p["userDid"].as_str() == Some(target_did.as_str()))
+                });
+            let Some(participant) = participant else {
+                db.write_tx(|tx| remove_participant_removal(tx, conversation_id, &target_did))?;
+                state = Some(current);
+                continue;
+            };
+            let Some(prior_raw) = current.pointer("/state/coordinates") else {
+                state = Some(current);
+                continue;
+            };
+            if participant["leafCount"].as_u64().unwrap_or(0) > 0 {
+                // The server has not accepted the leaf removal yet.
+                state = Some(current);
+                continue;
+            }
+            let prior = chat_wire::canonicalize_wire_coordinate(prior_raw, Some(conversation_id))?;
+            let mut next = prior.clone();
+            next["stateVersion"] = json!(prior["stateVersion"].as_i64().unwrap_or(0) + 1);
+            let transition_id = uuid::Uuid::new_v4().to_string();
+            let body = json!({
+                "$type": "blue.catbird.chat.defs#policyTransitionBody",
+                "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+                "transitionId": transition_id,
+                "idempotencyKey": transition_id,
+                "actorDid": self.account_did,
+                "actorDeviceId": canonical_dev_id,
+                "keyId": derive_key_id(signer.public()),
+                "authGeneration": auth_gen,
+                "prior": prior,
+                "next": next,
+                "participantChanges": [{
+                    "$type": "blue.catbird.chat.defs#removeParticipant",
+                    "userDid": target_did,
+                }],
+                "signedAt": chat_wire::now_rfc3339_millis(),
+            });
+            let answer = match self
+                .submit_signed_chat_op(
+                    session_token,
+                    canonical_dev_id,
+                    Some(auth_gen),
+                    CanonicalOperation::SubmitTransition,
+                    &body,
+                    signer,
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(err) => {
+                    if refusal_code(&err).as_deref() == Some("StaleCoordinates") {
+                        // Another transition took this coordinate; a later sync retries.
+                        continue;
+                    }
+                    if is_terminal_refusal(&err) {
+                        // Definitively refused (e.g. this device is no longer an admin).
+                        db.write_tx(|tx| {
+                            remove_participant_removal(tx, conversation_id, &target_did)
+                        })?;
+                    }
+                    return Err(err);
+                }
+            };
+            mutated = true;
+            let new_seq = answer["entry"]["seq"].as_i64().unwrap_or_default();
+            let coords_str =
+                serde_json::to_string(&next).map_err(|e| MLSError::Internal(e.to_string()))?;
+            let ts = now_ms();
+            gap |= db.write_tx(|tx| {
+                remove_participant_removal(tx, conversation_id, &target_did)?;
+                let Some(mut c) = tx.get_conversation(conversation_id)? else {
+                    return Ok(false);
+                };
+                // Behind unseen entries, let `sync` apply them and this policy echo in order.
+                if new_seq != c.last_seq.saturating_add(1) {
+                    return Ok(new_seq > c.last_seq);
+                }
+                c.last_seq = new_seq;
+                c.updated_at_ms = ts;
+                tx.upsert_conversation(&c)?;
+                tx.put_account_meta(
+                    &format!("conversation_coords:{conversation_id}"),
+                    &coords_str,
+                    ts,
+                )?;
+                apply_verified_roster_effects(
+                    tx,
+                    conversation_id,
+                    SignedMutationKind::PolicyTransition,
+                    &body,
+                    ts,
+                )?;
+                let removed_dids =
+                    chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &body);
+                record_invite_link_removals(tx, conversation_id, &removed_dids, new_seq, ts)?;
+                Ok(false)
+            })?;
+        }
+        Ok((mutated, gap))
     }
 
     pub(crate) async fn update_group_metadata_impl(
@@ -2857,6 +3156,9 @@ impl WasmMlsClient {
                 apply_verified_roster_effects(tx, cid, kind, body, ts)?;
                 let removed_dids = chat_wire::removed_participants(kind, body);
                 if kind == SignedMutationKind::CommitTransition {
+                    if let Some(target_did) = &pending.removed_participant_did {
+                        put_participant_removal(tx, cid, target_did)?;
+                    }
                     record_invite_link_removals(tx, cid, &removed_dids, seq, ts)?;
                 } else if kind == SignedMutationKind::LeaveCommitFulfillment {
                     purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ts)?;
@@ -3027,13 +3329,14 @@ impl WasmMlsClient {
             return Ok(Vec::new());
         };
         let roster = self.cached_epoch_roster(&convo.group_id, convo.epoch)?;
+        let verified_roster = stored_roster(db.backend(), conversation_id)?;
         let mut out = Vec::with_capacity(roster.member_dids.len());
         for did in roster.member_dids {
-            let role = if did == self.account_did {
-                "admin"
-            } else {
-                "member"
-            };
+            let role = verified_roster
+                .as_ref()
+                .and_then(|vr| vr.get(&did))
+                .and_then(|row| row["role"].as_str())
+                .unwrap_or("member");
             out.push(json!({
                 "did": did.clone(),
                 "handle": did,

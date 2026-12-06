@@ -1223,6 +1223,7 @@ impl WasmMlsClient {
             })),
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
+            epoch_sync_mark: None,
         };
         Ok((deps, gateway))
     }

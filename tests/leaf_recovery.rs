@@ -2413,3 +2413,122 @@ async fn a_device_without_its_conversation_requests_its_own_leaf_once() {
         alice_state
     );
 }
+
+/// A kicked web device retains its `ConversationRow` and an inactive `MlsGroup` in OPFS
+/// (`group.is_active() == false`). When that participant is re-admitted to the same conversation
+/// (same generation, same `group_id`) via a fresh recovery Welcome, `is_retired` must recognize
+/// the inactive group as retired and `join_recovery_welcome` must clear the old inactive group
+/// before staging the rejoin Welcome (`GroupAlreadyExists`), preserving history and restoring
+/// full bidirectional messaging.
+#[wasm_bindgen_test]
+async fn kicked_device_rejoins_same_conversation_via_welcome_and_exchanges_messages() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f008";
+    let alice = Member::enrolled(&did("kickrejoinalice"), ALICE_DEVICE).await;
+    let bob = Member::enrolled(&did("kickrejoinbob"), BOB_DEVICE).await;
+    create(&alice, cid, &bob.did).await;
+    bob.sync().await.expect("bob accepts initial invitation");
+    alice.sync().await.expect("alice adds bob initially");
+    bob.sync().await.expect("bob joins initial Welcome");
+
+    alice
+        .client
+        .send_message(cid.into(), new_id(), "before kick".into())
+        .await
+        .expect("alice sends pre-kick message");
+    bob.sync().await.expect("bob reads pre-kick message");
+
+    // Step 1: Alice removes Bob (two-step: leaf-only Commit then policy removeParticipant).
+    alice
+        .client
+        .remove_group_member(true, cid.into(), bob.did.clone())
+        .await
+        .expect("alice removes bob");
+    let kick_seq = serde_json::from_str::<Vec<Value>>(&entriesJson(cid))
+        .unwrap()
+        .iter()
+        .find(|e| e["$type"] == "blue.catbird.chat.defs#commitEntry")
+        .expect("kick commit entry")["seq"]
+        .as_i64()
+        .unwrap();
+    // Bob's membership interval ends at the kick Commit.
+    readableUntil(BOB_DEVICE, kick_seq as u32);
+    bob.sync().await.expect("bob applies kick Commit");
+    let bob_after_kick = bob.row(cid).expect("bob keeps conversation row after kick");
+    assert_eq!(bob_after_kick.last_seq, kick_seq);
+
+    // Step 2: Alice re-invites Bob into the same conversation (same generation 0, same group_id).
+    alice
+        .client
+        .add_group_members(
+            cid.into(),
+            serde_wasm_bindgen::to_value(&[&bob.did]).unwrap(),
+        )
+        .await
+        .expect("alice re-invites bob");
+    bob.sync().await.expect("bob accepts re-invitation");
+    alice
+        .sync()
+        .await
+        .expect("alice fulfills bob's rejoin recovery");
+    readableAgain(BOB_DEVICE);
+
+    // Step 3: Bob syncs and must join the rejoin Welcome rather than discarding it as already joined.
+    bob.sync().await.expect("bob joins rejoin Welcome");
+    let alice_row = alice.row(cid).unwrap();
+    let bob_rejoined = bob.row(cid).unwrap();
+    assert_eq!(
+        (
+            bob_rejoined.generation,
+            bob_rejoined.epoch,
+            bob_rejoined.group_id.as_slice()
+        ),
+        (
+            alice_row.generation,
+            alice_row.epoch,
+            alice_row.group_id.as_slice()
+        ),
+        "bob must advance to alice's post-rejoin epoch in the same group"
+    );
+
+    // Step 4: Verify pre-kick history survives and bidirectional post-rejoin messaging works.
+    alice
+        .client
+        .send_message(cid.into(), new_id(), "welcome back web bob".into())
+        .await
+        .expect("alice sends post-rejoin message");
+    bob.sync().await.expect("bob decrypts post-rejoin message");
+    let bob_history: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(bob.client.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    assert!(
+        bob_history
+            .iter()
+            .any(|m| m.plaintext_json.contains("before kick")),
+        "bob keeps pre-kick history: {bob_history:?}"
+    );
+    assert!(
+        bob_history
+            .iter()
+            .any(|m| m.plaintext_json.contains("welcome back web bob")),
+        "bob decrypts alice's post-rejoin message: {bob_history:?}"
+    );
+
+    bob.client
+        .send_message(cid.into(), new_id(), "bob is back".into())
+        .await
+        .expect("bob sends post-rejoin message");
+    alice
+        .sync()
+        .await
+        .expect("alice decrypts bob's post-rejoin message");
+    let alice_history: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice.client.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    assert!(
+        alice_history
+            .iter()
+            .any(|m| m.plaintext_json.contains("bob is back")),
+        "alice decrypts bob's post-rejoin message: {alice_history:?}"
+    );
+}

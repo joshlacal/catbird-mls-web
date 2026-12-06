@@ -124,7 +124,7 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
   ds = {records: {}, sends: [], accepted: {}, order: {}, seq: {}, entries: {}, held: [],
     hold: 0, lose: 0, refuse: false, enforce: true, keyGeneration: 1, acks: 0, repoReadAuth: [],
     transitions: [], loseTransition: 0, inventory: {}, welcomes: {}, inbox: {}, welcomeAcks: [],
-    floor: {}, kps: {}, coords: {}, recoveries: {}, acked: {},
+    floor: {}, kps: {}, coords: {}, recoveries: {}, acked: {}, participants: {},
     nextAcceptanceSequencer: null, nextAcceptanceEntry: null};
   globalThis.fetch = async (request) => {
     const reply = (body, status = 200) => {
@@ -221,6 +221,42 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
         return reply({});
       }
       case 'blue.catbird.chat.submitTransition': {
+        if (b?.$type === 'blue.catbird.chat.defs#commitTransitionBody' &&
+            (b.manifest?.participantChanges?.length || 0) > 0) {
+          return reply({error: 'InvalidRequest',
+            message: 'generic commitTransitionBody must not carry participantChanges'}, 400);
+        }
+        const cid = (b.next || b.prior).conversationId;
+        const roster = ds.participants[cid];
+        if (roster) {
+          if (b?.$type === 'blue.catbird.chat.defs#commitTransitionBody') {
+            for (const lc of b.manifest?.leafChanges || []) {
+              if (lc.$type === 'blue.catbird.chat.defs#removeLeaf') {
+                const row = roster.find((p) => p.userDid === lc.userDid);
+                if (row && row.leafCount > 0) row.leafCount -= 1;
+              }
+            }
+          } else if (b?.$type === 'blue.catbird.chat.defs#policyTransitionBody') {
+            for (const pc of b.participantChanges || []) {
+              if (pc.$type === 'blue.catbird.chat.defs#removeParticipant') {
+                const row = roster.find((p) => p.userDid === pc.userDid);
+                if (row && row.leafCount > 0) {
+                  return reply({error: 'InvalidRequest',
+                    message: 'cannot remove participant with active leaves'}, 400);
+                }
+              }
+            }
+            for (const pc of b.participantChanges || []) {
+              if (pc.$type === 'blue.catbird.chat.defs#addParticipant') {
+                roster.push({userDid: pc.userDid, role: pc.role || 'member',
+                  status: pc.status || 'pending', leafCount: 0});
+              } else if (pc.$type === 'blue.catbird.chat.defs#removeParticipant') {
+                const idx = roster.findIndex((p) => p.userDid === pc.userDid);
+                if (idx >= 0) roster.splice(idx, 1);
+              }
+            }
+          }
+        }
         const entry = transition(text);
         if (ds.loseTransition > 0) {
           ds.loseTransition--;
@@ -246,7 +282,9 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
         return reply({items: ds.inbox[device] || [], hasMore: false});
       case 'blue.catbird.chat.getConversationState': {
         const cid = url.searchParams.get('conversationId');
-        return reply({state: {conversationId: cid, coordinates: ds.coords[cid]},
+        const state = {conversationId: cid, coordinates: ds.coords[cid]};
+        if (ds.participants[cid]) state.participants = ds.participants[cid];
+        return reply({state,
           pendingLeafRecoveryRequests: ds.recoveries[cid] || []});
       }
       default: return reply({error: 'NotFound', message: nsid}, 404);
@@ -336,6 +374,8 @@ export function setEntry(cid, entry) {
 }
 export function entryJson(cid, seq) { return JSON.stringify(entryAt(cid, seq)); }
 export function dsTransitions() { return JSON.stringify(ds.transitions); }
+export function serveParticipants(cid, items) { ds.participants[cid] = JSON.parse(items); }
+export function serveCoords(cid, coords) { ds.coords[cid] = JSON.parse(coords); }
 export function welcomeAcks() { return JSON.stringify(ds.welcomeAcks); }
 "#)]
 extern "C" {
@@ -379,6 +419,8 @@ extern "C" {
     fn setEntry(cid: &str, entry: &str);
     fn entryJson(cid: &str, seq: u32) -> String;
     fn dsTransitions() -> String;
+    fn serveParticipants(cid: &str, items: &str);
+    fn serveCoords(cid: &str, coords: &str);
     fn welcomeAcks() -> String;
 }
 struct RestoreFetch;
@@ -3837,5 +3879,276 @@ async fn retained_sender_counter_gap_is_recorded_across_membership_commit() {
     assert_eq!(
         (evidence.expected, evidence.received, evidence.same_epoch),
         (Some(2), 4, false)
+    );
+}
+
+/// Removing a member on web must mirror native `catbird-mls` and `mls-ds` (`commit_leave_ops.rs:44`):
+/// Step 1 emits a generic `#commitTransitionBody` whose `manifest.participantChanges` is empty and
+/// `manifest.leafChanges` drops the target's leaves; Step 2 emits a separate `#policyTransitionBody`
+/// carrying `#removeParticipant` once `leafCount == 0`. If Step 1's HTTP answer is lost, the
+/// subsequent `sync()` recovers Step 1 from the own-Commit journal and completes Step 2.
+#[wasm_bindgen_test]
+async fn removing_a_member_uses_two_step_commit_then_policy_and_recovers_after_lost_commit() {
+    let _restore = install_ds();
+    let (alice, bob, carol) = (did("twostepalice"), did("twostepbob"), did("twostepcarol"));
+    let cid = "00000000-0000-4000-8000-0000000c0098";
+    let members = [
+        (alice.as_str(), ALICE_DEVICE),
+        (bob.as_str(), BOB_DEVICE),
+        (carol.as_str(), CAROL_DEVICE),
+    ];
+    let mut clients = group(&members, cid).await.into_iter();
+    let (alice_client, bob_client) = (clients.next().unwrap(), clients.next().unwrap());
+    drop(clients);
+
+    let initial_roster = json!({
+        alice.as_str(): { "role": "admin", "status": "active" },
+        bob.as_str(): { "role": "member", "status": "active" },
+        carol.as_str(): { "role": "member", "status": "active" },
+    });
+    drop(alice_client);
+    drop(bob_client);
+    for who in [&alice, &bob] {
+        account_db(who)
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &initial_roster.to_string(),
+                    0,
+                )
+            })
+            .unwrap();
+    }
+    let init_coords = stored_coords(&alice, cid).unwrap();
+    serveCoords(cid, &init_coords.to_string());
+    serveParticipants(
+        cid,
+        &json!([
+            { "userDid": alice, "role": "admin", "status": "active", "leafCount": 1 },
+            { "userDid": bob, "role": "member", "status": "active", "leafCount": 1 },
+            { "userDid": carol, "role": "member", "status": "active", "leafCount": 1 },
+        ])
+        .to_string(),
+    );
+
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+    let bob_client = open(&bob, BOB_DEVICE).await;
+
+    // Nominal two-step removal of Carol.
+    alice_client
+        .remove_group_member(true, cid.into(), carol.clone())
+        .await
+        .expect("two-step removal must satisfy mls-ds generic commit rule");
+
+    let commit_entry = entry_at(cid, 2);
+    let policy_entry = entry_at(cid, 3);
+    assert_eq!(commit_entry["$type"], "blue.catbird.chat.defs#commitEntry");
+    assert_eq!(
+        commit_entry["signedRequest"]["body"]["manifest"]["participantChanges"],
+        json!([]),
+        "generic commitTransitionBody must carry zero participantChanges"
+    );
+    assert_eq!(
+        commit_entry["signedRequest"]["body"]["manifest"]["leafChanges"],
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeLeaf",
+            "userDid": carol,
+            "deviceId": CAROL_DEVICE,
+        }])
+    );
+    assert_eq!(policy_entry["$type"], "blue.catbird.chat.defs#policyEntry");
+    assert_eq!(
+        policy_entry["signedRequest"]["body"]["participantChanges"],
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": carol,
+        }])
+    );
+    assert_eq!(
+        policy_entry["signedRequest"]["body"]["prior"],
+        commit_entry["signedRequest"]["body"]["next"]
+    );
+    assert_eq!(
+        policy_entry["signedRequest"]["body"]["next"]["stateVersion"],
+        json!(2)
+    );
+    assert_eq!(
+        policy_entry["signedRequest"]["body"]["next"]["epoch"],
+        json!(2)
+    );
+
+    let alice_row = conversation_row(&alice_client, cid);
+    assert_eq!((alice_row.epoch, alice_row.last_seq), (2, 3));
+
+    // Bob syncs both entries and drops Carol from his verified roster.
+    bob_client.sync().await.unwrap();
+    let bob_row = conversation_row(&bob_client, cid);
+    assert_eq!((bob_row.epoch, bob_row.last_seq), (2, 3));
+    drop(bob_client);
+    let bob_roster: Value = serde_json::from_str(
+        &account_db(&bob)
+            .backend()
+            .get_account_meta(&chat_wire::conversation_roster_key(cid))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        bob_roster.get(&carol).is_none(),
+        "Bob dropped Carol: {bob_roster}"
+    );
+
+    // Lost Step-1 Commit answer when removing Bob: sync recovers Step 1 and completes Step 2.
+    loseNextTransition();
+    alice_client
+        .remove_group_member(true, cid.into(), bob.clone())
+        .await
+        .expect_err("lost Step-1 answer surfaces an error");
+    assert_eq!(
+        entry_at(cid, 4)["$type"],
+        "blue.catbird.chat.defs#commitEntry"
+    );
+    assert_eq!(
+        entry_at(cid, 4)["signedRequest"]["body"]["manifest"]["participantChanges"],
+        json!([])
+    );
+
+    alice_client.sync().await.unwrap();
+    let bob_policy = entry_at(cid, 5);
+    assert_eq!(bob_policy["$type"], "blue.catbird.chat.defs#policyEntry");
+    assert_eq!(
+        bob_policy["signedRequest"]["body"]["participantChanges"],
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": bob,
+        }])
+    );
+    let alice_after = conversation_row(&alice_client, cid);
+    assert_eq!((alice_after.epoch, alice_after.last_seq), (3, 5));
+    drop(alice_client);
+    let alice_roster: Value = serde_json::from_str(
+        &account_db(&alice)
+            .backend()
+            .get_account_meta(&chat_wire::conversation_roster_key(cid))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        alice_roster.get(&bob).is_none(),
+        "Alice dropped Bob: {alice_roster}"
+    );
+}
+
+/// Removing a zero-leaf pending invitee has no MLS leaves to drop and must skip Step 1, emitting
+/// only a `#policyTransitionBody` carrying `#removeParticipant`.
+#[wasm_bindgen_test]
+async fn removing_a_zero_leaf_pending_invitee_uses_policy_transition_only() {
+    let _restore = install_ds();
+    let (alice, bob, dave) = (
+        did("zeroleafalice"),
+        did("zeroleafbob"),
+        did("zeroleafdave"),
+    );
+    let cid = "00000000-0000-4000-8000-0000000c0099";
+    let (alice_client, _bob_client) = conversation(&alice, &bob, cid).await;
+    drop(alice_client);
+    let initial_roster = json!({
+        alice.as_str(): { "role": "admin", "status": "active" },
+        bob.as_str(): { "role": "member", "status": "active" },
+        dave.as_str(): { "role": "member", "status": "pending" },
+    });
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &initial_roster.to_string(),
+                0,
+            )
+        })
+        .unwrap();
+    let init_coords = stored_coords(&alice, cid).unwrap();
+    serveCoords(cid, &init_coords.to_string());
+    serveParticipants(
+        cid,
+        &json!([
+            { "userDid": alice, "role": "admin", "status": "active", "leafCount": 1 },
+            { "userDid": bob, "role": "member", "status": "active", "leafCount": 1 },
+            { "userDid": dave, "role": "member", "status": "pending", "leafCount": 0 },
+        ])
+        .to_string(),
+    );
+
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+    alice_client
+        .remove_group_member(true, cid.into(), dave.clone())
+        .await
+        .expect("removing zero-leaf pending invitee must succeed via policy transition");
+
+    let entry = entry_at(cid, 2);
+    assert_eq!(entry["$type"], "blue.catbird.chat.defs#policyEntry");
+    assert_eq!(
+        entry["signedRequest"]["body"]["participantChanges"],
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": dave,
+        }])
+    );
+    let row = conversation_row(&alice_client, cid);
+    assert_eq!((row.epoch, row.last_seq), (1, 2));
+}
+
+/// `list_members` must report roles from the verified stored roster rather than tagging the local
+/// user as `"admin"` regardless of their real role.
+#[wasm_bindgen_test]
+async fn list_members_reports_verified_roster_roles_not_self_as_admin() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("rolealice"), did("rolebob"));
+    let cid = "00000000-0000-4000-8000-0000000c009a";
+    let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
+    drop(alice_client);
+    drop(bob_client);
+
+    let verified_roster = json!({
+        alice.as_str(): { "role": "admin", "status": "active" },
+        bob.as_str(): { "role": "member", "status": "active" },
+    });
+    for who in [&alice, &bob] {
+        account_db(who)
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &verified_roster.to_string(),
+                    0,
+                )
+            })
+            .unwrap();
+    }
+
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+    let bob_client = open(&bob, BOB_DEVICE).await;
+
+    let role_of = |client: &WasmMlsClient, target: &str| -> String {
+        let rows: Vec<Value> =
+            serde_wasm_bindgen::from_value(client.list_members(cid.into()).unwrap()).unwrap();
+        rows.into_iter()
+            .find(|r| r["did"].as_str() == Some(target))
+            .expect("member present")["role"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    assert_eq!(role_of(&alice_client, &alice), "admin");
+    assert_eq!(role_of(&alice_client, &bob), "member");
+    assert_eq!(
+        role_of(&bob_client, &alice),
+        "admin",
+        "non-admin must see real admin as admin"
+    );
+    assert_eq!(
+        role_of(&bob_client, &bob),
+        "member",
+        "non-admin must not see self as admin"
     );
 }

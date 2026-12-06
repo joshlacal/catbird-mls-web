@@ -449,7 +449,7 @@ fn inventory_rate_limited(error: &MLSError) -> bool {
 
 /// The protocol error code of an `mls-ds` refusal (a `ds_post_json` or `ds_signed_get` failure
 /// reads "<METHOD> <nsid> returned HTTP <status>: <error JSON>"); `None` for any other error.
-fn refusal_code(error: &MLSError) -> Option<String> {
+pub(crate) fn refusal_code(error: &MLSError) -> Option<String> {
     let MLSError::Internal(message) = error else {
         return None;
     };
@@ -3384,12 +3384,43 @@ impl WasmMlsClient {
                 .await?;
             applied = entries_applied;
             inline_state_opt = state_snap;
-            // Within its entries only a verified reset moves the row to another group.
+            // Within its entries either a verified reset moves the row to another group or a
+            // self-removing Commit marks this device's local MLS group inactive in place.
             let retired = match self.require_db_mls()?.backend().get_conversation(cid)? {
-                Some(row) if row.group_id != convo.group_id => self.is_retired(&row)?,
-                _ => false,
+                Some(row) => self.is_retired(&row)?,
+                None => false,
             };
             if !retired {
+                let mut state_for_recovery = inline_state_opt;
+                let (removed_any, removal_gap) = self
+                    .complete_participant_removals_with_state(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        cid,
+                        state_for_recovery.as_ref(),
+                    )
+                    .await?;
+                if removed_any {
+                    // A policy transition mutated server coordinates, invalidating the snapshot.
+                    state_for_recovery = None;
+                }
+                if removal_gap {
+                    if let Some(convo_now) =
+                        self.require_db_mls()?.backend().get_conversation(cid)?
+                    {
+                        let (gap_applied, _) = self
+                            .read_room_entries_locked(
+                                session_token,
+                                canonical_dev_id,
+                                signer,
+                                &convo_now,
+                            )
+                            .await?;
+                        applied = applied.saturating_add(gap_applied);
+                    }
+                }
                 let (recovered, cached_state_resp) = self
                     .fulfill_leaf_recovery_with_state(
                         session_token,
@@ -3397,7 +3428,7 @@ impl WasmMlsClient {
                         signer,
                         auth_gen,
                         cid,
-                        inline_state_opt,
+                        state_for_recovery,
                         None,
                     )
                     .await?;
@@ -3698,19 +3729,20 @@ impl WasmMlsClient {
         Ok(record)
     }
 
-    /// `row` holds no MLS group and is not closed: a verified reset retired this device's leaf
-    /// ([`Self::apply_reset_activation`]). Only a verified recovery Welcome joins it again
-    /// ([`Self::join_pending_welcome`]); until then this device owes its own recovery request
-    /// ([`Self::ensure_own_leaf_recovery`]).
+    /// `row` holds no active MLS group and is not closed: a verified reset erased this device's
+    /// group ([`Self::apply_reset_activation`]), or a Commit removed this device's leaf (leaving
+    /// an inactive `MlsGroup` in `openmls_kv`). Only a verified recovery/rejoin Welcome joins it
+    /// again ([`Self::join_pending_welcome`]); until then this device owes its own recovery
+    /// request when it is still an active participant ([`Self::ensure_own_leaf_recovery`]).
     fn is_retired(&self, row: &ConversationRow) -> Result<bool, MLSError> {
         if self.is_conversation_closed(&row.conversation_id)? {
             return Ok(false);
         }
         let provider = self.require_db_mls()?.openmls_provider()?;
         Ok(
-            MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
+            !MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
                 .map_err(|e| MLSError::Internal(format!("load conversation group: {e:?}")))?
-                .is_none(),
+                .is_some_and(|group| group.is_active()),
         )
     }
 
@@ -4665,6 +4697,20 @@ impl WasmMlsClient {
         let (fulfiller_key, attestation, leaf_dids) = {
             let overlay = KvWriteOverlay::new(db.backend());
             let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+            // Same-generation rejoin after a kick leaves the previous inactive `MlsGroup` under
+            // the same `group_id`; OpenMLS refuses to stage a Welcome when a group with the same
+            // ID already exists (`GroupAlreadyExists`), so erase it in the read-only overlay
+            // before staging. OPFS is untouched until `write_tx`.
+            if let Some(old_row) = retired {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+            }
             let (staged, attestation) = stage_welcome(&provider, welcome_bytes, operation_secs)?;
             let mut fulfiller_key = None;
             let mut leaf_dids = Vec::new();
@@ -4765,6 +4811,19 @@ impl WasmMlsClient {
         .await?;
         db.write_tx(|tx| {
             let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+            // Erase any inactive pre-kick `MlsGroup` atomically inside `write_tx` before OpenMLS
+            // stages the rejoin Welcome (`GroupAlreadyExists`), so failure rolls back cleanly and
+            // no stale pre-kick state leaks across the rejoin boundary.
+            if let Some(old_row) = retired {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+            }
             let (staged, _) = stage_welcome(&provider, welcome_bytes, operation_secs)?;
             let sender = staged
                 .welcome_sender()
@@ -4834,6 +4893,9 @@ impl WasmMlsClient {
             tx.delete_account_meta(&chat_wire::own_leaf_recovery_key(cid))?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next.to_string(), ts)
         })?;
+        if let Some(old_row) = retired {
+            self.evict_epoch_roster_cache(&old_row.group_id);
+        }
         Ok(next)
     }
 
@@ -7014,6 +7076,13 @@ impl WasmMlsClient {
                             pending.kv_batch.apply(tx)?;
                             group = load()?;
                             merged = true;
+                            if kind == SignedMutationKind::CommitTransition {
+                                if let Some(target_did) = &pending.removed_participant_did {
+                                    crate::wasm_client_mutations::put_participant_removal(
+                                        tx, cid, target_did,
+                                    )?;
+                                }
+                            }
                         }
                     }
                     None if local_epoch < epoch => {
@@ -7077,7 +7146,17 @@ impl WasmMlsClient {
                     .merge_staged_commit(&provider, *staged)
                     .map_err(|e| refused(&format!("merge: {e:?}")))?;
                 merged = true;
-                chat_wire::require_coordinate_names_group(&next, &group, &provider)?;
+                // A Commit removing this device merges as public state only (OpenMLS): the removed
+                // device never derives the new epoch's transcript hash and confirmation tag, so it
+                // checks the group and epoch `next` names. Every other device checks the full MLS
+                // state.
+                if !kicked {
+                    chat_wire::require_coordinate_names_group(&next, &group, &provider)?;
+                } else if chat_wire::json_bytes(&next["groupId"])? != group.group_id().as_slice()
+                    || next["epoch"].as_u64() != Some(group.epoch().as_u64())
+                {
+                    return Err(refused("next does not name the merged group"));
+                }
                 if next["generation"].as_i64() != Some(c.generation)
                     || next["stateVersion"].as_i64()
                         != body["prior"]["stateVersion"]

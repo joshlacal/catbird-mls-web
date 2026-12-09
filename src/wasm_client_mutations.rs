@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use futures_util::stream::{self, StreamExt};
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -52,6 +53,7 @@ use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREA
 use crate::wasm_client_sync::{
     apply_verified_roster_effects, consume_verified_join_add, purge_pending_join_adds_for_dids,
     record_invite_link_removals, refusal_code, store_roster, stored_roster,
+    MAX_CONCURRENT_ROOM_TASKS,
 };
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE, CIPHERSUITE_NAME};
@@ -3607,25 +3609,35 @@ impl WasmMlsClient {
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        let mut total = 0u32;
+        let mut open_cids = Vec::with_capacity(convos.len());
         for convo in convos {
-            if self.is_conversation_closed(&convo.conversation_id)? {
-                continue;
-            }
-            if let Ok(done) = self
-                .fulfill_pending_group_leave_for_conversation(
-                    &session_token,
-                    &canonical_dev_id,
-                    &signer,
-                    auth_gen,
-                    &convo.conversation_id,
-                )
-                .await
-            {
-                total = total.saturating_add(done);
+            if !self.is_conversation_closed(&convo.conversation_id)? {
+                open_cids.push(convo.conversation_id);
             }
         }
-        Ok(total)
+        let counts: Vec<u32> = stream::iter(open_cids)
+            .map(|cid| {
+                let session_token = &session_token;
+                let canonical_dev_id = &canonical_dev_id;
+                let signer = &signer;
+                async move {
+                    self.fulfill_pending_group_leave_for_conversation(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        &cid,
+                    )
+                    .await
+                    .unwrap_or(0)
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
+            .await;
+        Ok(counts
+            .into_iter()
+            .fold(0u32, |acc, done| acc.saturating_add(done)))
     }
 
     pub(crate) async fn fulfill_pending_group_leave_for_conversation(
@@ -3957,109 +3969,140 @@ impl WasmMlsClient {
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        let mut updated = 0u32;
-        for convo in convos {
-            let cid = &convo.conversation_id;
-            if self.is_conversation_closed(cid)? {
-                continue;
-            }
-            let Ok(convo_uuid) = uuid_v4(cid, "conversationId") else {
-                continue;
-            };
-            let Ok(prior) = self.load_or_build_conversation_coords(cid) else {
-                continue;
-            };
-            let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
-            let prior_epoch = prior["epoch"].as_u64().unwrap_or(0);
-            let prior_gen = prior["generation"].as_i64().unwrap_or(0);
-            let (Ok(prior_gch), Ok(prior_ctag)) = (
-                chat_wire::json_bytes(&prior["groupContextHash"]),
-                chat_wire::json_bytes(&prior["confirmationTag"]),
-            ) else {
-                continue;
-            };
-            let transition_uuid = uuid::Uuid::new_v4();
-            let transition_id = transition_uuid.to_string();
-            let db = self.require_db_mls()?;
-            let staged_opt = {
-                let backend = db.backend();
-                let overlay = KvWriteOverlay::new(backend);
-                let inner_opt = {
-                    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
-                    let Some(mut group) =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+        let cids: Vec<String> = convos.into_iter().map(|c| c.conversation_id).collect();
+        let results: Vec<Result<bool, MLSError>> = stream::iter(cids)
+            .map(|cid| {
+                let session_token = &session_token;
+                let canonical_dev_id = &canonical_dev_id;
+                let signer = &signer;
+                let target_scoped = &target_scoped;
+                async move {
+                    let _guard = self.room_sync.acquire(&cid).await;
+                    let Some(convo) = self.require_db_mls()?.backend().get_conversation(&cid)?
                     else {
-                        continue;
+                        return Ok(false);
                     };
-                    let mut target_leaves = Vec::new();
-                    let mut removed_leaves = Vec::new();
-                    for m in group.members() {
-                        if std::str::from_utf8(m.credential.serialized_content())
-                            == Ok(target_scoped.as_str())
-                        {
-                            target_leaves.push(m.index);
-                            removed_leaves.push(json!({
-                                "$type": "blue.catbird.chat.defs#removeLeaf",
-                                "userDid": self.account_did,
-                                "deviceId": target_device_id,
-                            }));
-                        }
+                    if self.is_conversation_closed(&cid)? {
+                        return Ok(false);
                     }
-                    if target_leaves.is_empty() {
-                        None
-                    } else {
-                        let prior_metadata =
-                            wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
-                                backend, cid, &mut group, &provider,
-                            )?;
-                        let aad_prior = chat_wire::build_aad_prior_coordinate(
-                            &convo_uuid,
-                            &convo.group_id,
-                            prior_gen,
-                            prior_sv,
-                            prior_epoch as i64,
-                            &prior_gch,
-                            &prior_ctag,
-                        );
-                        let commit_aad_val = json!({
-                            "protocolVersion": "1",
-                            "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
-                            "generation": prior_gen,
-                            "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
-                            "prior": aad_prior,
-                        });
-                        let commit_aad_bytes = canonical_commit_aad_bytes(&commit_aad_val)
-                            .map_err(|e| MLSError::Cryptography(format!("commit AAD: {e}")))?;
-                        group.set_aad(commit_aad_bytes);
-                        let (commit_msg, _, _) = group
-                            .remove_members(&provider, &signer, &target_leaves)
-                            .map_err(|e| {
-                                MLSError::Cryptography(format!("remove_members: {e:?}"))
-                            })?;
-                        group
-                            .merge_pending_commit(&provider)
-                            .map_err(|e| MLSError::Cryptography(format!("merge_commit: {e:?}")))?;
-                        group.set_aad(Vec::new());
-                        let commit_bytes = commit_msg
-                            .tls_serialize_detached()
-                            .map_err(|e| MLSError::Internal(format!("serialize commit: {e:?}")))?;
-                        let next_epoch = group.epoch().as_u64();
-                        let (next_gch, next_ctag) =
-                            chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
-                        let carried_snap =
-                            wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
-                                prior_metadata,
-                                &mut group,
-                                &provider,
-                                &convo.group_id,
-                                &convo_uuid,
-                                prior_gen,
-                                next_epoch,
-                                &next_gch,
-                                &next_ctag,
-                            )?;
-                        Some((
+                    let Ok(convo_uuid) = uuid_v4(&cid, "conversationId") else {
+                        return Ok(false);
+                    };
+                    let Ok(prior) = self.load_or_build_conversation_coords(&cid) else {
+                        return Ok(false);
+                    };
+                    let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
+                    let prior_epoch = prior["epoch"].as_u64().unwrap_or(0);
+                    let prior_gen = prior["generation"].as_i64().unwrap_or(0);
+                    let (Ok(prior_gch), Ok(prior_ctag)) = (
+                        chat_wire::json_bytes(&prior["groupContextHash"]),
+                        chat_wire::json_bytes(&prior["confirmationTag"]),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let transition_uuid = uuid::Uuid::new_v4();
+                    let transition_id = transition_uuid.to_string();
+                    let staged_opt = {
+                        let db = self.require_db_mls()?;
+                        let backend = db.backend();
+                        let overlay = KvWriteOverlay::new(backend);
+                        let inner_opt = {
+                            let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+                            let Some(mut group) = MlsGroup::load(
+                                provider.storage(),
+                                &GroupId::from_slice(&convo.group_id),
+                            )
+                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                            else {
+                                return Ok(false);
+                            };
+                            let mut target_leaves = Vec::new();
+                            let mut removed_leaves = Vec::new();
+                            for m in group.members() {
+                                if std::str::from_utf8(m.credential.serialized_content())
+                                    == Ok(target_scoped.as_str())
+                                {
+                                    target_leaves.push(m.index);
+                                    removed_leaves.push(json!({
+                                        "$type": "blue.catbird.chat.defs#removeLeaf",
+                                        "userDid": self.account_did,
+                                        "deviceId": target_device_id,
+                                    }));
+                                }
+                            }
+                            if target_leaves.is_empty() {
+                                None
+                            } else {
+                                let prior_metadata =
+                                    wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
+                                        backend, &cid, &mut group, &provider,
+                                    )?;
+                                let aad_prior = chat_wire::build_aad_prior_coordinate(
+                                    &convo_uuid,
+                                    &convo.group_id,
+                                    prior_gen,
+                                    prior_sv,
+                                    prior_epoch as i64,
+                                    &prior_gch,
+                                    &prior_ctag,
+                                );
+                                let commit_aad_val = json!({
+                                    "protocolVersion": "1",
+                                    "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+                                    "generation": prior_gen,
+                                    "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
+                                    "prior": aad_prior,
+                                });
+                                let commit_aad_bytes = canonical_commit_aad_bytes(&commit_aad_val)
+                                    .map_err(|e| {
+                                        MLSError::Cryptography(format!("commit AAD: {e}"))
+                                    })?;
+                                group.set_aad(commit_aad_bytes);
+                                let (commit_msg, _, _) = group
+                                    .remove_members(&provider, signer, &target_leaves)
+                                    .map_err(|e| {
+                                        MLSError::Cryptography(format!("remove_members: {e:?}"))
+                                    })?;
+                                group.merge_pending_commit(&provider).map_err(|e| {
+                                    MLSError::Cryptography(format!("merge_commit: {e:?}"))
+                                })?;
+                                group.set_aad(Vec::new());
+                                let commit_bytes =
+                                    commit_msg.tls_serialize_detached().map_err(|e| {
+                                        MLSError::Internal(format!("serialize commit: {e:?}"))
+                                    })?;
+                                let next_epoch = group.epoch().as_u64();
+                                let (next_gch, next_ctag) =
+                                    chat_wire::compute_group_context_hash_and_tag(
+                                        &group, &provider,
+                                    )?;
+                                let carried_snap =
+                                    wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
+                                        prior_metadata,
+                                        &mut group,
+                                        &provider,
+                                        &convo.group_id,
+                                        &convo_uuid,
+                                        prior_gen,
+                                        next_epoch,
+                                        &next_gch,
+                                        &next_ctag,
+                                    )?;
+                                Some((
+                                    commit_aad_val,
+                                    commit_bytes,
+                                    removed_leaves,
+                                    next_epoch,
+                                    next_gch,
+                                    next_ctag,
+                                    carried_snap,
+                                ))
+                            }
+                        };
+                        inner_opt.map(|inner| (inner, overlay.into_batch()))
+                    };
+                    let Some((
+                        (
                             commit_aad_val,
                             commit_bytes,
                             removed_leaves,
@@ -4067,83 +4110,76 @@ impl WasmMlsClient {
                             next_gch,
                             next_ctag,
                             carried_snap,
-                        ))
-                    }
-                };
-                inner_opt.map(|inner| (inner, overlay.into_batch()))
-            };
-            let Some((
-                (
-                    commit_aad_val,
-                    commit_bytes,
-                    removed_leaves,
-                    next_epoch,
-                    next_gch,
-                    next_ctag,
-                    carried_snap,
-                ),
-                kv_batch,
-            )) = staged_opt
-            else {
-                continue;
-            };
-            let next_coords = json!({
-                "conversationId": cid,
-                "generation": prior_gen,
-                "stateVersion": prior_sv + 1,
-                "groupId": { "$bytes": STANDARD.encode(&convo.group_id) },
-                "epoch": next_epoch,
-                "groupContextHash": { "$bytes": STANDARD.encode(next_gch) },
-                "confirmationTag": { "$bytes": STANDARD.encode(&next_ctag) },
-                "lifecycle": "active",
-            });
-            let commit_sha256: [u8; 32] = Sha256::digest(&commit_bytes).into();
-            let body = json!({
-                "$type": "blue.catbird.chat.defs#commitTransitionBody",
-                "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
-                "transitionId": transition_id,
-                "idempotencyKey": transition_id,
-                "actorDid": self.account_did,
-                "actorDeviceId": canonical_dev_id,
-                "keyId": derive_key_id(signer.public()),
-                "authGeneration": auth_gen,
-                "signedAt": chat_wire::now_rfc3339_millis(),
-                "prior": prior,
-                "next": next_coords,
-                "aad": commit_aad_val,
-                "manifest": {
-                    "participantChanges": [],
-                    "leafChanges": removed_leaves,
-                },
-                "commit": {
-                    "framing": "mlsMessage",
-                    "contentType": "publicMessageCommit",
-                    "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
-                    "sha256": STANDARD.encode(commit_sha256),
-                },
-                "metadataSnapshot": carried_snap,
-            });
-            let pending = chat_wire::PendingCommitTransition {
-                conversation_id: cid.clone(),
-                transition_id,
-                commit_sha256,
-                prior,
-                next: next_coords,
-                kv_batch,
-                removed_participant_did: None,
-            };
-            if self
-                .submit_own_commit(
-                    &session_token,
-                    &canonical_dev_id,
-                    auth_gen,
-                    &signer,
-                    &body,
-                    pending,
-                )
-                .await
-                .is_ok()
-            {
+                        ),
+                        kv_batch,
+                    )) = staged_opt
+                    else {
+                        return Ok(false);
+                    };
+                    let next_coords = json!({
+                        "conversationId": cid,
+                        "generation": prior_gen,
+                        "stateVersion": prior_sv + 1,
+                        "groupId": { "$bytes": STANDARD.encode(&convo.group_id) },
+                        "epoch": next_epoch,
+                        "groupContextHash": { "$bytes": STANDARD.encode(next_gch) },
+                        "confirmationTag": { "$bytes": STANDARD.encode(next_ctag) },
+                        "lifecycle": "active",
+                    });
+                    let commit_sha256: [u8; 32] = Sha256::digest(&commit_bytes).into();
+                    let body = json!({
+                        "$type": "blue.catbird.chat.defs#commitTransitionBody",
+                        "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
+                        "transitionId": transition_id,
+                        "idempotencyKey": transition_id,
+                        "actorDid": self.account_did,
+                        "actorDeviceId": canonical_dev_id,
+                        "keyId": derive_key_id(signer.public()),
+                        "authGeneration": auth_gen,
+                        "signedAt": chat_wire::now_rfc3339_millis(),
+                        "prior": prior,
+                        "next": next_coords,
+                        "aad": commit_aad_val,
+                        "manifest": {
+                            "participantChanges": [],
+                            "leafChanges": removed_leaves,
+                        },
+                        "commit": {
+                            "framing": "mlsMessage",
+                            "contentType": "publicMessageCommit",
+                            "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
+                            "sha256": STANDARD.encode(commit_sha256),
+                        },
+                        "metadataSnapshot": carried_snap,
+                    });
+                    let pending = chat_wire::PendingCommitTransition {
+                        conversation_id: cid,
+                        transition_id,
+                        commit_sha256,
+                        prior,
+                        next: next_coords,
+                        kv_batch,
+                        removed_participant_did: None,
+                    };
+                    Ok(self
+                        .submit_own_commit(
+                            session_token,
+                            canonical_dev_id,
+                            auth_gen,
+                            signer,
+                            &body,
+                            pending,
+                        )
+                        .await
+                        .is_ok())
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
+            .await;
+        let mut updated = 0u32;
+        for res in results {
+            if res? {
                 updated = updated.saturating_add(1);
             }
         }

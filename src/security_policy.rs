@@ -50,6 +50,21 @@ pub fn validate_optional_raster_image_mime(
     }
 }
 
+/// Returns `true` only when `roster` is a verified stored roster in which `actor_did` is an
+/// active admin. Used to gate `MetadataTransition` loosening of `historyBackup` from `false` to
+/// `true` (`17596a00` / SOL `a070d8e3`): both non-admin members and devices with an unverified
+/// (`None`) roster fail closed (`false`).
+pub fn metadata_transition_may_loosen_history_backup(
+    roster: Option<&serde_json::Value>,
+    actor_did: &str,
+) -> bool {
+    let Some(roster) = roster else {
+        return false;
+    };
+    roster[actor_did]["status"].as_str() == Some("active")
+        && roster[actor_did]["role"].as_str() == Some("admin")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +120,39 @@ mod tests {
                 "expected MIME `{bad:?}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn metadata_transition_backup_loosening_requires_verified_active_admin() {
+        let roster = serde_json::json!({
+            "did:plc:admin": { "status": "active", "role": "admin" },
+            "did:plc:member": { "status": "active", "role": "member" },
+            "did:plc:removed": { "status": "removed", "role": "admin" },
+            "did:plc:pending": { "status": "pending", "role": "admin" },
+        });
+        assert!(metadata_transition_may_loosen_history_backup(
+            Some(&roster),
+            "did:plc:admin"
+        ));
+        assert!(!metadata_transition_may_loosen_history_backup(
+            Some(&roster),
+            "did:plc:member"
+        ));
+        assert!(!metadata_transition_may_loosen_history_backup(
+            Some(&roster),
+            "did:plc:removed"
+        ));
+        assert!(!metadata_transition_may_loosen_history_backup(
+            Some(&roster),
+            "did:plc:pending"
+        ));
+        assert!(!metadata_transition_may_loosen_history_backup(
+            Some(&roster),
+            "did:plc:unknown"
+        ));
+        assert!(
+            !metadata_transition_may_loosen_history_backup(None, "did:plc:admin"),
+            "missing stored roster must fail closed even for an admin actor"
+        );
     }
 }

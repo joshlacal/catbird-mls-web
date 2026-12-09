@@ -4859,12 +4859,12 @@ impl WasmMlsClient {
                 let row = chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, ts)?;
                 title = row.title.clone();
                 tx.upsert_group_metadata(&row)?;
+                tx.put_account_meta(
+                    &format!("metadata_snapshot_json:{cid}"),
+                    &snapshot.to_string(),
+                    ts,
+                )?;
             }
-            tx.put_account_meta(
-                &format!("metadata_snapshot_json:{cid}"),
-                &snapshot.to_string(),
-                ts,
-            )?;
             tx.upsert_conversation(&ConversationRow {
                 conversation_id: cid.to_string(),
                 group_id: group.group_id().as_slice().to_vec(),
@@ -9596,9 +9596,8 @@ impl WasmMlsClient {
                 None => false,
             };
             if kind == SignedMutationKind::PolicyTransition && steps {
-                if let Some(roster) = stored_roster(db.backend(), cid)? {
-                    chat_wire::require_active_admin(Some(&roster), actor, cid)?;
-                }
+                let roster = stored_roster(db.backend(), cid)?;
+                chat_wire::require_active_admin(roster.as_ref(), actor, cid)?;
             }
             let is_acceptance = kind == SignedMutationKind::ParticipantAcceptance;
             let authorization = match invitation_seq.filter(|_| is_acceptance) {
@@ -9628,6 +9627,11 @@ impl WasmMlsClient {
                     .ok_or_else(|| MLSError::group_not_found(cid))?;
                 if kind == SignedMutationKind::MetadataTransition && steps {
                     let snapshot = &verified["metadataSnapshot"];
+                    let allow_backup_loosen =
+                        crate::security_policy::metadata_transition_may_loosen_history_backup(
+                            stored_roster(tx, cid)?.as_ref(),
+                            actor,
+                        );
                     let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
                     if let Some(mut group) =
                         MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
@@ -9643,16 +9647,21 @@ impl WasmMlsClient {
                             )?;
                             c.title = row.title.clone();
                             wasm_archive_policy::accept_snapshot(
-                                tx, cid, entry_seq, &meta, true, ts,
+                                tx,
+                                cid,
+                                entry_seq,
+                                &meta,
+                                allow_backup_loosen,
+                                ts,
                             )?;
                             tx.upsert_group_metadata(&row)?;
+                            tx.put_account_meta(
+                                &format!("metadata_snapshot_json:{cid}"),
+                                &snapshot.to_string(),
+                                ts,
+                            )?;
                         }
                     }
-                    tx.put_account_meta(
-                        &format!("metadata_snapshot_json:{cid}"),
-                        &snapshot.to_string(),
-                        ts,
-                    )?;
                 }
                 if let Some(next) = next.as_ref().filter(|_| steps) {
                     tx.put_account_meta(

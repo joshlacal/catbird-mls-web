@@ -838,6 +838,11 @@ impl WasmMlsClient {
     }
 
     pub(crate) async fn approve_device_impl(&self, target_device_id: &str) -> Result<(), MLSError> {
+        if self.is_device_pending_approval_impl()? {
+            return Err(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            });
+        }
         let target_uuid = uuid_v4(target_device_id, "targetDeviceId")?;
         let canonical_target = target_uuid.hyphenated().to_string();
         let (session_token, actor_dev_id) = self.require_live_session()?;
@@ -881,22 +886,6 @@ impl WasmMlsClient {
             .ok_or_else(|| {
                 MLSError::Cryptography("target device missing valid authGeneration".into())
             })?;
-        let authorized_pds = self
-            .verify_peer_device_keys_via_pds(&session_token, &self.account_did)
-            .await?;
-        let pds_match = authorized_pds
-            .iter()
-            .find(|(dev_id, _)| dev_id == &canonical_target)
-            .ok_or_else(|| {
-                MLSError::Cryptography(format!(
-                    "target device {canonical_target} missing verified PDS blue.catbird.chat.device record"
-                ))
-            })?;
-        if pds_match.1 != ds_pub_key {
-            return Err(MLSError::Cryptography(format!(
-                "target device {canonical_target} signaturePublicKey mismatch between mls-ds and PDS"
-            )));
-        }
         self.approve_device_with_key_impl(&canonical_target, &ds_pub_key, target_auth_gen)
             .await
     }
@@ -907,6 +896,11 @@ impl WasmMlsClient {
         target_signature_public_key: &[u8],
         target_auth_generation: i64,
     ) -> Result<(), MLSError> {
+        if self.is_device_pending_approval_impl()? {
+            return Err(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            });
+        }
         let target_uuid = uuid_v4(target_device_id, "targetDeviceId")?;
         let canonical_target = target_uuid.hyphenated().to_string();
         if target_signature_public_key.len() != 32 {
@@ -922,6 +916,22 @@ impl WasmMlsClient {
             return Err(MLSError::invalid_input(
                 "cannot self-approve the current device",
             ));
+        }
+        let authorized_pds = self
+            .verify_peer_device_keys_via_pds(&session_token, &self.account_did)
+            .await?;
+        let pds_match = authorized_pds
+            .iter()
+            .find(|(dev_id, _)| dev_id == &canonical_target)
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!(
+                    "target device {canonical_target} missing verified PDS blue.catbird.chat.device record"
+                ))
+            })?;
+        if pds_match.1 != target_signature_public_key {
+            return Err(MLSError::Cryptography(format!(
+                "target device {canonical_target} signaturePublicKey mismatch between mls-ds and PDS"
+            )));
         }
         let (signer, actor_auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
         let body = json!({

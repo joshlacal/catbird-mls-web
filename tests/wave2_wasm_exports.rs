@@ -2321,8 +2321,67 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         .iter()
         .any(|d| d.device_id == dev2_id && d.status == "pending_approval" && d.is_current_device));
 
-    // 3. Sibling `dev1` attempts `approveDevice` while PDS `sync.getRecord` serves a tampered CARv1:
-    //    `D-1` CARv1 MST/value verification MUST reject before signing `#deviceApprovalBody`.
+    // 3. Pending device `dev2` must fail closed on both `approveDevice` and `approveDeviceWithKey`
+    //    before issuing any network call (`f960d8bb` / SOL `210a4891`).
+    let calls_before_pending_approve = WORLD.with(|c| c.borrow().calls.clone());
+    let pending_approve_err = dev2
+        .approve_device(dev1_id.into())
+        .await
+        .expect_err("pending_approval approveDevice must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        pending_approve_err.contains("DevicePendingApproval"),
+        "{pending_approve_err}"
+    );
+    let forged_key = [0x42u8; 32];
+    let pending_approve_key_err = dev2
+        .approve_device_with_key(dev1_id.into(), &forged_key, 1)
+        .await
+        .expect_err("pending_approval approveDeviceWithKey must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        pending_approve_key_err.contains("DevicePendingApproval"),
+        "{pending_approve_key_err}"
+    );
+    WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before_pending_approve));
+
+    // 3b. Active `dev1` calling `approveDeviceWithKey` with an unverified/mismatched key or
+    //     unregistered device ID must fail closed without submitting `approveDevice`.
+    let approve_calls_before_forged = call_count("blue.catbird.chat.approveDevice");
+    let mismatched_key_err = dev1
+        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+        .await
+        .expect_err("approveDeviceWithKey must reject key mismatch against PDS")
+        .as_string()
+        .unwrap();
+    assert!(
+        mismatched_key_err.contains("mismatch") || mismatched_key_err.contains("PDS"),
+        "{mismatched_key_err}"
+    );
+    let unknown_dev_err = dev1
+        .approve_device_with_key(
+            "00000000-0000-4000-8000-000000000199".into(),
+            &forged_key,
+            1,
+        )
+        .await
+        .expect_err("approveDeviceWithKey must reject unknown device missing from PDS")
+        .as_string()
+        .unwrap();
+    assert!(
+        unknown_dev_err.contains("missing verified PDS"),
+        "{unknown_dev_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.approveDevice"),
+        approve_calls_before_forged,
+        "rejected approveDeviceWithKey calls must never submit approveDevice"
+    );
+
+    // 3c. Sibling `dev1` attempts `approveDevice` and `approveDeviceWithKey` while PDS `sync.getRecord`
+    //     serves a tampered CARv1: `D-1` CARv1 MST/value verification MUST reject before signing `#deviceApprovalBody`.
     WORLD.with(|c| {
         c.borrow_mut().repo_proof_fault = Some((
             did.clone(),
@@ -2339,6 +2398,21 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     assert!(
         tamper_err.contains("CARv1") || tamper_err.contains("I4"),
         "{tamper_err}"
+    );
+    let tamper_key_err = dev1
+        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+        .await
+        .expect_err("approveDeviceWithKey must reject tampered CARv1 repo_proof (D-1)")
+        .as_string()
+        .unwrap();
+    assert!(
+        tamper_key_err.contains("CARv1") || tamper_key_err.contains("I4"),
+        "{tamper_key_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.approveDevice"),
+        approve_calls_before_forged,
+        "tampered CARv1 must never submit approveDevice"
     );
 
     // Clear fault -> `dev1.approve_device(dev2)` verifies CARv1 proof and promotes `dev2`.

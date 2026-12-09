@@ -1759,12 +1759,15 @@ impl WasmMlsClient {
             })
             .map_err(|e| MLSError::Internal(format!("build MLSAudioEmbed: {e}")))?
         } else {
+            let canonical_mime =
+                crate::security_policy::validate_raster_image_mime(&uploaded.mime_type)
+                    .map_err(MLSError::invalid_input)?;
             MLSEmbedData::image(MLSImageEmbed {
                 blob_id: uploaded.locator.clone(),
                 key: uploaded.symmetric_key.clone(),
                 iv: uploaded.iv.clone(),
                 sha256: sha256_hex,
-                content_type: uploaded.mime_type.clone(),
+                content_type: canonical_mime.to_owned(),
                 size: uploaded.ciphertext_size as usize,
                 width: width.unwrap_or(0),
                 height: height.unwrap_or(0),

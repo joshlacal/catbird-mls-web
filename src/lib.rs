@@ -35,6 +35,7 @@
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
 pub mod protocol;
+pub mod security_policy;
 
 pub use protocol::{
     clean_leaf_capabilities, validate_local_state_generation, LocalStateOpenAction,
@@ -1514,9 +1515,9 @@ mod legacy_orchestrator_shim {
     ) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
         crate::browser_session::run(async move {
             request_runtime::require_ordinary_access(&convo_id).await?;
-            if !content_type.starts_with("image/") {
-                return Err(js_err!("Unsupported image content type: {}", content_type));
-            }
+            let content_type = crate::security_policy::validate_raster_image_mime(&content_type)
+                .map_err(|e| js_err!("Unsupported image content type: {}", e))?
+                .to_owned();
             if data.len() > 10 * 1024 * 1024 {
                 return Err(js_err!("Image too large (max 10MB)"));
             }
@@ -1564,6 +1565,8 @@ mod legacy_orchestrator_shim {
         content_type: String,
     ) -> impl std::future::Future<Output = Result<String, JsValue>> {
         crate::browser_session::run(async move {
+            let canonical_mime = crate::security_policy::validate_raster_image_mime(&content_type)
+                .map_err(|e| js_err!("Unsupported image content type: {}", e))?;
             request_runtime::require_ordinary_access(&convo_id).await?;
             let api_client = with_state(|s| Ok(Arc::clone(&s.api_client)))?;
             let key = base64::engine::general_purpose::STANDARD
@@ -1581,7 +1584,7 @@ mod legacy_orchestrator_shim {
 
             Ok(format!(
                 "data:{};base64,{}",
-                content_type,
+                canonical_mime,
                 base64::engine::general_purpose::STANDARD.encode(plaintext)
             ))
         })
@@ -1877,10 +1880,23 @@ mod legacy_orchestrator_shim {
 
         match text {
             Some((title, description)) => {
-                let avatar_b64 = avatar
-                    .as_ref()
-                    .map(|(b, _ct)| base64::engine::general_purpose::STANDARD.encode(b));
-                let avatar_ct = avatar.as_ref().and_then(|(_, ct)| ct.clone());
+                let sanitized_avatar = avatar.as_ref().and_then(|(b, ct)| {
+                    let canonical_ct = match ct.as_deref() {
+                        Some(raw) => {
+                            match crate::security_policy::validate_raster_image_mime(raw) {
+                                Ok(valid) => Some(valid.to_owned()),
+                                Err(_) => return None,
+                            }
+                        }
+                        None => None,
+                    };
+                    Some((
+                        base64::engine::general_purpose::STANDARD.encode(b),
+                        canonical_ct,
+                    ))
+                });
+                let avatar_b64 = sanitized_avatar.as_ref().map(|(b, _)| b.clone());
+                let avatar_ct = sanitized_avatar.and_then(|(_, ct)| ct);
                 to_js(&serde_json::json!({
                     "title": title,
                     "description": description,
@@ -1914,6 +1930,12 @@ mod legacy_orchestrator_shim {
     ) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
         crate::browser_session::run(async move {
             use catbird_mls::metadata;
+
+            let avatar_content_type = crate::security_policy::validate_optional_raster_image_mime(
+                avatar_content_type.as_deref(),
+            )
+            .map_err(|e| js_err!("Unsupported avatar content type: {}", e))?
+            .map(str::to_owned);
 
             let (resolved_convo_id, group_id_hex) =
                 resolve_conversation_identity(&conversation_id)?;
@@ -2182,8 +2204,27 @@ mod legacy_orchestrator_shim {
             .map_err(|e| js_err!("decrypt_metadata_blob failed: {:?}", e))?;
 
             // Optionally fetch + decrypt avatar.
+            let (safe_avatar_locator, safe_avatar_content_type) = match payload
+                .avatar_content_type
+                .as_deref()
+            {
+                Some(raw_ct) => match crate::security_policy::validate_raster_image_mime(raw_ct) {
+                    Ok(valid_ct) => (
+                        payload.avatar_blob_locator.clone(),
+                        Some(valid_ct.to_owned()),
+                    ),
+                    Err(reason) => {
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "[bootstrap] dropping group avatar with disallowed MIME type: {reason}"
+                        )));
+                        (None, None)
+                    }
+                },
+                None => (payload.avatar_blob_locator.clone(), None),
+            };
+
             let mut avatar_bytes: Option<Vec<u8>> = None;
-            if let Some(ref av_locator) = payload.avatar_blob_locator {
+            if let Some(ref av_locator) = safe_avatar_locator {
                 if !av_locator.is_empty() {
                     match api_client
                         .get_group_metadata_blob(
@@ -2226,8 +2267,8 @@ mod legacy_orchestrator_shim {
                     Some(&payload.title),
                     Some(&payload.description),
                     metadata_version as i64,
-                    payload.avatar_blob_locator.as_deref(),
-                    payload.avatar_content_type.as_deref(),
+                    safe_avatar_locator.as_deref(),
+                    safe_avatar_content_type.as_deref(),
                     avatar_bytes.as_deref(),
                 )
                 .map_err(|e| js_err!("persist group metadata failed: {}", e))?;
@@ -2239,8 +2280,8 @@ mod legacy_orchestrator_shim {
             to_js(&serde_json::json!({
                 "title": payload.title,
                 "description": payload.description,
-                "avatarBlobLocator": payload.avatar_blob_locator,
-                "avatarContentType": payload.avatar_content_type,
+                "avatarBlobLocator": safe_avatar_locator,
+                "avatarContentType": safe_avatar_content_type,
                 "avatarBytesBase64": avatar_b64,
                 "metadataVersion": metadata_version,
                 "epoch": epoch,

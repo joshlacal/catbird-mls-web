@@ -365,6 +365,30 @@ export async function republishMetadataAfterReset(
   return result ?? null
 }
 
+const ALLOWED_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/heic',
+])
+
+function validateRasterImageMime(contentType: string): string {
+  if (/[\u0000-\u001f\u007f]/.test(contentType)) {
+    throw new Error('Disallowed image MIME type: contains control characters')
+  }
+  const trimmed = contentType.replace(/^ +| +$/g, '')
+  if (!trimmed || trimmed.includes(';')) {
+    throw new Error(`Disallowed image MIME type: ${contentType}`)
+  }
+  const canonical = trimmed.toLowerCase()
+  if (!ALLOWED_RASTER_IMAGE_MIMES.has(canonical)) {
+    throw new Error(`Disallowed image MIME type: ${trimmed}`)
+  }
+  return canonical
+}
+
 /**
  * Convert base64-encoded avatar bytes (as returned by `bootstrapGroupMetadata`
  * / `getGroupMetadata`) into a Blob URL suitable for `<img src>`. Caller is
@@ -375,12 +399,16 @@ export function avatarBytesToObjectUrl(
   avatarBytesBase64: string,
   contentType: string | null | undefined,
 ): string {
+  const safeType =
+    contentType === null || contentType === undefined
+      ? 'application/octet-stream'
+      : validateRasterImageMime(contentType)
   const binary = atob(avatarBytesBase64)
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i)
   }
-  const blob = new Blob([bytes], { type: contentType ?? 'application/octet-stream' })
+  const blob = new Blob([bytes], { type: safeType })
   return URL.createObjectURL(blob)
 }
 

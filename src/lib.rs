@@ -1,28 +1,18 @@
-//! catbird-mls-web — Universal browser WASM package for catbird-mls.
+//! Browser client for Catbird’s end-to-end encrypted chat.
 //!
-//! Any web app (catmos, witchsky, etc.) can consume this package. Auth is
-//! injected from the host app via `catbird_mls_set_auth()` / `catbird_mls_clear_auth()`.
-//! Storage keys are configurable via `catbird_mls_init(config)`.
+//! Use `WasmMlsClient` in a dedicated Web Worker. The JavaScript
+//! `openAsync` method takes the account and device identifiers, delivery
+//! service and PDS endpoints, and the hex-encoded database key. It opens
+//! encrypted SQLite in the origin-private file system (OPFS) through a
+//! synchronous access-handle pool.
 //!
-//! # Architecture
+//! Bind the signed-in Petrel session to the client, check Spaces
+//! eligibility, then enroll the device and call `sync`. The client exposes
+//! conversation, message, membership, invite-link and history backup
+//! operations. See the [worker integration example](https://github.com/joshlacal/catbird-mls-web#open-the-browser-client).
 //!
-//! Three platform trait implementations + a WASM-native MLS crypto context:
-//!
-//! | Trait | Implementation | Backend |
-//! |---|---|---|
-//! | `MLSAPIClient` | `WasmApiClient` | `reqwest` → browser `fetch` |
-//! | `MLSStorageBackend` | `WasmStorageBackend` | Encrypted SQLite (OPFS SAH VFS) |
-//! | `CredentialStore` | `SqliteCredentialStore` | Encrypted SQLite (OPFS SAH VFS) |
-//! | `MlsCryptoContext` | `WasmMLSContext` | OpenMLS + sqlite-wasm-rs + sqlite3mc |
-//!
-//! All persistent storage uses a single encrypted SQLite database over OPFS,
-//! shared across OpenMLS state, conversation/message storage, and credentials.
-//!
-//! # Worker requirement
-//!
-//! `WasmMLSContext` and the shared `SqliteConn` use the OPFS Synchronous Access
-//! Handle (SAH) pool VFS for synchronous SQLite I/O. This VFS is only available
-//! inside Web Workers.
+//! The optional `legacy-orchestrator` feature adds the earlier flat
+//! setup API and its background recovery timer.
 
 #![allow(dead_code, clippy::arc_with_non_send_sync, clippy::type_complexity)]
 // A `RefCell` guard held across `.await` panics ("already borrowed") when another

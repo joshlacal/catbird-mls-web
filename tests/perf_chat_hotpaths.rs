@@ -92,7 +92,7 @@ export function installPerfDs(receipt, repoOp, didDoc) {
   ds = {
     records: {}, accepted: {}, order: {}, seq: {}, entries: {},
     kps: {}, coords: {}, recoveries: {}, acked: {},
-    counts: {}, jtiSeq: 0, usedJtis: new Set(), omitInlineState: false
+    counts: {}, jtiSeq: 0, usedJtis: new Set(), omitInlineState: false, entriesPageLimit: 0
   };
   const bump = (k) => { ds.counts[k] = (ds.counts[k] || 0) + 1; };
   globalThis.fetch = async (request) => {
@@ -176,7 +176,15 @@ export function installPerfDs(receipt, repoOp, didDoc) {
         }
         const after = Number(url.searchParams.get('afterSeq'));
         const cid = url.searchParams.get('conversationId');
-        const body = {entries: (ds.entries[cid] || []).filter((e) => e.seq > after), hasMore: false};
+        const remaining = (ds.entries[cid] || []).filter((e) => e.seq > after);
+        const limited = ds.entriesPageLimit > 0 ? remaining.slice(0, ds.entriesPageLimit) : remaining;
+        const body = {entries: limited, hasMore: limited.length < remaining.length};
+        if (url.searchParams.has('deletionsAfter')) {
+          bump('getEntries.deletionsAfter');
+        }
+        if (url.searchParams.get('includeState') === 'true') {
+          bump('getEntries.includeState');
+        }
         if (!ds.omitInlineState && url.searchParams.get('includeState') === 'true') {
           if (url.searchParams.get('deletionsAfter') === null) {
             return reply({error: 'InvalidRequest', message: 'PaginationRequired: deletionsAfter required with includeState'}, 400);
@@ -264,6 +272,10 @@ export function setOmitInlineState(flag) {
   ds.omitInlineState = Boolean(flag);
 }
 
+export function setEntriesPageLimit(limit) {
+  ds.entriesPageLimit = Number(limit) || 0;
+}
+
 export function perfNowMs() {
   return globalThis.performance.now();
 }
@@ -285,6 +297,7 @@ extern "C" {
     fn getLatestEntryJson(cid: &str) -> String;
     fn getAckedSeq(cid: &str, dev_id: &str) -> i32;
     fn setOmitInlineState(flag: bool);
+    fn setEntriesPageLimit(limit: u32);
     fn setStrictLegacy(flag: bool);
     fn setInventoryFault(code: &str, status: u16, retry: &str);
     fn advancePerfClock(ms: i32);
@@ -1399,6 +1412,42 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     assert_eq!(alice.sync_conversation(cid.clone()).await.unwrap(), 0);
     assert!(i64::from(getAckedSeq(&cid, ALICE_DEVICE)) >= peer_entry["seq"].as_i64().unwrap());
     setStrictLegacy(false);
+
+    // Multi-page `getEntries` catch-up must only request `includeState=true` and `deletionsAfter`
+    // on page 0 so subsequent catch-up pages skip redundant state snapshots (`163cea11`).
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "paginated-page-1-entry".into(),
+        )
+        .await
+        .unwrap();
+    setEntriesPageLimit(1);
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 2);
+    let paged_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        paged_counts["blue.catbird.chat.getEntries"].as_u64(),
+        Some(2),
+        "paginated catch-up of 2 entries with page limit 1 must fetch 2 pages"
+    );
+    assert_eq!(
+        paged_counts["getEntries.includeState"].as_u64(),
+        Some(1),
+        "includeState=true must only be sent on page 0 of paginated getEntries catch-up"
+    );
+    assert_eq!(
+        paged_counts["getEntries.deletionsAfter"].as_u64(),
+        Some(1),
+        "deletionsAfter must only be sent on page 0 of paginated getEntries catch-up"
+    );
+    assert_eq!(
+        paged_counts.get("blue.catbird.chat.getConversationState"),
+        None,
+        "page-0 inline conversationState must avoid fallback getConversationState"
+    );
+    setEntriesPageLimit(0);
 
     console_log!(
         "[PERF_WASM_R2] wp1_0rtt_push_decrypt_ms={:.2} (0 HTTP calls) | wp4_prewarmed_send_ms={:.2} (1 HTTP call) | wp3_wp4_reply_with_piggybacked_ack_ms={:.2} (1 HTTP call total)",

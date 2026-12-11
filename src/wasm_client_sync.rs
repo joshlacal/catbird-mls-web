@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use futures_util::stream::{self, StreamExt};
 use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -67,6 +68,7 @@ const DID_DOC_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
+pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
 
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
     let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
@@ -3329,54 +3331,76 @@ impl WasmMlsClient {
         );
         // Owed leaf recoveries, once the Welcomes are in: a conversation with a Welcome pending
         // for this device requests nothing (a just-fulfilled device already holds a leaf).
-        for (cid, state) in owed {
-            if welcomed.contains(&cid) {
-                continue;
-            }
-            if let Err(error) = self
-                .ensure_own_leaf_recovery(
-                    &session_token,
-                    &canonical_dev_id,
-                    &signer,
-                    auth_gen,
-                    &cid,
-                    &state,
-                )
-                .await
-            {
-                failures.push(ConversationSyncFailure {
-                    conversation_id: cid,
-                    error: Box::new(error),
-                });
-            }
-        }
+        let owed_results: Vec<Option<ConversationSyncFailure>> =
+            stream::iter(owed.into_iter().filter(|(cid, _)| !welcomed.contains(cid)))
+                .map(|(cid, state)| {
+                    let session_token = &session_token;
+                    let canonical_dev_id = &canonical_dev_id;
+                    let signer = &signer;
+                    async move {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        self.ensure_own_leaf_recovery(
+                            session_token,
+                            canonical_dev_id,
+                            signer,
+                            auth_gen,
+                            &cid,
+                            &state,
+                        )
+                        .await
+                        .err()
+                        .map(|error| ConversationSyncFailure {
+                            conversation_id: cid,
+                            error: Box::new(error),
+                        })
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+                .collect()
+                .await;
+        failures.extend(owed_results.into_iter().flatten());
 
         let convos = self
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        for convo in convos {
-            if failures
-                .iter()
-                .any(|failure| failure.conversation_id == convo.conversation_id)
-            {
-                continue;
-            }
-            let welcome_pending = welcomed.contains(&convo.conversation_id);
-            match self
-                .sync_one_conversation(
-                    &session_token,
-                    &canonical_dev_id,
-                    &signer,
-                    auth_gen,
-                    &convo,
-                    welcome_pending,
-                )
-                .await
-            {
+        let convos_to_sync: Vec<_> = convos
+            .into_iter()
+            .filter(|convo| {
+                !failures
+                    .iter()
+                    .any(|failure| failure.conversation_id == convo.conversation_id)
+            })
+            .collect();
+        let convo_results: Vec<(String, Result<u32, MLSError>)> = stream::iter(convos_to_sync)
+            .map(|convo| {
+                let session_token = &session_token;
+                let canonical_dev_id = &canonical_dev_id;
+                let signer = &signer;
+                let welcome_pending = welcomed.contains(&convo.conversation_id);
+                async move {
+                    let cid = convo.conversation_id.clone();
+                    let res = self
+                        .sync_one_conversation(
+                            session_token,
+                            canonical_dev_id,
+                            signer,
+                            auth_gen,
+                            &convo,
+                            welcome_pending,
+                        )
+                        .await;
+                    (cid, res)
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
+            .await;
+        for (cid, res) in convo_results {
+            match res {
                 Ok(count) => applied = applied.saturating_add(count),
                 Err(error) => failures.push(ConversationSyncFailure {
-                    conversation_id: convo.conversation_id,
+                    conversation_id: cid,
                     error: Box::new(error),
                 }),
             }
@@ -3406,42 +3430,44 @@ impl WasmMlsClient {
             .list_conversations(None, i64::MAX as usize)?;
         let mut applied = 0u32;
         let mut failures = Vec::new();
-        for room in rooms {
-            let outcome = async {
-                let _guard = self.room_sync.acquire(&room.conversation_id).await;
-                let Some(room) = self
-                    .require_db_mls()?
-                    .backend()
-                    .get_conversation(&room.conversation_id)?
-                else {
-                    return Ok(0);
-                };
-                if self
-                    .complete_pending_close(token, &room.conversation_id)
-                    .await?
-                {
-                    return Ok(1);
+        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
+            .map(|room| async move {
+                let cid = room.conversation_id;
+                let outcome = async {
+                    let _guard = self.room_sync.acquire(&cid).await;
+                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                    else {
+                        return Ok(0);
+                    };
+                    if self.complete_pending_close(token, &cid).await? {
+                        return Ok(1);
+                    }
+                    if self.is_conversation_closed(&cid)? {
+                        return Ok(0);
+                    }
+                    let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                    if !roster
+                        .leaves
+                        .iter()
+                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                    {
+                        return Ok(0);
+                    }
+                    self.read_room_entries_locked(token, device, signer, &room)
+                        .await
+                        .map(|(count, _)| count)
                 }
-                if self.is_conversation_closed(&room.conversation_id)? {
-                    return Ok(0);
-                }
-                let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
-                if !roster
-                    .leaves
-                    .iter()
-                    .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                {
-                    return Ok(0);
-                }
-                self.read_room_entries_locked(token, device, signer, &room)
-                    .await
-                    .map(|(count, _)| count)
-            }
+                .await;
+                (cid, outcome)
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
             .await;
+        for (cid, outcome) in outcomes {
             match outcome {
                 Ok(count) => applied = applied.saturating_add(count),
                 Err(error) => failures.push(ConversationSyncFailure {
-                    conversation_id: room.conversation_id,
+                    conversation_id: cid,
                     error: Box::new(error),
                 }),
             }
@@ -3476,32 +3502,36 @@ impl WasmMlsClient {
         if let Err(error) = self.flush_labyrinth_queue_impl().await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
-        for cid in rooms {
-            let outcome = async {
-                let _guard = self.room_sync.acquire(&cid).await;
-                let Some(room) = db.backend().get_conversation(&cid)? else {
-                    return Ok(());
-                };
-                if self.is_conversation_closed(&cid)?
-                    || !self
-                        .cached_epoch_roster(&room.group_id, room.epoch)?
-                        .leaves
-                        .iter()
-                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                {
-                    return Ok(());
+        let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
+            .map(|cid| async move {
+                let outcome = async {
+                    let _guard = self.room_sync.acquire(&cid).await;
+                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                    else {
+                        return Ok(());
+                    };
+                    if self.is_conversation_closed(&cid)?
+                        || !self
+                            .cached_epoch_roster(&room.group_id, room.epoch)?
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                    {
+                        return Ok(());
+                    }
+                    self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                        .await
                 }
-                self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
-                    .await
-            }
-            .await;
-            if let Err(error) = outcome {
-                failures.push(ConversationSyncFailure {
+                .await;
+                outcome.err().map(|error| ConversationSyncFailure {
                     conversation_id: cid,
                     error: Box::new(error),
-                });
-            }
-        }
+                })
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
+            .await;
+        failures.extend(ack_failures.into_iter().flatten());
         Ok(())
     }
 
@@ -3744,32 +3774,47 @@ impl WasmMlsClient {
         else {
             return Ok((0, inventory_session_id));
         };
+        let targets: Vec<(&str, &Value)> = items
+            .iter()
+            .filter_map(|item| {
+                let state = item.get("state").unwrap_or(item);
+                let coords = state.get("coordinates").unwrap_or(&Value::Null);
+                let cid = coords
+                    .get("conversationId")
+                    .or_else(|| state.get("conversationId"))
+                    .and_then(|v| v.as_str())?;
+                Some((cid, state))
+            })
+            .collect();
+        let results: Vec<(String, Result<(u32, Option<(String, Value)>), MLSError>)> =
+            stream::iter(targets)
+                .map(|(cid, state)| async move {
+                    let res = self
+                        .sync_inventory_item(
+                            session_token,
+                            canonical_dev_id,
+                            signer,
+                            auth_gen,
+                            cid,
+                            state,
+                        )
+                        .await;
+                    (cid.to_owned(), res)
+                })
+                .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+                .collect()
+                .await;
         let mut count = 0u32;
-        for item in items {
-            let state = item.get("state").unwrap_or(item);
-            let coords = state.get("coordinates").unwrap_or(&Value::Null);
-            let Some(cid) = coords
-                .get("conversationId")
-                .or_else(|| state.get("conversationId"))
-                .and_then(|v| v.as_str())
-            else {
-                continue;
-            };
-            match self
-                .sync_inventory_item(
-                    session_token,
-                    canonical_dev_id,
-                    signer,
-                    auth_gen,
-                    cid,
-                    state,
-                    owed,
-                )
-                .await
-            {
-                Ok(applied) => count = count.saturating_add(applied),
+        for (cid, res) in results {
+            match res {
+                Ok((applied, owed_item)) => {
+                    count = count.saturating_add(applied);
+                    if let Some(item) = owed_item {
+                        owed.push(item);
+                    }
+                }
                 Err(error) => failures.push(ConversationSyncFailure {
-                    conversation_id: cid.to_owned(),
+                    conversation_id: cid,
                     error: Box::new(error),
                 }),
             }
@@ -3780,8 +3825,8 @@ impl WasmMlsClient {
     /// One inventory conversation: import an incoming `C33` direct request, or act on this
     /// account's group participant row. A pending invitation is accepted
     /// ([`Self::accept_group_invitation`]). An active row without a local conversation (a new or
-    /// reinstalled device) owes this device's own recovery request: `owed` collects it, and
-    /// `sync` sends it once that pass's Welcomes are in ([`Self::ensure_own_leaf_recovery`]).
+    /// reinstalled device) owes this device's own recovery request: returns `Some((cid, state))`,
+    /// and `sync` sends it once that pass's Welcomes are in ([`Self::ensure_own_leaf_recovery`]).
     #[allow(clippy::too_many_arguments)]
     async fn sync_inventory_item(
         &self,
@@ -3791,8 +3836,7 @@ impl WasmMlsClient {
         auth_gen: i64,
         cid: &str,
         state: &Value,
-        owed: &mut Vec<(String, Value)>,
-    ) -> Result<u32, MLSError> {
+    ) -> Result<(u32, Option<(String, Value)>), MLSError> {
         let _guard = self.room_sync.acquire(cid).await;
         let coords = state.get("coordinates").unwrap_or(&Value::Null);
         let kind = state
@@ -3810,16 +3854,19 @@ impl WasmMlsClient {
                 .iter()
                 .any(|r| r.conversation_id == cid)
             {
-                return Ok(0);
+                return Ok((0, None));
             }
-            return Ok(u32::from(
-                self.import_incoming_c33_direct_request(
-                    session_token,
-                    canonical_dev_id,
-                    signer,
-                    cid,
-                )
-                .await?,
+            return Ok((
+                u32::from(
+                    self.import_incoming_c33_direct_request(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        cid,
+                    )
+                    .await?,
+                ),
+                None,
             ));
         }
         if kind == "group" {
@@ -3856,12 +3903,12 @@ impl WasmMlsClient {
                     }
                 }
                 Some((status, _)) if status == "active" && !has_local => {
-                    owed.push((cid.to_owned(), state.clone()))
+                    return Ok((0, Some((cid.to_owned(), state.clone()))));
                 }
                 _ => {}
             }
         }
-        Ok(0)
+        Ok((0, None))
     }
 
     /// Accepts this account's pending invitation to `cid` from this device. mls-ds opens the
@@ -4673,39 +4720,51 @@ impl WasmMlsClient {
         else {
             return Ok(0);
         };
-        let mut joined = 0u32;
-        for raw_item in welcomes {
-            let w_env = raw_item
-                .get("welcome")
-                .filter(|v| v.is_object())
-                .unwrap_or(raw_item);
-            let coords = w_env
-                .get("coordinates")
-                .or_else(|| raw_item.get("coordinates"))
-                .unwrap_or(&Value::Null);
-            let Some(cid) = coords
-                .get("conversationId")
-                .or_else(|| w_env.get("conversationId"))
-                .or_else(|| raw_item.get("conversationId"))
-                .and_then(|v| v.as_str())
-            else {
-                continue;
-            };
+        let welcome_targets: Vec<(&str, &Value)> = welcomes
+            .iter()
+            .filter_map(|raw_item| {
+                let w_env = raw_item
+                    .get("welcome")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(raw_item);
+                let coords = w_env
+                    .get("coordinates")
+                    .or_else(|| raw_item.get("coordinates"))
+                    .unwrap_or(&Value::Null);
+                let cid = coords
+                    .get("conversationId")
+                    .or_else(|| w_env.get("conversationId"))
+                    .or_else(|| raw_item.get("conversationId"))
+                    .and_then(|v| v.as_str())?;
+                Some((cid, raw_item))
+            })
+            .collect();
+        for &(cid, _) in &welcome_targets {
             welcomed.insert(cid.to_owned());
-            match self
-                .join_pending_welcome(
-                    session_token,
-                    canonical_dev_id,
-                    signer,
-                    auth_gen,
-                    raw_item,
-                    cid,
-                )
-                .await
-            {
+        }
+        let results: Vec<(String, Result<bool, MLSError>)> = stream::iter(welcome_targets)
+            .map(|(cid, raw_item)| async move {
+                let res = self
+                    .join_pending_welcome(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        raw_item,
+                        cid,
+                    )
+                    .await;
+                (cid.to_owned(), res)
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
+            .collect()
+            .await;
+        let mut joined = 0u32;
+        for (cid, res) in results {
+            match res {
                 Ok(joined_one) => joined = joined.saturating_add(u32::from(joined_one)),
                 Err(error) => failures.push(ConversationSyncFailure {
-                    conversation_id: cid.to_owned(),
+                    conversation_id: cid,
                     error: Box::new(error),
                 }),
             }
@@ -5103,12 +5162,12 @@ impl WasmMlsClient {
                 let row = chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, ts)?;
                 title = row.title.clone();
                 tx.upsert_group_metadata(&row)?;
+                tx.put_account_meta(
+                    &format!("metadata_snapshot_json:{cid}"),
+                    &snapshot.to_string(),
+                    ts,
+                )?;
             }
-            tx.put_account_meta(
-                &format!("metadata_snapshot_json:{cid}"),
-                &snapshot.to_string(),
-                ts,
-            )?;
             tx.upsert_conversation(&ConversationRow {
                 conversation_id: cid.to_string(),
                 group_id: group.group_id().as_slice().to_vec(),
@@ -8135,13 +8194,18 @@ impl WasmMlsClient {
             ];
             let endpoint = "blue.catbird.chat.getEntries";
             let minimal = &query_pairs[..4];
-            let query = if legacy_query { minimal } else { &query_pairs };
+            let query = if legacy_query || page_index > 0 {
+                minimal
+            } else {
+                &query_pairs
+            };
             let resp = match self
                 .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
                 .await
             {
                 Err(error)
                     if !legacy_query
+                        && page_index == 0
                         && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
                         && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
                 {
@@ -10113,9 +10177,8 @@ impl WasmMlsClient {
                 None => false,
             };
             if kind == SignedMutationKind::PolicyTransition && steps {
-                if let Some(roster) = stored_roster(db.backend(), cid)? {
-                    chat_wire::require_active_admin(Some(&roster), actor, cid)?;
-                }
+                let roster = stored_roster(db.backend(), cid)?;
+                chat_wire::require_active_admin(roster.as_ref(), actor, cid)?;
             }
             let is_acceptance = kind == SignedMutationKind::ParticipantAcceptance;
             let authorization = match invitation_seq.filter(|_| is_acceptance) {
@@ -10205,6 +10268,11 @@ impl WasmMlsClient {
                 }
                 if kind == SignedMutationKind::MetadataTransition && steps {
                     let snapshot = &verified["metadataSnapshot"];
+                    let allow_backup_loosen =
+                        crate::security_policy::metadata_transition_may_loosen_history_backup(
+                            stored_roster(tx, cid)?.as_ref(),
+                            actor,
+                        );
                     let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
                     if let Some(mut group) =
                         MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
@@ -10220,16 +10288,21 @@ impl WasmMlsClient {
                             )?;
                             c.title = row.title.clone();
                             wasm_archive_policy::accept_snapshot(
-                                tx, cid, entry_seq, &meta, true, ts,
+                                tx,
+                                cid,
+                                entry_seq,
+                                &meta,
+                                allow_backup_loosen,
+                                ts,
                             )?;
                             tx.upsert_group_metadata(&row)?;
+                            tx.put_account_meta(
+                                &format!("metadata_snapshot_json:{cid}"),
+                                &snapshot.to_string(),
+                                ts,
+                            )?;
                         }
                     }
-                    tx.put_account_meta(
-                        &format!("metadata_snapshot_json:{cid}"),
-                        &snapshot.to_string(),
-                        ts,
-                    )?;
                 }
                 if let Some(next) = next.as_ref().filter(|_| steps) {
                     tx.put_account_meta(

@@ -1352,6 +1352,7 @@ impl WasmMlsClient {
             retry_at_ms: 0,
             retry_count: 0,
             retry_code: None,
+            rate_limited_until_ms: None,
             last_server_refusal: None,
         };
         db.write_tx(|tx| put_group_creation(tx, &pending).map(|_| ()))?;

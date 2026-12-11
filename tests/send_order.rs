@@ -2652,6 +2652,7 @@ async fn a_policy_entry_applies_only_under_a_current_leaf() {
     let cid = "00000000-0000-4000-8000-0000000c0010";
     let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
     drop(bob_client);
+    seed_roster_for_accounts(&[&bob], cid, &[&alice], &[&bob]);
     let initial = stored_coords(&bob, cid);
     let bob_client = open(&bob, BOB_DEVICE).await;
     enroll(&dave, DAVE_DEVICE).await;

@@ -1095,26 +1095,6 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
         "WP-2: includeState=true must eliminate separate getConversationState HTTP calls"
     );
 
-    // Verify WP-2 backward-compatible fallback when a server omits `conversationState`.
-    setOmitInlineState(true);
-    resetPerfCounts();
-    assert_eq!(bob.sync().await.unwrap(), 0);
-    let fallback_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
-    assert_eq!(
-        fallback_counts["blue.catbird.chat.getConversationState"].as_u64(),
-        Some(1),
-        "WP-2 fallback must query getConversationState when omitted from getEntries"
-    );
-    setOmitInlineState(false);
-    setStrictLegacy(true);
-    resetPerfCounts();
-    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 0);
-    let legacy: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
-    assert_eq!(legacy["blue.catbird.chat.getEntries"], 2);
-    assert_eq!(legacy["getServiceAuth:blue.catbird.chat.getEntries"], 2);
-    assert_eq!(legacy["blue.catbird.chat.getConversationState"], 1);
-    setStrictLegacy(false);
-
     // WP-4: Pre-warm send service-auth token -> 1st send makes 0 getServiceAuth calls,
     // 2nd send without re-warming mints a fresh token (0 jti reuse under ENFORCE_JTI=true).
     resetPerfCounts();
@@ -1207,6 +1187,28 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     resetPerfCounts();
     bob.acknowledge_entries_up_to(cid.clone(), 3).await.unwrap();
     assert_eq!(getPerfCountsJson(), "{}");
+
+    // Verify WP-2 backward-compatible fallback when a server omits `conversationState`
+    // (run after WP-1 so `sync()`'s `acf_314eb14b` PDS device-key cache reset does not evict
+    // the warm peer key cache before the 0-RTT inline push assertion).
+    setOmitInlineState(true);
+    resetPerfCounts();
+    assert_eq!(bob.sync().await.unwrap(), 0);
+    let fallback_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        fallback_counts["blue.catbird.chat.getConversationState"].as_u64(),
+        Some(1),
+        "WP-2 fallback must query getConversationState when omitted from getEntries"
+    );
+    setOmitInlineState(false);
+    setStrictLegacy(true);
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 0);
+    let legacy: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(legacy["blue.catbird.chat.getEntries"], 2);
+    assert_eq!(legacy["getServiceAuth:blue.catbird.chat.getEntries"], 2);
+    assert_eq!(legacy["blue.catbird.chat.getConversationState"], 1);
+    setStrictLegacy(false);
 
     // Security check 1 (WP-4): Auth rotation must immediately evict any staged warm token.
     assert!(alice.warm_send_service_auth().await.unwrap());

@@ -4,13 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with `c
 
 ## Overview
 
-`catbird-mls-web` is the **browser WASM wrapper** around the shared `catbird-mls` MLS orchestrator. It compiles the same Rust core that powers Catbird iOS and catmos desktop into a `wasm32-unknown-unknown` `cdylib`, exposing a flat `#[wasm_bindgen]` API for any web app to consume.
+`WasmMlsClient` is the default browser client. It runs in a dedicated worker and uses shared Rust chat, storage and archive code from `catbird-mls`. This crate supplies the browser database, network and authentication adapters and the JavaScript API for conversations, sync and backup.
 
-- Crate: `catbird-mls-web` (`crate-type = ["cdylib"]`), edition 2021.
-- Core dependency: `catbird_mls = { path = "../catbird-mls", default-features = false, features = ["browser"] }`. `browser` enables `labyrinth`; the deterministic-simulation features (`sim`, `plant_*`, `test-utils`) are never enabled here, so `buggify!` compiles to `false` and planted bugs cannot activate. This crate is a **thin adapter** — it does NOT reimplement MLS. It provides browser-native implementations of the orchestrator's traits (storage, credentials, API client) and re-exports the orchestrator surface as WASM functions. For MLS internals (epoch handling, recovery policy, OpenMLS), see `../catbird-mls/AGENTS.md`.
-- ATProto request and response types use the shared `catbird_mls::atproto::chat` Petrel Rust overlay.
-
-Don't duplicate orchestrator logic here. If a behavior should be shared across iOS/desktop/web, it belongs in `catbird-mls`; this crate only owns the browser adapters and the JS-facing ABI.
+- `Cargo.toml` builds both `cdylib` and `rlib` for the WebAssembly package and its test harness.
+- The WASM target enables the Rust core’s `browser` feature, which includes Labyrinth. The default web build leaves simulation, planted bugs and the legacy orchestrator off.
+- The shared `catbird_mls::atproto::chat` module uses the Petrel Rust overlay for request and response types.
 
 ## Build
 
@@ -50,7 +48,9 @@ If a transitive dep pulls `audiopus_sys` (or any CMake 4.x policy error like `CM
 
 The generated `pkg/catbird_mls_web.d.ts` is the **single source of truth** for the JS/TS contract. There is no hand-written `.d.ts` shim. Regenerate it by rebuilding — never hand-edit `pkg/`.
 
-Entry points are defined with `#[wasm_bindgen]` in `src/lib.rs` (~45 exports). Grouped:
+### Legacy flat API
+
+The optional `legacy-orchestrator` feature exposes the setup, conversation and recovery operations below. The default package also provides selected helpers such as profile search and session token setters. Check `src/browser_exports.rs` and `src/lib.rs` for the feature gate on an individual export.
 
 - **Lifecycle / session / auth**: `init` (`#[wasm_bindgen(start)]` panic hook), `catbird_mls_init(config)`, `catbird_mls_set_auth(did, token)`, `catbird_mls_clear_auth()`, `catbird_mls_try_restore_session()`, `catbird_mls_setup()`, `catbird_mls_ping()`.
 - **Conversations**: `catbird_mls_list_conversations`, `catbird_mls_create_conversation`, `catbird_mls_join_group`, `catbird_mls_leave_conversation`, `catbird_mls_get_group_metadata`, `catbird_mls_update_group_metadata`, `catbird_mls_update_cursor`.
@@ -58,9 +58,12 @@ Entry points are defined with `#[wasm_bindgen]` in `src/lib.rs` (~45 exports). G
 - **Attachments**: `catbird_mls_send_image`, `catbird_mls_get_image_attachment`.
 - **Members / roster**: `catbird_mls_get_members`, `catbird_mls_add_group_members`, `catbird_mls_add_participants`, `catbird_mls_remove_participants`, `catbird_mls_promote_member`, `catbird_mls_demote_member`, `catbird_mls_check_opt_in_status`, `catbird_mls_search_users`, `catbird_mls_get_profiles`.
 - **Realtime (WebSocket)**: `catbird_mls_subscribe(convo_id, on_message, on_event, on_status)` / `catbird_mls_unsubscribe`, plus lower-level `connect(...)` returning a `WsSubscription` handle (call `.close()` to disconnect).
-- **Key packages / recovery**: `catbird_mls_replenish_key_packages`, `catbird_mls_start_background_tasks(interval_ms)` / `catbird_mls_stop_background_tasks()` / `catbird_mls_background_tasks_running()` (crate-owned deferred-recovery timer — the default contract), `catbird_mls_run_deferred_recovery` (manual/on-demand tick; see Consumers).
+- **Key packages / recovery**: `catbird_mls_replenish_key_packages`, `catbird_mls_start_background_tasks(interval_ms)` / `catbird_mls_stop_background_tasks()` / `catbird_mls_background_tasks_running()` (crate-owned deferred-recovery timer — legacy clients), `catbird_mls_run_deferred_recovery` (manual/on-demand tick; see Consumers).
 - **Field-level (envelope) crypto** (`js_name` camelCase): `setContentRootKey`, `clearContentRootKey`, `encryptMessagePayload`, `decryptMessagePayload`, `computeMessageHmac`, `verifyMessageHmac` — the per-conversation payload encryption layer, wire-compatible with catmos desktop.
-- **Clean-slate client** (`WasmMlsClient`, `src/wasm_client.rs`, `wasm_client_mutations.rs`, `wasm_client_sync.rs`, `wasm_client_c33.rs`, `wasm_archive.rs`): `openAsync`, `setAuthToken`, `evaluateSpacesEligibility(pdsSupportsSpaces, grantedScopes)`, `enrollDevice(pdsSupportsSpaces, grantedScopes)`, conversations/messages/requests/members, direct-request accept/decline, `acknowledgeEntriesUpTo`, and Labyrinth (`labyrinthStatus`, `flushLabyrinthQueue`, `setupRecoveryCode`, `restoreWithRecoveryCode`). Eligibility uses Rust `catbird_mls::REQUIRED_LABYRINTH_OAUTH_SCOPES`: sessions holding only the retired `space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete` / `space:blue.catbird.labyrinth.conversation?authority=*` scopes are ineligible and must re-authorize. `enrollDevice` is idempotent (keeps an enrolled signer; a retry after a lost response resumes from the DS's state). A C33 opening pruned before import is verified, recorded once with consent `C33_OPENING_UNAVAILABLE`, and never re-fetched; `acceptDirectRequest` on it fails with `OpeningUnavailable`.
+
+### Default browser client
+
+- **Client interface** (`WasmMlsClient`, `src/wasm_client.rs`, `wasm_client_mutations.rs`, `wasm_client_sync.rs`, `wasm_client_c33.rs`, `wasm_archive.rs`): `openAsync`, `setAuthToken`, `evaluateSpacesEligibility(pdsSupportsSpaces, grantedScopes)`, `enrollDevice(pdsSupportsSpaces, grantedScopes)`, conversations/messages/requests/members, direct-request accept/decline, `acknowledgeEntriesUpTo`, and Labyrinth (`labyrinthStatus`, `flushLabyrinthQueue`, `setupRecoveryCode`, `restoreWithRecoveryCode`). Eligibility uses Rust `catbird_mls::REQUIRED_LABYRINTH_OAUTH_SCOPES`: sessions holding only the retired `space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete` / `space:blue.catbird.labyrinth.conversation?authority=*` scopes are ineligible and must re-authorize. `enrollDevice` is idempotent (keeps an enrolled signer; a retry after a lost response resumes from the DS's state). A C33 opening pruned before import is verified, recorded once with consent `C33_OPENING_UNAVAILABLE`, and never re-fetched; `acceptDirectRequest` on it fails with `OpeningUnavailable`.
 - `WasmMlsClient.createGroup`, `sendMessage`, `addGroupMembers` and `removeGroupMember` have no local-only or silent no-op path. A conversation, message or device ID that is not UUIDv4 fails with `Invalid input`, and so does an `addGroupMembers` call with no other account. A missing auth token fails with `Invalid state`. Both are checked before any local or DS effect. A conversation missing locally fails with `Group not found`. On remove, a target with no leaf fails with `Member not found` and an unenrolled device with `Invalid state`. A receiptless queued row is never written.
 - A non-`C33` `createGroup` writes the exact signed `createConversation` bytes and staged epoch-zero MLS batch to encrypted `account_meta` (`group_creation:{operationId}`, indexed by `group_creations`) before HTTP. Retry and the first authenticated sync after reopen replay only those bytes. A verified answer adopts that original genesis state and removes journal plus index entry in one transaction; lost, transient, and unverifiable answers retain it, while a definitive refusal or terminal close deletes it.
 - `WasmMlsClient.sendMessage` reserves the MLS sender generation, the next `sendCounter` (`account_meta` `send_counter:{conversationId}`, signed into the body) and a send journal (`account_meta` `application_send:{conversationId}:{messageId}`) in one write transaction before any HTTP. A retry of the same message ID resubmits the journaled bytes. Every `StaleSend` refusal deletes that journal in its own write before anything else: after the first, the message goes out once more as a fresh frame with a new counter; a second refusal fails with `Invalid state: StaleSend`, and a later retry of that ID is a fresh frame again, never the refused bytes. When a response was lost, sync restores the send from its journal, because a device cannot decrypt its own ciphertext. The `I13` receipt of a send is verified under the exact retained method its `kid` names.
@@ -83,7 +86,7 @@ Entry points are defined with `#[wasm_bindgen]` in `src/lib.rs` (~45 exports). G
 - `flushLabyrinthQueue` archives as a non-enrolled transport sender: one MEK per conversation roster, distributed (`blue.catbird.labyrinth.mek`, created in the conversation Space before its batches) to each member's latest epoch only when its PDS and `mls-ds` agree and one of its PDS chat devices attests it. Members with a recorded verified deletion are skipped; any failure keeps the rows queued.
 - The `catbird_mls_*` functions are re-exported through `src/browser_exports.rs`, which captures the session before creating each Promise, so neither direct calls nor queued Worker calls can adopt a replacement session.
 
-### Init ordering (load-bearing)
+### Start a legacy-orchestrator session
 
 ```ts
 await catbird_mls_init(config);             // open encrypted SQLite, load groups
@@ -102,51 +105,26 @@ catbird_mls_start_background_tasks(30_000); // crate-owned deferred-recovery tim
 | `proxyDid` | `did:web:chat.catbird.blue#atproto_mls` (`api_client::DEFAULT_ATPROTO_PROXY_DID`) | ATProto proxy DID header |
 | `mlsDbKey` | localStorage-derived | hex 256-bit DB key. **REQUIRED in Worker mode** (localStorage is inaccessible there). |
 
-## Architecture (browser adapters)
+## Browser storage and consumers
 
-All persistent state lives in **one shared encrypted SQLite database** (`sqlite-wasm-rs` + `sqlite3mc` ChaCha20, backed by the **OPFS SAH (SyncAccessHandle pool) VFS**). A single `SqliteConn` (`src/sqlite_conn.rs`) is opened in `catbird_mls_init()` and shared via `Rc` across three trait adapters — each owns its tables, all `ensure_schema` are idempotent:
+`WasmMlsClient.openAsync` opens the account’s encrypted OPFS SQLite database in a dedicated worker. The client uses `src/sqlite_conn.rs` for storage, `src/wasm_client_sync.rs` for sync and `src/wasm_auth.rs` for Petrel authentication. The integration example and sync methods are in the [README](README.md#open-the-browser-client).
 
-| Adapter | File | Implements (from `catbird_mls::orchestrator`) | Tables |
-|---------|------|-----------------------------------------------|--------|
-| Storage | `src/storage.rs` | `MLSStorageBackend` | `conversations`, `messages`, `sync_cursors`, `group_states` |
-| OpenMLS KV | `src/mls_storage.rs` | OpenMLS `StorageProvider` | OpenMLS key-value rows |
-| Credentials | `src/credentials.rs` | `CredentialStore` | `credentials` (signing key, MLS DID, device UUID — as encrypted BLOBs) |
+catmos runs the client in `src/lib/mls-worker.ts`. Its Vite config and TypeScript paths prefer the sibling `catbird-mls-web/pkg` build and fall back to the bundled `catmos/src/lib/wasm-pkg` copy. After changing the Rust interface, rebuild the package and run `npm run check` from catmos.
 
-- **MLS context**: `src/wasm_mls_context.rs` (`WasmMLSContext`) — the WASM equivalent of the native `MLSContext`, driving OpenMLS (`openmls` `js` feature, `libcrux` crypto). On `init` it reloads persisted groups from `group_states` into the in-memory cache so they survive page refreshes.
-- **Network**: `src/api_client.rs` (`WasmApiClient` impl `MLSAPIClient`) — `reqwest` with `rustls-tls-webpki-roots`, fetch-backed in WASM. Uses `catbird-atproto` lexicon types. Sends the ATProto proxy DID header.
-- **WebSocket**: `src/websocket.rs` — browser-native `web_sys::WebSocket` event callbacks (no tokio). Single-threaded; handler closures run on the JS event loop. MLS-encrypted frames are decrypted inline via the thread-local `STATE`; undecryptable frames (wrong epoch / pre-join) are silently skipped.
-- **Auth / session**: bearer token injected via `catbird_mls_set_auth` and persisted to `localStorage` (`src/lib.rs`); the MLS DB key is derived/persisted in `localStorage` keyed by `storagePrefix` (or supplied via `mlsDbKey` for Workers).
-- **State**: WASM is single-threaded — global `AppState` is a `thread_local!` + `RefCell`, no `Mutex`.
-
-## Consumers
-
-`catmos` (Tauri 2 + SvelteKit) is the primary consumer. It resolves `import … from 'catbird-mls-web'` two ways, both pointing at this crate's `pkg/`:
-
-- **Bundling**: `catmos/vite.config.ts` → `resolve.alias['catbird-mls-web'] = '../catbird-mls-web/pkg/catbird_mls_web.js'` (plus `server.fs.allow` for the out-of-root path).
-- **Type-checking**: `catmos` `tsconfig` `paths['catbird-mls-web'] = '../catbird-mls-web/pkg/catbird_mls_web.d.ts'`. (`svelte.config.js` is `adapter-static` only — there is no `kit.alias`.)
-
-catmos loads the module inside a Comlink-wrapped Web Worker (`catmos/src/lib/mls-worker.ts`). Because Workers have no `localStorage`, catmos passes `mlsDbKey` in `InitConfig`. See `catmos/AGENTS.md` for the desktop↔web bridge (`src/lib/wasm.ts`).
-
-After changing the Rust ABI, rebuild `pkg/` and re-run `npm run check` in catmos to catch type drift before declaring done.
-
-### Deferred-recovery loop (required, not optional)
-
-Browser apps **MUST** call `catbird_mls_start_background_tasks(interval_ms)` once after `catbird_mls_setup()` (recommended: `30_000`). The crate then owns the repeating timer that drives the deferred-recovery state machine adopting server-initiated `groupResetEvent`s (spec §8.5 Phase 1). Without it, a conversation in `ResetPending` never heals. Each tick is a no-op when nothing is pending (cheap); per-tick errors are logged and swallowed so one failure never kills the loop; restarting replaces the existing timer (never stacks); `catbird_mls_stop_background_tasks()` tears it down (idempotent).
-
-`catbird_mls_run_deferred_recovery()` remains exported for **on-demand** ticks — call it on `visibilitychange === "visible"` so recovery runs immediately when the user returns to a throttled background tab. Hand-rolling your own `setInterval` around it is no longer the contract. The manual export shares the loop's re-entrancy guard (a call while a pass is in flight resolves to `{ touched: 0, alreadyRunning: true }` rather than running concurrently), and every pass runs under a deadline (2× `interval_ms` for timer ticks, 60s for manual calls) that cancels a stalled pass (`{ touched: 0, timedOut: true }`) so a hung fetch can never wedge the loop. Full rationale and a copy-paste TS snippet are in `README.md`.
+When using the legacy orchestrator, call `catbird_mls_start_background_tasks(30_000)` after `catbird_mls_setup()`. For an immediate legacy recovery pass, forward a visible-tab event to the worker and call `catbird_mls_run_deferred_recovery()` there. Stop its timer on teardown.
 
 ## Gotchas
 
-- **Worker context is required; COOP/COEP is NOT.** `catbird_mls_init()` must run inside a Web Worker (lib logs "Ensure `catbird_mls_init()` runs inside a Worker" when SQLite is unavailable). The OPFS SAH-pool VFS uses synchronous `SyncAccessHandle`s and deliberately avoids `SharedArrayBuffer`/Atomics, so **cross-origin isolation (COOP/COEP) is not needed** — catmos ships none. (Contrast: `SharedArrayBuffer`-based VFS approaches would require it.)
-- **ABI drift vs `catbird-atproto`.** `api_client.rs` and `wasm_mls_context.rs` consume generated Jacquard types; when `catbird-atproto` regenerates (renamed/removed fields), `cargo check --target wasm32-unknown-unknown` breaks. Reconcile against the regenerated core / lexicon — never hand-patch generated types.
+- **Storage context.** The OPFS synchronous access-handle pool needs a dedicated worker. It uses no shared array buffer.
+- **Schema changes.** Check the shared Petrel types and their source lexicons when the WASM build reports a field mismatch. Regenerate the owning schema package before updating call sites.
 - **No state portability with desktop.** Web uses OPFS-backed SQLite; catmos desktop uses native SQLCipher. The field-level envelope crypto is wire-compatible, but the on-disk databases are not interchangeable. Document any divergence you find.
-- **No IndexedDB migration.** Storage moved from IndexedDB to encrypted SQLite; there is no migration path — users with old IndexedDB data must re-login. Old IDBs are left for browser GC.
-- **Voice/media not exposed.** No audio codecs in the WASM surface; `audiopus_sys` is not a dependency of this crate.
+- **Old storage.** `openAsync` performs a best-effort cleanup of the old IndexedDB credential stores. After a pre-cutover SQLite reset, `localStateWasReset` lets the host explain why the account must enroll again.
+- **Media.** The default client exposes encrypted attachment upload, download and send methods. Native Opus encoding is outside the WASM build.
 - **getrandom triple-pin.** `Cargo.toml` declares `getrandom` 0.2 (`js`), 0.3 and 0.4 (`wasm_js`) under aliases so Cargo unifies WASM RNG features across semver-incompatible versions pulled by `hpke-rs`/`rand`. Don't remove these.
 - `wasm-pack` always runs its bundled `wasm-opt`; a missing `wasm-opt` on `PATH` only skips `build.sh`'s extra `-Oz` pass — install binaryen for size-sensitive builds.
 - `~/.cargo/bin/cargo` and `rustc` may be direct symlinks to the stable toolchain rather than rustup proxies, which silently ignores `rust-toolchain.toml`. Put `~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin` first on `PATH` (or use `rustup run 1.99.1 …`) and confirm with `cargo --version`.
-- **Vendored contract artifacts.** `src/generated/blue.catbird.chat.defs.json` and the signing/contract vector fixtures are byte copies from `catbird-mls`, synced by `python3 scripts/sync-chat-artifacts.py --core-revision <rev>` (which also rewrites `tests/fixtures/chat-artifact-provenance.json`). `cargo test --test provenance` (native) fails on drift. The fixture also carries `wasmPackage`: the `catbird-mls`, `labyrinth` and `catbird-atproto` commit ids `pkg/` was built from and the SHA-256 of each built file (the sync script keeps it; update it after every `./build.sh`, and `cargo test --test provenance` fails if its `coreRevision` differs from the vendored one). Because `pkg/` is gitignored, the file hashes are checked by `python3 scripts/check-pkg-provenance.py [--pkg-dir <dir>]`, not by the cargo test. The same script also fails unless `../catbird-mls`, `../labyrinth` and `../catbird-atproto` are clean and their last sealed commit is the one `wasmPackage` records (`--no-siblings` skips that); run it after every build and against any consumer copy such as `catmos/src/lib/wasm-pkg`. `pkg/` is not a published or release-qualified artifact; re-sync and rebuild after any source change.
-- **Known WASM failures.** The Task 4 R3 artifact gate retains only the same three dedicated-worker OPFS window-runner failures and two unsupported blob-operation fixtures as the exact R2 baseline; every other Firefox target passes. That baseline predates the rebuild against the canonical `catbird-mls` 7aff6442 / `labyrinth` 6443279e / `catbird-atproto` 86e1088c checkouts. A full `./test-wasm.sh` against those checkouts (rustc 1.99.1, 2026-11-16) ran 83 tests in 10 Firefox binaries: 82 passed, and none of the five baseline failures appeared. One test failed and is open: `web_archive::flush_distributes_a_transport_mek_every_member_epoch_opens` stops with "I4 missing #atproto repository signing key in DID document", because the test's fetch fixture serves no DID document and no CARv1 `com.atproto.sync.getRecord` proof, which `catbird-mls` already required for own-device directory reads at 0f4f6ff7. The four `legacy-orchestrator` test binaries do not run by default, and `./test-native.sh` (`cargo test --lib`) runs 0 tests; the native evidence is `cargo test --test provenance`.
+- **Contract provenance.** After syncing the schema and fixtures or rebuilding a consumer copy, verify the source revisions and output hashes as described in the [README](README.md#contract-artifacts).
+- **Historical browser test results (November 2026).** The Task 4 R3 artifact gate retains only the same three dedicated-worker OPFS window-runner failures and two unsupported blob-operation fixtures as the exact R2 baseline; every other Firefox target passes. That baseline predates the rebuild against the canonical `catbird-mls` 7aff6442 / `labyrinth` 6443279e / `catbird-atproto` 86e1088c checkouts. A full `./test-wasm.sh` against those checkouts (rustc 1.99.1, 2026-11-16) ran 83 tests in 10 Firefox binaries: 82 passed, and none of the five baseline failures appeared. One test failed during that run: `web_archive::flush_distributes_a_transport_mek_every_member_epoch_opens` stops with "I4 missing #atproto repository signing key in DID document", because the test's fetch fixture serves no DID document and no CARv1 `com.atproto.sync.getRecord` proof, which `catbird-mls` already required for own-device directory reads at 0f4f6ff7. The four `legacy-orchestrator` test binaries do not run by default, and that run used `cargo test --test provenance` for native evidence. The current host tests also cover the protocol and security policy modules.
 
 ## Coding Style
 

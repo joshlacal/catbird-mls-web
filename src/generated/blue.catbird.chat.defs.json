@@ -3,9 +3,9 @@
     "generator": "scripts/generate_chat_schema.py",
     "generatorVersion": 9,
     "sourcePath": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceRevision": "e3dd5d960e210daeb06fa2bd1fef16d155ceef3c",
-    "sourceSha256": "5468775fb3f8afdf9bc1de565e25b0150d3b2c4c04eb7890cd03d7a77904ae55",
-    "sourceTree": "c50f7e58a1198b380ae52131a1e893ad72e6bf26"
+    "sourceRevision": "ff393b6b3b9edf72b46fe4002e90c7f434d3480a",
+    "sourceSha256": "d9d8e34bb94854b495c81360c982d0dc1735a4b71c3d6a32314d72b3186b632b",
+    "sourceTree": "c407f01fe1487b6f961d8bdadbe674d8246b14bb"
   },
   "defs": {
     "accessEndedEvent": {
@@ -1383,6 +1383,18 @@
         "directRequest": {
           "ref": "#directRequestState",
           "type": "ref"
+        },
+        "lastSeq": {
+          "description": "Optional hint: the latest entry seq the sequencing DS had allocated for this conversation when the page was served (read in the same statement as pendingLeafRecoveryCount, at or after the inventory snapshot). A client may skip getEntries for this conversation only when lastSeq and pendingLeafRecoveryCount are both present, lastSeq is at or below its local high-water seq, and pendingLeafRecoveryCount is 0. Absent means unknown: fetch as before. Never evidence of absence or removal.",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pendingLeafRecoveryCount": {
+          "description": "Optional hint, present exactly when lastSeq is: the number of open, unexpired leaf-recovery requests in this conversation when the page was served. Nonzero means recovery work may be pending, so a client must not skip getEntries on lastSeq alone.",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
         },
         "state": {
           "ref": "#conversationState",

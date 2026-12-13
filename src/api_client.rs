@@ -703,7 +703,7 @@ impl MLSAPIClient for WasmApiClient {
                     device_id,
                     created_at: None,
                     key_id: Some(d.device.key_id.to_string()),
-                    signature_public_key: Some(d.device.signature_public_key.to_vec()),
+                    signature_public_key: Some(d.device.signature_public_key.0.to_vec()),
                     auth_generation: Some(d.device.auth_generation),
                     status: Some(d.device.status.to_string()),
                     available_package_count: Some(d.device.available_package_count.max(0) as u32),
@@ -749,7 +749,7 @@ impl MLSAPIClient for WasmApiClient {
             .map_err(|e| OrchestratorError::Api(e.to_string()))?;
         let output: chat::get_conversation_state::Output = serde_json::from_slice(&body)
             .map_err(|e| OrchestratorError::Api(format!("getConversationState parse: {e}")))?;
-        Ok(output.state.coordinates.group_id.as_ref().to_vec())
+        Ok(output.state.coordinates.group_id.0.to_vec())
     }
 
     async fn get_welcome(&self, _convo_id: &str) -> Result<Vec<u8>> {
@@ -798,7 +798,7 @@ fn canonical_conversation_view(
 ) -> ConversationView {
     ConversationView {
         canonical_state: Some(state.clone()),
-        group_id: hex::encode(state.coordinates.group_id.as_ref()),
+        group_id: hex::encode(&state.coordinates.group_id.0),
         conversation_id: state.coordinates.conversation_id.to_string(),
         epoch: state.coordinates.epoch as u64,
         members: state
@@ -806,7 +806,7 @@ fn canonical_conversation_view(
             .iter()
             .map(|participant| MemberView {
                 did: participant.user_did.to_string(),
-                role: if participant.role == "admin" {
+                role: if participant.role.as_str() == "admin" {
                     MemberRole::Admin
                 } else {
                     MemberRole::Member
@@ -863,14 +863,14 @@ mod canonical_admission_projection_tests {
             assert_eq!(page.inventory_session_id, "inventory-session");
             assert_eq!(page.snapshot_event_cursor, "event-fence");
             let catbird_mls::atproto::chat::defs::ConversationInventoryItem::ConversationInventoryState(item) = page.items.remove(0) else { panic!("missing canonical state") };
-            let state = item.state;
+            let state = *item.state;
             assert_eq!(state, expected);
             let view = canonical_conversation_view(&state);
             assert_eq!(view.canonical_state.as_ref(), Some(&state));
             assert_eq!(view.epoch, state.coordinates.epoch as u64);
             assert_eq!(
                 view.group_id,
-                hex::encode(state.coordinates.group_id.as_ref())
+                hex::encode(&state.coordinates.group_id.0)
             );
             let persisted: ConversationView =
                 serde_json::from_slice(&serde_json::to_vec(&view).unwrap()).unwrap();
@@ -879,7 +879,7 @@ mod canonical_admission_projection_tests {
                 decode_conversation_state(&encode_conversation_state(&retained).unwrap()).unwrap(),
                 state
             );
-            assert_eq!(retained.participants[1].status, status);
+            assert_eq!(retained.participants[1].status.as_str(), status);
             assert_eq!(retained.participants[1].leaf_count, 0);
             assert_eq!(
                 retained.participants[1].invitation_provenance,
@@ -908,5 +908,35 @@ mod canonical_admission_projection_tests {
         assert!(legacy.canonical_state.is_none());
         wire["participants"][1]["status"] = serde_json::json!("unknown");
         assert!(decode_conversations_inventory(&inventory(wire)).is_err());
+    }
+
+    #[test]
+    fn inventory_state_decodes_last_seq_and_pending_leaf_recovery_count() {
+        let wire: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/canonical-conversation-state.json"
+        ))
+        .unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "items": [{
+                "$type": "blue.catbird.chat.defs#conversationInventoryState",
+                "state": wire,
+                "lastSeq": 45,
+                "pendingLeafRecoveryCount": 1
+            }],
+            "hasMore": false,
+            "inventorySessionId": "inventory-session",
+            "snapshotEventCursor": "event-fence",
+            "snapshotExpiresAt": "2026-09-05T12:00:00.000Z"
+        }))
+        .unwrap();
+        let mut page = decode_conversations_inventory(&body).unwrap();
+        let catbird_mls::atproto::chat::defs::ConversationInventoryItem::ConversationInventoryState(
+            item,
+        ) = page.items.remove(0)
+        else {
+            panic!("missing canonical state")
+        };
+        assert_eq!(item.last_seq, Some(45));
+        assert_eq!(item.pending_leaf_recovery_count, Some(1));
     }
 }

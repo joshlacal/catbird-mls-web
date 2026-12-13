@@ -1168,7 +1168,7 @@ impl WasmMlsClient {
 
     /// Mint a fresh DS service-auth token, returning `(jwt, was_real_service_token)`.
     /// Fails closed (`acf_95965bf9`): never falls back to forwarding `session_token`, binds `aud`
-    /// to `<home_ds_did>#catbird_mls`, and bounds the PDS response to `<= 16 KiB`.
+    /// to `<home_ds_did>#atproto_mls`, and bounds the PDS response to `<= 16 KiB`.
     async fn mint_fresh_ds_auth_token(
         &self,
         session_token: &str,

@@ -1799,4 +1799,23 @@ mod tests {
             .to_string()
             .contains("unknown closed clean-chat field"));
     }
+
+    #[wasm_bindgen_test]
+    fn inventory_state_accepts_last_seq_and_pending_leaf_recovery_count() {
+        let state: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/canonical-conversation-state.json"
+        ))
+        .unwrap();
+        let item = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#conversationInventoryState",
+            "state": state,
+            "lastSeq": 45,
+            "pendingLeafRecoveryCount": 1
+        });
+        validate_read_shape(
+            "conversationInventoryItem",
+            &serde_json::to_vec(&item).unwrap(),
+        )
+        .unwrap();
+    }
 }

@@ -126,6 +126,10 @@ export function installPerfDs(receipt, repoOp, didDoc) {
     const b = text ? JSON.parse(text).signedRequest?.body : undefined;
     switch (nsid) {
       case 'com.atproto.server.getServiceAuth': {
+        const aud = url.searchParams.get('aud') || '';
+        if (!aud.endsWith('#atproto_mls')) {
+          return reply({error: 'InvalidAudience', message: `expected #atproto_mls, got ${aud}`}, 400);
+        }
         const lxm = url.searchParams.get('lxm') || 'unknown';
         bump(`getServiceAuth:${lxm}`);
         ds.jtiSeq += 1;

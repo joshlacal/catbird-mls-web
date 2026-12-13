@@ -63,7 +63,7 @@ impl EnrollmentJournal {
     ) -> Result<i64> {
         if device.device_id.as_ref() != self.device_id
             || device.key_id.as_ref() != self.key_id
-            || device.signature_public_key.as_ref() != self.public_key
+            || device.signature_public_key.0.as_slice() != self.public_key
             || device.auth_generation <= 0
             || device.status.as_str() != "active"
             || self

@@ -18,7 +18,7 @@ use serde_json::Value;
 pub const MAX_SERVICE_AUTH_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// Canonical ATProto service fragment for `mls-ds` service-auth tokens.
-pub const DELIVERY_SERVICE_FRAGMENT: &str = "catbird_mls";
+pub const DELIVERY_SERVICE_FRAGMENT: &str = "atproto_mls";
 
 /// Bounded page size when scanning/flushing `labyrinth_queue` per conversation.
 pub const LABYRINTH_FLUSH_PAGE_LIMIT: usize = 100;
@@ -679,7 +679,7 @@ pub fn verify_commit_manifest_and_authorization(
     Ok(())
 }
 
-/// Format the canonical `mls-ds` `getServiceAuth` `aud` parameter (`<bare_ds_did>#catbird_mls`),
+/// Format the canonical `mls-ds` `getServiceAuth` `aud` parameter (`<bare_ds_did>#atproto_mls`),
 /// rejecting empty or non-`did:` inputs (`acf_95965bf9`).
 pub fn format_ds_service_auth_audience(home_ds_did: &str) -> Result<String, String> {
     let bare = home_ds_did.trim().split('#').next().unwrap_or("").trim();
@@ -1313,13 +1313,18 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn acf_95965bf9_service_auth_audience_bounds_and_fail_closed() {
+        assert_eq!(DELIVERY_SERVICE_FRAGMENT, "atproto_mls");
         assert_eq!(
             format_ds_service_auth_audience("did:web:chat.catbird.blue").unwrap(),
-            "did:web:chat.catbird.blue#catbird_mls"
+            "did:web:chat.catbird.blue#atproto_mls"
         );
         assert_eq!(
             format_ds_service_auth_audience("did:web:chat.catbird.blue#other").unwrap(),
-            "did:web:chat.catbird.blue#catbird_mls"
+            "did:web:chat.catbird.blue#atproto_mls"
+        );
+        assert_eq!(
+            format_ds_service_auth_audience("did:web:mlschat.catbird.blue#catbird_mls").unwrap(),
+            "did:web:mlschat.catbird.blue#atproto_mls"
         );
         assert!(format_ds_service_auth_audience("").is_err());
 

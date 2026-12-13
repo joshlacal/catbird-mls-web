@@ -104,6 +104,44 @@ fn vendored_artifacts_match_sealed_input_manifest() {
             "Missing request contract {key}"
         );
     }
+    let inv_props = &schema["defs"]["conversationInventoryState"]["properties"];
+    assert!(
+        inv_props.get("lastSeq").is_some(),
+        "vendored conversationInventoryState must include lastSeq"
+    );
+    assert!(
+        inv_props.get("pendingLeafRecoveryCount").is_some(),
+        "vendored conversationInventoryState must include pendingLeafRecoveryCount"
+    );
+}
+
+#[test]
+fn service_auth_audience_and_inventory_schema_match_d9d8e34b_contract() {
+    assert_eq!(
+        catbird_mls_web::security_policy::format_ds_service_auth_audience(
+            "did:web:chat.catbird.blue"
+        )
+        .unwrap(),
+        "did:web:chat.catbird.blue#atproto_mls"
+    );
+    let schema: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
+        "src/generated/blue.catbird.chat.defs.json",
+    )))
+    .unwrap();
+    assert_eq!(
+        schema["_catbird_mls_provenance"]["sourceRevision"].as_str(),
+        Some("ff393b6b3b9edf72b46fe4002e90c7f434d3480a")
+    );
+    assert_eq!(
+        schema["_catbird_mls_provenance"]["sourceSha256"].as_str(),
+        Some("d9d8e34bb94854b495c81360c982d0dc1735a4b71c3d6a32314d72b3186b632b")
+    );
+    let inv_props = &schema["defs"]["conversationInventoryState"]["properties"];
+    assert_eq!(inv_props["lastSeq"]["type"].as_str(), Some("integer"));
+    assert_eq!(
+        inv_props["pendingLeafRecoveryCount"]["type"].as_str(),
+        Some("integer")
+    );
 }
 
 #[test]

@@ -118,7 +118,7 @@ const MAX_CONVERSATION_PAGES: usize = 100;
 #[cfg(target_arch = "wasm32")]
 const MAX_CONVERSATION_ITEMS: usize = 10_000;
 #[cfg(target_arch = "wasm32")]
-const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#catbird_mls";
+const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 
 // ---------------------------------------------------------------------------
 // Re-exports
@@ -217,7 +217,7 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
         if !home_ds_did.trim().is_empty() {
             let bare = home_ds_did.trim().split('#').next().unwrap_or("");
             if !bare.is_empty() {
-                s.proxy_did = format!("{bare}#catbird_mls");
+                s.proxy_did = format!("{bare}#atproto_mls");
             }
         }
         s.auth_token = auth_token.map(str::to_string);

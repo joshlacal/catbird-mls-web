@@ -43,9 +43,10 @@ pub(crate) const DELIVERY_SERVICE_ID: &str = "atproto_mls";
 const MAX_PDS_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
 const PDS_TIMEOUT: Duration = Duration::from_secs(60);
 
-const EXTRA_SCOPES: [&str; 2] = [
+const EXTRA_SCOPES: [&str; 3] = [
     "repo:blue.catbird.chat.declaration?action=create&action=update",
     "repo:app.bsky.graph.block?action=create",
+    "repo:app.bsky.graph.block?action=delete",
 ];
 
 /// Full scoped OAuth permission set Catmos requests on initial sign-in.
@@ -665,5 +666,20 @@ fn browser_identity_options() -> IdentityOptions {
             fallback_to_direct: true,
         },
         ..IdentityOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn oauth_scope_requests_block_create_delete_and_atproto_mls_rpc() {
+        let scope = oauth_scope("did:web:chat.catbird.blue#catbird_mls");
+        let parts: std::collections::BTreeSet<_> = scope.split_whitespace().collect();
+        assert!(parts.contains("repo:app.bsky.graph.block?action=create"));
+        assert!(parts.contains("repo:app.bsky.graph.block?action=delete"));
+        assert!(parts.contains("rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls"));
     }
 }

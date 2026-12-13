@@ -26,8 +26,8 @@ use catbird_mls_web::sqlite_conn::{
 };
 use catbird_mls_web::{SqliteConn, WasmSqliteError, WasmSqliteStorage};
 use rsqlite_vfs::VfsFilesManager;
-use sqlite_wasm_rs::{SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_MAIN_JOURNAL};
-use wasm_bindgen::{closure::Closure, prelude::wasm_bindgen, JsCast, JsValue};
+use sqlite_wasm_rs::{SQLITE_OK, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_MAIN_JOURNAL};
+use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -147,10 +147,11 @@ pub async fn opfs_torn_worker_stage_and_tear(
         }
     }
 
-    let (fired, fired_flags, fired_offset, fired_amt) = opfs_torn_sector_info_for_test();
-    if !fired || !tear_error_observed {
+    let (fired, fired_partial_rc, fired_flags, fired_offset, fired_amt) =
+        opfs_torn_sector_info_for_test();
+    if !fired || fired_partial_rc != SQLITE_OK || !tear_error_observed {
         return Err(JsValue::from_str(&format!(
-            "torn-sector fault did not fire on ordinal={ordinal} mask={target_open_mask:#x} (fired={fired}, tear_err={tear_error_observed}, writes={writes_attempted})"
+            "torn-sector fault did not fire cleanly on ordinal={ordinal} mask={target_open_mask:#x} (fired={fired}, partial_rc={fired_partial_rc}, tear_err={tear_error_observed}, writes={writes_attempted})"
         )));
     }
 
@@ -177,6 +178,7 @@ pub async fn opfs_torn_worker_stage_and_tear(
             "target_open_mask": target_open_mask,
             "partial_sector_bytes": PARTIAL_SECTOR_BYTES,
             "torn_sector_fired": fired,
+            "fired_partial_rc": fired_partial_rc,
             "fired_flags": fired_flags,
             "fired_offset": fired_offset,
             "fired_amt": fired_amt,
@@ -191,7 +193,7 @@ pub async fn opfs_torn_worker_stage_and_tear(
 pub async fn opfs_torn_worker_reopen_and_verify(
     db_path: String,
     key_hex: String,
-    target_open_mask: i32,
+    expect_unlink_on_open: bool,
     cycle: u32,
 ) -> Result<JsValue, JsValue> {
     clear_opfs_torn_sector_fault_for_test();
@@ -222,13 +224,13 @@ pub async fn opfs_torn_worker_reopen_and_verify(
     let journal_remains_after_open = pool
         .contains(&journal_name)
         .map_err(|err| JsValue::from_str(&format!("pool.contains post-open: {err}")))?;
-    // When tearing MAIN_DB after the rollback journal is synced, SQLite MUST replay and unlink
-    // the hot journal immediately on `SqliteConn::open`. When tearing an unsynced MAIN_JOURNAL
-    // before its header/pages finish, SQLite may either unlink immediately or replace/unlink it
-    // on the first write transaction.
-    if (target_open_mask & SQLITE_OPEN_MAIN_DB) != 0 && journal_remains_after_open {
+    // Whenever chunk 1 has already synced `aJournalMagic` (MAIN_DB tear or post-spill chunk-2+
+    // MAIN_JOURNAL tear), SQLite MUST run `pagerPlayback` and unlink the hot journal immediately
+    // on `SqliteConn::open`. For a pre-sync chunk-1 MAIN_JOURNAL tear (offset 0 still zeroed),
+    // `hasHotJournal()` treats the journal as cold and unlinks it on the next write transaction.
+    if expect_unlink_on_open && journal_remains_after_open {
         return Err(JsValue::from_str(
-            "hot rollback journal still present after MAIN_DB torn-sector reopen; rollback failed to unlink journal",
+            "hot rollback journal still present after reopen; pagerPlayback failed to replay/unlink journal",
         ));
     }
 
@@ -238,6 +240,16 @@ pub async fn opfs_torn_worker_reopen_and_verify(
     if integrity != vec![vec![Some("ok".to_string())]] {
         return Err(JsValue::from_str(&format!(
             "PRAGMA integrity_check failed: {integrity:?}"
+        )));
+    }
+
+    let total_rows = conn
+        .kv_count_all_rows()
+        .map_err(|err| JsValue::from_str(&format!("kv_count_all_rows: {err}")))?;
+    let expected_rows = BASELINE_ROWS + cycle as usize;
+    if total_rows != expected_rows {
+        return Err(JsValue::from_str(&format!(
+            "expected {expected_rows} total rows after torn-sector recovery, got {total_rows}"
         )));
     }
 
@@ -306,10 +318,11 @@ fn eval_torn_worker_driver(
     key_hex: &str,
     ordinal: u32,
     target_open_mask: i32,
+    expect_unlink_on_open: bool,
     cycle: u32,
 ) -> js_sys::Promise {
     let script = r#"
-        (async (dbPath, keyHex, ordinal, targetOpenMask, cycle) => {
+        (async (dbPath, keyHex, ordinal, targetOpenMask, expectUnlinkOnOpen, cycle) => {
             const origin = globalThis.location.origin;
             const resources = performance.getEntriesByType('resource').map(r => r.name);
             let jsUrl = resources.find(u => u.includes('wasm-bindgen-test') && !u.endsWith('.wasm'));
@@ -358,18 +371,21 @@ fn eval_torn_worker_driver(
             const spawnWorker = async () => {
                 const blob = new Blob([workerBootstrap], { type: 'text/javascript' });
                 const blobUrl = URL.createObjectURL(blob);
-                const worker = isClassicGlobal
-                    ? new Worker(blobUrl)
-                    : new Worker(blobUrl, { type: 'module' });
-                await new Promise((resolve, reject) => {
-                    worker.onmessage = (ev) => {
-                        if (ev.data && ev.data.type === 'ready') resolve();
-                        else if (ev.data && ev.data.type === 'err') reject(new Error(ev.data.error));
-                    };
-                    worker.onerror = (ev) => reject(new Error(ev.message || 'worker bootstrap error'));
-                });
-                URL.revokeObjectURL(blobUrl);
-                return worker;
+                try {
+                    const worker = isClassicGlobal
+                        ? new Worker(blobUrl)
+                        : new Worker(blobUrl, { type: 'module' });
+                    await new Promise((resolve, reject) => {
+                        worker.onmessage = (ev) => {
+                            if (ev.data && ev.data.type === 'ready') resolve();
+                            else if (ev.data && ev.data.type === 'err') reject(new Error(ev.data.error));
+                        };
+                        worker.onerror = (ev) => reject(new Error(ev.message || 'worker bootstrap error'));
+                    });
+                    return worker;
+                } finally {
+                    URL.revokeObjectURL(blobUrl);
+                }
             };
 
             const callWorker = (worker, fn, args) => new Promise((resolve, reject) => {
@@ -382,14 +398,17 @@ fn eval_torn_worker_driver(
             });
 
             const worker1 = await spawnWorker();
-            const stageSummary = await callWorker(
-                worker1,
-                'opfs_torn_worker_stage_and_tear',
-                [dbPath, keyHex, ordinal, targetOpenMask, cycle],
-            );
-
-            // Abruptly terminate Worker #1 right after the 257-byte torn sector flush.
-            worker1.terminate();
+            let stageSummary = null;
+            try {
+                stageSummary = await callWorker(
+                    worker1,
+                    'opfs_torn_worker_stage_and_tear',
+                    [dbPath, keyHex, ordinal, targetOpenMask, cycle],
+                );
+            } finally {
+                // Abruptly terminate Worker #1 right after the 257-byte torn sector flush.
+                worker1.terminate();
+            }
 
             let verifySummary = null;
             for (let attempt = 0; attempt < 40; attempt++) {
@@ -398,7 +417,7 @@ fn eval_torn_worker_driver(
                     verifySummary = await callWorker(
                         worker2,
                         'opfs_torn_worker_reopen_and_verify',
-                        [dbPath, keyHex, targetOpenMask, cycle],
+                        [dbPath, keyHex, expectUnlinkOnOpen, cycle],
                     );
                     worker2.terminate();
                     break;
@@ -428,6 +447,7 @@ fn eval_torn_worker_driver(
     args.push(&JsValue::from_str(key_hex));
     args.push(&JsValue::from_f64(f64::from(ordinal)));
     args.push(&JsValue::from_f64(f64::from(target_open_mask)));
+    args.push(&JsValue::from_bool(expect_unlink_on_open));
     args.push(&JsValue::from_f64(f64::from(cycle)));
     func.apply(&JsValue::UNDEFINED, &args)
         .expect("driver invocation")
@@ -437,20 +457,40 @@ fn eval_torn_worker_driver(
 
 #[wasm_bindgen_test]
 async fn opfs_sector512_torn_write_before_flush_and_worker_terminate_recovers_cleanly() {
-    let _keep_closure_type_linked: Option<Closure<dyn FnMut(JsValue)>> = None;
     let db_path = format!("v2-opfs-torn-{}.db", uuid::Uuid::new_v4());
     let key_hex = "d4".repeat(32);
 
-    // Cycle 1 tears a MAIN_DB encrypted page mid-spill AFTER the rollback journal is synced;
-    // Cycle 2 tears a MAIN_JOURNAL pre-image write mid-transaction.
+    // Cycle 1: tear a MAIN_DB encrypted page mid-spill AFTER chunk-1 rollback journal sync
+    //          (pagerPlayback must replay & unlink hot journal immediately on reopen).
+    // Cycle 2: tear an early pre-sync MAIN_JOURNAL write (cold zero-header journal; DB untouched
+    //          and journal unlinked cleanly on next write).
+    // Cycle 3: tear a post-spill multi-chunk MAIN_JOURNAL write (ordinal=35, after chunk 1 has
+    //          synced `aJournalMagic` and spilled pages to MAIN_DB; pagerPlayback must restore
+    //          chunk-1 pages, tolerate the torn trailing 257B record, and unlink on reopen).
     let scenarios = [
-        (3u32, SQLITE_OPEN_MAIN_DB, "MAIN_DB"),
-        (4u32, SQLITE_OPEN_MAIN_JOURNAL, "MAIN_JOURNAL"),
+        (3u32, SQLITE_OPEN_MAIN_DB, true, "MAIN_DB_MID_SPILL"),
+        (
+            4u32,
+            SQLITE_OPEN_MAIN_JOURNAL,
+            false,
+            "MAIN_JOURNAL_PRE_SYNC",
+        ),
+        (
+            35u32,
+            SQLITE_OPEN_MAIN_JOURNAL,
+            true,
+            "MAIN_JOURNAL_POST_SPILL_CHUNK2",
+        ),
     ];
-    for (idx, (ordinal, mask, label)) in scenarios.into_iter().enumerate() {
+    for (idx, (ordinal, mask, expect_unlink_on_open, label)) in scenarios.into_iter().enumerate() {
         let cycle = (idx + 1) as u32;
         let raw = wasm_bindgen_futures::JsFuture::from(eval_torn_worker_driver(
-            &db_path, &key_hex, ordinal, mask, cycle,
+            &db_path,
+            &key_hex,
+            ordinal,
+            mask,
+            expect_unlink_on_open,
+            cycle,
         ))
         .await
         .unwrap_or_else(|err| {
@@ -464,6 +504,9 @@ async fn opfs_sector512_torn_write_before_flush_and_worker_terminate_recovers_cl
             serde_json::from_str(&summary_str).expect("valid JSON summary");
         assert_eq!(summary["worker_terminated"], true);
         assert_eq!(summary["stage"]["torn_sector_fired"], true);
+        assert_eq!(summary["stage"]["fired_partial_rc"], i64::from(SQLITE_OK));
+        assert!(summary["stage"]["fired_amt"].as_i64().unwrap_or(0) >= 512);
+        assert!(summary["stage"]["fired_offset"].as_i64().unwrap_or(-1) >= 0);
         assert_ne!(
             summary["stage"]["fired_flags"].as_i64().unwrap_or(0) & i64::from(mask),
             0,
@@ -471,7 +514,7 @@ async fn opfs_sector512_torn_write_before_flush_and_worker_terminate_recovers_cl
         );
         assert_eq!(summary["stage"]["hot_journal_present_before_kill"], true);
         assert_eq!(summary["reopen"]["had_hot_journal_before_open"], true);
-        if (mask & SQLITE_OPEN_MAIN_DB) != 0 {
+        if expect_unlink_on_open {
             assert_eq!(summary["reopen"]["journal_remains_after_open"], false);
         }
         assert_eq!(summary["reopen"]["journal_remains_after_write"], false);

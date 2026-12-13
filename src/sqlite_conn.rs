@@ -187,12 +187,16 @@ mod opfs_sector512_vfs {
         target_open_mask: c_int,
         fired: bool,
         fenced: bool,
+        fired_partial_rc: c_int,
         fired_flags: c_int,
         fired_offset: sqlite3_int64,
         fired_amt: c_int,
     }
 
     thread_local! {
+        // 1-byte fast-path guard so unarmed production I/O avoids copying `TornSectorFault`
+        // or reading `Sector512File::open_flags`.
+        static TORN_FAULT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static TORN_SECTOR_FAULT: std::cell::Cell<TornSectorFault> =
             const { std::cell::Cell::new(TornSectorFault {
                 armed_remaining: 0,
@@ -200,6 +204,7 @@ mod opfs_sector512_vfs {
                 target_open_mask: 0,
                 fired: false,
                 fenced: false,
+                fired_partial_rc: 0,
                 fired_flags: 0,
                 fired_offset: 0,
                 fired_amt: 0,
@@ -219,21 +224,30 @@ mod opfs_sector512_vfs {
                 target_open_mask,
                 fired: false,
                 fenced: false,
+                fired_partial_rc: 0,
                 fired_flags: 0,
                 fired_offset: 0,
                 fired_amt: 0,
             });
         });
+        TORN_FAULT_ACTIVE.with(|cell| cell.set(true));
     }
 
-    pub fn torn_sector_info() -> (bool, i32, i64, i32) {
+    pub fn torn_sector_info() -> (bool, i32, i32, i64, i32) {
         TORN_SECTOR_FAULT.with(|cell| {
             let f = cell.get();
-            (f.fired, f.fired_flags, f.fired_offset, f.fired_amt)
+            (
+                f.fired,
+                f.fired_partial_rc,
+                f.fired_flags,
+                f.fired_offset,
+                f.fired_amt,
+            )
         })
     }
 
     pub fn clear_torn_sector_fault() {
+        TORN_FAULT_ACTIVE.with(|cell| cell.set(false));
         TORN_SECTOR_FAULT.with(|cell| cell.set(TornSectorFault::default()));
     }
 
@@ -242,6 +256,11 @@ mod opfs_sector512_vfs {
         base: sqlite3_file,
         open_flags: c_int,
     }
+
+    // `sqlite3mc_file` on wasm32 is 44 bytes (4-byte aligned), so `Sector512File` MUST NOT
+    // require stricter alignment than `sqlite3_file`.
+    const _: () =
+        assert!(std::mem::align_of::<Sector512File>() == std::mem::align_of::<sqlite3_file>());
 
     #[inline]
     unsafe fn inner_file(p_file: *mut sqlite3_file) -> *mut sqlite3_file {
@@ -302,37 +321,42 @@ mod opfs_sector512_vfs {
         offset: sqlite3_int64,
     ) -> c_int {
         let inner = inner_file(p_file);
-        let open_flags = (*p_file.cast::<Sector512File>()).open_flags;
-        let mut fault = TORN_SECTOR_FAULT.with(|cell| cell.get());
-        if fault.fenced {
-            return SQLITE_IOERR_WRITE;
-        }
-        let target_matches =
-            fault.target_open_mask == 0 || (open_flags & fault.target_open_mask) != 0;
-        if fault.armed_remaining > 0 && target_matches && amt >= SQLITE_SECTOR_SIZE_512 {
-            if fault.armed_remaining == 1 {
-                let partial = (fault.partial_bytes as c_int).min(amt - 1).max(1);
-                let _ = ((*(*inner).pMethods).xWrite.expect("inner xWrite"))(
-                    inner, buf, partial, offset,
-                );
-                fault.armed_remaining = 0;
-                fault.fired = true;
-                fault.fenced = true;
-                fault.fired_flags = open_flags;
-                fault.fired_offset = offset;
-                fault.fired_amt = amt;
-                TORN_SECTOR_FAULT.with(|cell| cell.set(fault));
+        if TORN_FAULT_ACTIVE.with(std::cell::Cell::get) {
+            let open_flags = (*p_file.cast::<Sector512File>()).open_flags;
+            let mut fault = TORN_SECTOR_FAULT.with(std::cell::Cell::get);
+            if fault.fenced {
                 return SQLITE_IOERR_WRITE;
-            } else {
-                fault.armed_remaining -= 1;
-                TORN_SECTOR_FAULT.with(|cell| cell.set(fault));
+            }
+            let target_matches =
+                fault.target_open_mask == 0 || (open_flags & fault.target_open_mask) != 0;
+            if fault.armed_remaining > 0 && target_matches && amt >= SQLITE_SECTOR_SIZE_512 {
+                if fault.armed_remaining == 1 {
+                    let partial = (fault.partial_bytes as c_int).min(amt - 1).max(1);
+                    let partial_rc = ((*(*inner).pMethods).xWrite.expect("inner xWrite"))(
+                        inner, buf, partial, offset,
+                    );
+                    fault.armed_remaining = 0;
+                    fault.fired = partial_rc == SQLITE_OK;
+                    fault.fenced = true;
+                    fault.fired_partial_rc = partial_rc;
+                    fault.fired_flags = open_flags;
+                    fault.fired_offset = offset;
+                    fault.fired_amt = amt;
+                    TORN_SECTOR_FAULT.with(|cell| cell.set(fault));
+                    return SQLITE_IOERR_WRITE;
+                } else {
+                    fault.armed_remaining -= 1;
+                    TORN_SECTOR_FAULT.with(|cell| cell.set(fault));
+                }
             }
         }
         ((*(*inner).pMethods).xWrite.expect("inner xWrite"))(inner, buf, amt, offset)
     }
 
     unsafe extern "C" fn io_truncate(p_file: *mut sqlite3_file, size: sqlite3_int64) -> c_int {
-        if TORN_SECTOR_FAULT.with(|cell| cell.get().fenced) {
+        if TORN_FAULT_ACTIVE.with(std::cell::Cell::get)
+            && TORN_SECTOR_FAULT.with(std::cell::Cell::get).fenced
+        {
             return SQLITE_IOERR_TRUNCATE;
         }
         let inner = inner_file(p_file);
@@ -340,7 +364,9 @@ mod opfs_sector512_vfs {
     }
 
     unsafe extern "C" fn io_sync(p_file: *mut sqlite3_file, flags: c_int) -> c_int {
-        if TORN_SECTOR_FAULT.with(|cell| cell.get().fenced) {
+        if TORN_FAULT_ACTIVE.with(std::cell::Cell::get)
+            && TORN_SECTOR_FAULT.with(std::cell::Cell::get).fenced
+        {
             return SQLITE_IOERR_FSYNC;
         }
         let inner = inner_file(p_file);
@@ -380,6 +406,12 @@ mod opfs_sector512_vfs {
         op: c_int,
         p_arg: *mut c_void,
     ) -> c_int {
+        if TORN_FAULT_ACTIVE.with(std::cell::Cell::get)
+            && matches!(op, SQLITE_FCNTL_SIZE_HINT | SQLITE_FCNTL_SYNC)
+            && TORN_SECTOR_FAULT.with(std::cell::Cell::get).fenced
+        {
+            return SQLITE_IOERR_WRITE;
+        }
         let inner = inner_file(p_file);
         ((*(*inner).pMethods)
             .xFileControl
@@ -425,7 +457,9 @@ mod opfs_sector512_vfs {
         z_name: *const c_char,
         sync_dir: c_int,
     ) -> c_int {
-        if TORN_SECTOR_FAULT.with(|cell| cell.get().fenced) {
+        if TORN_FAULT_ACTIVE.with(std::cell::Cell::get)
+            && TORN_SECTOR_FAULT.with(std::cell::Cell::get).fenced
+        {
             return SQLITE_IOERR_DELETE;
         }
         let real = raw_opfs_vfs();
@@ -535,8 +569,14 @@ mod opfs_sector512_vfs {
         if real.is_null() {
             return SQLITE_CANTOPEN;
         }
-        let sz_os_file =
-            (std::mem::size_of::<Sector512File>() as c_int).saturating_add((*real).szOsFile);
+        if (*real).szOsFile < 0 {
+            return SQLITE_ERROR;
+        }
+        let Some(sz_os_file) =
+            (std::mem::size_of::<Sector512File>() as c_int).checked_add((*real).szOsFile)
+        else {
+            return SQLITE_ERROR;
+        };
         let vfs = Box::leak(Box::new(sqlite3_vfs {
             iVersion: 2,
             szOsFile: sz_os_file,
@@ -579,7 +619,7 @@ pub fn arm_opfs_torn_sector_write_for_test(
 }
 
 #[doc(hidden)]
-pub fn opfs_torn_sector_info_for_test() -> (bool, i32, i64, i32) {
+pub fn opfs_torn_sector_info_for_test() -> (bool, i32, i32, i64, i32) {
     opfs_sector512_vfs::torn_sector_info()
 }
 

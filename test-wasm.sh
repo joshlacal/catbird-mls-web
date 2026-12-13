@@ -6,10 +6,13 @@ cd "$(dirname "$0")"
 echo "Running browser WASM tests..."
 # One page load runs a whole test binary; OPFS-backed multi-client fixtures outlast the
 # runner's 20 s default.
-# Ensure local WebDriver (geckodriver on 127.0.0.1) is never routed through
-# an external HTTP(S) proxy configured in the caller's environment.
+# `wasm-bindgen-test-runner` ignores `NO_PROXY` when `HTTP_PROXY`/`HTTPS_PROXY`
+# is set in the caller environment, causing local geckodriver (`127.0.0.1`)
+# session creation to fail with HTTP 400. Bypass ambient proxy env for the
+# local browser harness while also advertising loopback exclusions.
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    NO_PROXY="127.0.0.1,localhost" \
+    NO_PROXY="127.0.0.1,localhost,::1" \
+    no_proxy="127.0.0.1,localhost,::1" \
     AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
     WASM_BINDGEN_TEST_TIMEOUT="${WASM_BINDGEN_TEST_TIMEOUT:-120}" \
     wasm-pack test --headless --firefox "$@"

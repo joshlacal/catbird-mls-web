@@ -457,7 +457,11 @@ mod opfs_sector512_vfs {
         p_res_out: *mut c_int,
     ) -> c_int {
         let inner = inner_file(p_file);
-        match (*inner).pMethods.as_ref().and_then(|m| m.xCheckReservedLock) {
+        match (*inner)
+            .pMethods
+            .as_ref()
+            .and_then(|m| m.xCheckReservedLock)
+        {
             Some(check) => check(inner, p_res_out),
             None => SQLITE_IOERR_CHECKRESERVEDLOCK,
         }
@@ -1154,13 +1158,7 @@ impl SqliteConn {
                 )
             } != SQLITE_OK
             || unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    3,
-                    key.as_ptr().cast(),
-                    key_len,
-                    sqlite_transient(),
-                )
+                sqlite3_bind_blob(stmt.0, 3, key.as_ptr().cast(), key_len, sqlite_transient())
             } != SQLITE_OK
         {
             return Err(self.last_error(SQLITE_ERROR));

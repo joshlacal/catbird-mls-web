@@ -1558,11 +1558,10 @@ fn dispatch_fetch_inner(
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let share: [u8; 32] =
-                catbird_mls::client::chat_wire::json_bytes(&input["share"])
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+            let share: [u8; 32] = catbird_mls::client::chat_wire::json_bytes(&input["share"])
+                .unwrap()
+                .try_into()
+                .unwrap();
             let verifier: [u8; 32] =
                 catbird_mls::client::chat_wire::json_bytes(&input["fetchVerifier"])
                     .unwrap()
@@ -1592,14 +1591,18 @@ fn dispatch_fetch_inner(
                     .try_into()
                     .unwrap();
             let expected = labyrinth::recovery_share::fetch_verifier(&account, &vid, &token);
-            let stored = WORLD.with(|cell| cell.borrow().recovery_shares.get(&(account.clone(), vid)).copied());
+            let stored = WORLD.with(|cell| {
+                cell.borrow()
+                    .recovery_shares
+                    .get(&(account.clone(), vid))
+                    .copied()
+            });
             match stored {
                 Some((share, verifier)) if verifier == expected => {
-                    let (enc, sealed) =
-                        labyrinth_protocol::recovery_transit::seal_recovery_share(
-                            &account, &vid, &pk, &share,
-                        )
-                        .unwrap();
+                    let (enc, sealed) = labyrinth_protocol::recovery_transit::seal_recovery_share(
+                        &account, &vid, &pk, &share,
+                    )
+                    .unwrap();
                     WireResponse::json(
                         200,
                         json!({
@@ -2594,9 +2597,13 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     let recovery_code = dev1.create_recovery_code_live().await.unwrap();
     assert!(!recovery_code.is_empty());
     let prf_status: LabyrinthBackupStatus = serde_wasm_bindgen::from_value(
-        dev1.register_passkey_prf_live(cred_id, &prf_secret, Some("passkey.catbird.blue".to_owned()))
-            .await
-            .unwrap(),
+        dev1.register_passkey_prf_live(
+            cred_id,
+            &prf_secret,
+            Some("passkey.catbird.blue".to_owned()),
+        )
+        .await
+        .unwrap(),
     )
     .unwrap();
     assert!(prf_status.has_passkey_prf);

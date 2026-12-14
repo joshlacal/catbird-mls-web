@@ -1232,32 +1232,116 @@ impl WasmMlsClient {
     }
 
     async fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
-        let (session_token, _) = self.require_live_session()?;
-        let proven = self
-            .resolve_peer_home_ds_did(&session_token, &self.account_did)
-            .await?
-            .ok_or_else(|| {
-                MLSError::InvalidState(
-                    "account home delivery-service declaration is unproven".into(),
-                )
-            })?;
-        if proven != self.home_ds_did {
-            return Err(MLSError::InvalidState(
-                "account home delivery service differs from the configured service".into(),
-            ));
-        }
         let placements = WasmArchiveVault {
             db: WasmAccountDb::new(self.require_db_mls()?.backend().clone()),
             namespace: "wasm.placements",
         };
-        catbird_mls::labyrinth::recovery_shares::pin_proven_home_service(
+        // Once a verified RecoveryCustodianBinding is pinned, changing `#mls_ds` has ZERO
+        // effect on existing v3 recovery shares or restore (`CB-48`).
+        if catbird_mls::labyrinth::recovery_shares::load_pinned_custodian_binding(
             &placements,
             &self.account_did,
-            &proven,
         )
         .map_err(|error| {
             MLSError::Cryptography(format!("Labyrinth recovery-share service pin: {error}"))
-        })
+        })?
+        .is_some()
+        {
+            return Ok(());
+        }
+
+        let (session_token, device_id) = self.require_live_session()?;
+        let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let pub_bytes: [u8; 32] = keys
+            .public()
+            .try_into()
+            .map_err(|_| MLSError::Cryptography("archive chat key is not Ed25519".into()))?;
+        let signer_vk = ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes)
+            .map_err(|_| MLSError::Cryptography("invalid Ed25519 verifying key".into()))?;
+        let archive_signer = WebArchiveSigner {
+            keys,
+            public: pub_bytes,
+        };
+
+        // Check whether the fresh cached DID document declares `#labyrinth_recovery`
+        // before falling back to the proven home delivery-service declaration (`CB-48`).
+        let mut recovery_custodian_did: Option<String> = None;
+        if let Some(raw_doc) = self.fresh_cached_did_document(&self.account_did)? {
+            if let Ok(doc_val) = serde_json::from_slice::<Value>(&raw_doc) {
+                if let Some(services) = doc_val["service"].as_array() {
+                    for svc in services {
+                        let id = svc["id"].as_str().unwrap_or_default();
+                        let stype = svc["type"].as_str().unwrap_or_default();
+                        if id.ends_with("#labyrinth_recovery")
+                            || stype == "LabyrinthRecoveryCustodian"
+                        {
+                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                                if let Ok(parsed_url) = url::Url::parse(ep) {
+                                    if let Some(host) = parsed_url.host_str() {
+                                        recovery_custodian_did = Some(match parsed_url.port() {
+                                            Some(p) => format!("did:web:{host}%3A{p}"),
+                                            None => format!("did:web:{host}"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let custodian_did = match recovery_custodian_did {
+            Some(did) => did,
+            None => {
+                let proven = self
+                    .resolve_peer_home_ds_did(&session_token, &self.account_did)
+                    .await?
+                    .ok_or_else(|| {
+                        MLSError::InvalidState(
+                            "account home delivery-service declaration is unproven".into(),
+                        )
+                    })?;
+                if proven != self.home_ds_did {
+                    return Err(MLSError::InvalidState(
+                        "account home delivery service differs from the configured service".into(),
+                    ));
+                }
+                proven
+            }
+        };
+
+        let epoch_number = self
+            .require_db_mls()?
+            .backend()
+            .get_labyrinth_state("status_json")?
+            .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+            .map(|status| status.epoch_seq)
+            .filter(|seq| *seq > 0)
+            .unwrap_or(1);
+
+        let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+            account_did: self.account_did.clone(),
+            custodian_did,
+            share_generation: 1,
+            prev_custodian_did: None,
+            epoch_number,
+            signer_device_id: device_id,
+            signature: Vec::new(),
+        };
+        let sig_bytes = ChatKeySigner::sign(&archive_signer, &binding.canonical_signable_bytes())
+            .map_err(MLSError::Cryptography)?;
+        binding.signature = sig_bytes.to_vec();
+        catbird_mls::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+            &placements,
+            &binding,
+            &signer_vk,
+            None,
+        )
+        .map_err(|error| {
+            MLSError::Cryptography(format!("Labyrinth recovery-share service pin: {error}"))
+        })?;
+        Ok(())
     }
 
     fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
@@ -1346,6 +1430,7 @@ impl WasmMlsClient {
                     space: Some(space),
                     generation,
                     group_id: Some(group_id),
+                    sequencer_did: Some(convo.sequencer_did.clone()),
                 },
             );
             tx.put_labyrinth_state(
@@ -1454,11 +1539,9 @@ impl WasmMlsClient {
             if let Ok(own_pub) = session.latest_public() {
                 let anchor_key =
                     catbird_mls::client::chat_wire::partridge_epoch_anchor_key(&self.account_did);
-                let existing = tx
-                    .get_account_meta(&anchor_key)?
-                    .and_then(|raw| {
-                        catbird_mls::client::chat_wire::decode_partridge_epoch_anchor(&raw)
-                    });
+                let existing = tx.get_account_meta(&anchor_key)?.and_then(|raw| {
+                    catbird_mls::client::chat_wire::decode_partridge_epoch_anchor(&raw)
+                });
                 if existing.is_none_or(|(seq, _)| own_pub.seq > seq) {
                     tx.put_account_meta(
                         &anchor_key,
@@ -2109,7 +2192,8 @@ impl WasmMlsClient {
             .await
             .map_err(wasm_archive_error)?;
         let updated_peer_anchor = session.peer_pin_anchor(&peer_did);
-        self.save_wasm_archive_status(&session, false, false).await?;
+        self.save_wasm_archive_status(&session, false, false)
+            .await?;
         db.write_tx(|tx| {
             let _ = tx.delete_labyrinth_state_key(&hold_key);
             if let Some((seq, pinned_head)) = updated_peer_anchor {
@@ -2137,8 +2221,7 @@ impl WasmMlsClient {
         let high_water = tx
             .get_labyrinth_state(RECOVERY_GENERATION_HIGH_WATER)?
             .map(|value| {
-                serde_json::from_slice::<u64>(&value)
-                    .map_err(|e| MLSError::Internal(e.to_string()))
+                serde_json::from_slice::<u64>(&value).map_err(|e| MLSError::Internal(e.to_string()))
             })
             .transpose()?
             .unwrap_or_default();
@@ -2346,7 +2429,8 @@ impl WasmMlsClient {
         let _ = db.write_tx(|tx| {
             let _ = tx.delete_labyrinth_state_key("pending_otc_offer");
             let _ = tx.delete_labyrinth_state_key("pending_otc_digits");
-            let _ = tx.delete_labyrinth_state_key(&format!("otc_reverse_attempts:{session_id_hex}"));
+            let _ =
+                tx.delete_labyrinth_state_key(&format!("otc_reverse_attempts:{session_id_hex}"));
             Ok(())
         });
         *self.pending_otc_offer_digits.borrow_mut() = None;

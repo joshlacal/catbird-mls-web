@@ -735,10 +735,9 @@ pub(crate) fn apply_verified_roster_effects(
             "true",
             ts,
         )?;
-        if let (Some(dev_id), Some(key_id)) = (
-            body["actorDeviceId"].as_str(),
-            body["keyId"].as_str(),
-        ) {
+        if let (Some(dev_id), Some(key_id)) =
+            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+        {
             tx.put_account_meta(
                 &chat_wire::verified_admitted_device_key(cid, did),
                 &format!("{dev_id}|{key_id}"),
@@ -1757,6 +1756,14 @@ impl WasmMlsClient {
             )),
         };
 
+        if let Some(cached) = self.fresh_cached_did_document(clean_did)? {
+            return Ok(Some(cached));
+        }
+        Err(failure)
+    }
+
+    pub(crate) fn fresh_cached_did_document(&self, did: &str) -> Result<Option<Vec<u8>>, MLSError> {
+        let clean_did = catbird_mls::client::did_url::bare_did(did);
         let backend = self.require_db_mls()?.backend();
         let cached = backend.get_account_meta(&did_doc_cache_key(clean_did))?;
         let meta = backend.get_account_meta(&did_doc_meta_key(clean_did))?;
@@ -1769,7 +1776,7 @@ impl WasmMlsClient {
                 }
             }
         }
-        Err(failure)
+        Ok(None)
     }
 
     pub(crate) fn observe_pds_repo_rev_floor_wasm(
@@ -5520,10 +5527,7 @@ impl WasmMlsClient {
     ) -> Result<Option<bool>, MLSError> {
         // Returns Ok(None) when absent, Ok(Some(false)) for valid SiblingLeafApproval,
         // Ok(Some(true)) for valid RecoveryChainProof.
-        let Some(proof) = authorization
-            .get("admissionProof")
-            .filter(|v| !v.is_null())
-        else {
+        let Some(proof) = authorization.get("admissionProof").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
         let req_pk: [u8; 32] = requester_key.try_into().map_err(|_| {
@@ -5844,7 +5848,9 @@ impl WasmMlsClient {
                                 .iter()
                                 .map(|item| item.get("device").unwrap_or(item))
                                 .find(|candidate| candidate["deviceId"].as_str() == Some(device))
-                                .ok_or_else(|| refused("own requester absent from getOwnDevices"))?;
+                                .ok_or_else(|| {
+                                    refused("own requester absent from getOwnDevices")
+                                })?;
                             if own_device["status"].as_str() != Some("active") {
                                 return Err(refused("own requester is not active"));
                             }
@@ -5940,21 +5946,20 @@ impl WasmMlsClient {
                             };
                         let admission_proof_verified =
                             verified_proof_is_chain.is_some() || prior_verified_zero_leaf_device;
-                        let own_sibling_ok = if did == self.account_did
-                            && authorization["recoveryKind"] == "add"
-                        {
-                            let expected_hex = hex::encode(&key);
-                            let locally_recognized = self
-                                .require_db_mls()?
-                                .backend()
-                                .get_account_meta(&format!("recognized_own_device:{device}"))?
-                                .is_some_and(|stored_hex| {
-                                    stored_hex.eq_ignore_ascii_case(&expected_hex)
-                                });
-                            locally_recognized || verified_proof_is_chain == Some(true)
-                        } else {
-                            true
-                        };
+                        let own_sibling_ok =
+                            if did == self.account_did && authorization["recoveryKind"] == "add" {
+                                let expected_hex = hex::encode(&key);
+                                let locally_recognized = self
+                                    .require_db_mls()?
+                                    .backend()
+                                    .get_account_meta(&format!("recognized_own_device:{device}"))?
+                                    .is_some_and(|stored_hex| {
+                                        stored_hex.eq_ignore_ascii_case(&expected_hex)
+                                    });
+                                locally_recognized || verified_proof_is_chain == Some(true)
+                            } else {
+                                true
+                            };
                         if !own_sibling_ok
                             || !chat_wire::recovery_request_entitled(
                                 &authorization,
@@ -6641,11 +6646,10 @@ impl WasmMlsClient {
                 let prior_leaves: Vec<(String, String, String)> = group
                     .members()
                     .filter_map(|m| {
-                        let (leaf_did, leaf_dev) =
-                            chat_wire::parse_scoped_credential_did_device(
-                                m.credential.serialized_content(),
-                            )
-                            .ok()?;
+                        let (leaf_did, leaf_dev) = chat_wire::parse_scoped_credential_did_device(
+                            m.credential.serialized_content(),
+                        )
+                        .ok()?;
                         Some((leaf_did, leaf_dev, hex::encode(m.signature_key.as_slice())))
                     })
                     .collect();
@@ -9637,10 +9641,9 @@ impl WasmMlsClient {
                             "true",
                             ts,
                         )?;
-                        if let (Some(dev_id), Some(key_id)) = (
-                            body["actorDeviceId"].as_str(),
-                            body["keyId"].as_str(),
-                        ) {
+                        if let (Some(dev_id), Some(key_id)) =
+                            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+                        {
                             tx.put_account_meta(
                                 &chat_wire::verified_admitted_device_key(cid, did),
                                 &format!("{dev_id}|{key_id}"),

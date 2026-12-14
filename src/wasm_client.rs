@@ -1467,11 +1467,7 @@ impl WasmMlsClient {
     }
 
     #[wasm_bindgen(js_name = repinPeer)]
-    pub async fn repin_peer(
-        &self,
-        peer_did: String,
-        confirmed_head: &[u8],
-    ) -> Result<(), JsValue> {
+    pub async fn repin_peer(&self, peer_did: String, confirmed_head: &[u8]) -> Result<(), JsValue> {
         self.repin_peer_impl(&peer_did, confirmed_head)
             .await
             .map_err(mls_to_js_err)
@@ -2328,7 +2324,8 @@ impl WasmQrRendezvousInitiator {
         let init = guard
             .as_mut()
             .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
-        init.accept_kem_reply(kem_accept_bytes).map_err(mls_to_js_err)
+        init.accept_kem_reply(kem_accept_bytes)
+            .map_err(mls_to_js_err)
     }
 
     #[wasm_bindgen(js_name = finishHandoff)]

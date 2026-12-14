@@ -168,6 +168,7 @@ struct Wave2World {
     deleted_accounts: BTreeSet<String>,
     deleted_account_proofs: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pds_repo_status_for: BTreeMap<String, (u16, String)>,
+    #[allow(clippy::type_complexity)]
     recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     blocks_unsupported: bool,
     sequence: u64,
@@ -3772,7 +3773,7 @@ fn add_bob_leaf_to_local_group(alice: &str, alice_dev: &str, bob: &str, bob_dev:
         );
         coordinate.insert(
             "groupContextHash".into(),
-            json!({ "$bytes": STANDARD.encode(&gch) }),
+            json!({ "$bytes": STANDARD.encode(gch) }),
         );
         coordinate.insert(
             "confirmationTag".into(),

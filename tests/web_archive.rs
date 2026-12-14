@@ -359,6 +359,7 @@ fn queue_own_send(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_own_send_with_frame(
     alice: &str,
     bob: &str,
@@ -400,7 +401,7 @@ fn queue_own_send_with_frame(
             sender_device_did_url: format!("{alice}#{ALICE_DEVICE}"),
             entry_id: mid.into(),
             archive_commitment: commitment,
-            seq: seq.try_into().unwrap(),
+            seq,
             issued_at_ms,
         },
     )

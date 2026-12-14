@@ -35,8 +35,6 @@ pub use protocol::{
 
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod api_client;
-#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
-mod browser_enrollment;
 #[cfg(target_arch = "wasm32")]
 mod browser_exports;
 #[cfg(target_arch = "wasm32")]

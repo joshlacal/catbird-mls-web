@@ -74,11 +74,11 @@ export function installArchiveFixture() {
     const auth = request.headers.get('authorization');
     const denied = () => reply({error: 'AuthRequired', message: nsid}, 401);
     const ownPds = auth === 'Bearer session';
-    const ds = auth === 'Bearer service-auth' && request.headers.has('catbird-labyrinth-read');
+    const ds = auth === 'Bearer service-auth' && request.headers.has('catbird-partridge-read');
     const mailboxKeys = (store, did, rkey) => {
       const stored = rkey === 'self' ? store[did] : undefined;
       return stored
-        ? reply({uri: `at://${did}/blue.catbird.labyrinth.mailboxKeys/self`, cid: stored.cid, value: stored.value})
+        ? reply({uri: `at://${did}/blue.catbird.partridge.mailboxKeys/self`, cid: stored.cid, value: stored.value})
         : reply({error: 'RecordNotFound', message: `${did} ${rkey}`}, 400);
     };
     switch (nsid) {
@@ -107,9 +107,9 @@ export function installArchiveFixture() {
       case 'blue.catbird.chat.replenishKeyPackages': return reply({acceptedCount: b.keyPackages.length});
       case 'com.atproto.repo.getRecord':
         return ownPds ? mailboxKeys(fx.ownPds, q('repo'), q('rkey')) : denied();
-      case 'blue.catbird.labyrinth.getMailboxKeysRecord':
+      case 'blue.catbird.partridge.getMailboxKeysRecord':
         return ds ? mailboxKeys(fx.relay, q('did'), q('rkey')) : denied();
-      case 'blue.catbird.labyrinth.getEpochHead': {
+      case 'blue.catbird.partridge.getEpochHead': {
         if (!ds) return denied();
         const epoch = fx.heads[q('did')];
         return epoch ? reply({epoch}) : reply({error: 'EpochNotFound', message: q('did')}, 404);
@@ -372,8 +372,15 @@ fn queue_own_send_with_frame(
     let nonce = [7u8; 32];
     let commitment =
         PrivateMessageAadEnvelope::for_payload(&nonce, frame.as_bytes()).archive_commitment;
-    let transcript =
-        labyrinth_protocol::transcripts::original_sender_archive_transcript(cid, mid, &commitment);
+    let signer_pk: [u8; 32] = signer.public().try_into().unwrap();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        alice,
+        ALICE_DEVICE,
+        &signer_pk,
+        cid,
+        mid,
+        &commitment,
+    );
     let attestation = OriginalSenderArchiveAttestationEnvelope {
         sender_did: alice.into(),
         sender_device_id: ALICE_DEVICE.into(),
@@ -603,7 +610,7 @@ async fn flush_stops_before_writing_when_policy_queue_row_is_malformed() {
 }
 
 /// Fails before the fix: the flush sealed the batch under a local random `convo_sender_mek:`
-/// secret and wrote no `blue.catbird.labyrinth.mek` record, so no member could ever open it.
+/// secret and wrote no `blue.catbird.partridge.mek` record, so no member could ever open it.
 #[wasm_bindgen_test]
 async fn flush_distributes_a_transport_mek_every_member_epoch_opens() {
     let _fetch = install();
@@ -639,7 +646,7 @@ async fn flush_distributes_a_transport_mek_every_member_epoch_opens() {
     drop(client);
 
     let writes = space_writes();
-    let space = format!("at:space/{SEQUENCER}/blue.catbird.labyrinth.conversation/{cid}-0");
+    let space = format!("at:space/{SEQUENCER}/blue.catbird.partridge.conversation/{cid}-0");
     let created: Vec<_> = writes
         .iter()
         .map(|w| {
@@ -653,11 +660,11 @@ async fn flush_distributes_a_transport_mek_every_member_epoch_opens() {
     assert_eq!(
         created,
         [
-            (space.as_str(), alice.as_str(), "blue.catbird.labyrinth.mek"),
+            (space.as_str(), alice.as_str(), "blue.catbird.partridge.mek"),
             (
                 space.as_str(),
                 alice.as_str(),
-                "blue.catbird.labyrinth.batch"
+                "blue.catbird.partridge.batch"
             ),
         ]
     );

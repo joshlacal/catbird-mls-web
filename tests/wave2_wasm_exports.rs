@@ -168,6 +168,7 @@ struct Wave2World {
     deleted_accounts: BTreeSet<String>,
     deleted_account_proofs: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pds_repo_status_for: BTreeMap<String, (u16, String)>,
+    recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     blocks_unsupported: bool,
     sequence: u64,
 }
@@ -579,7 +580,7 @@ fn handle_space_read(
     .expect("verify Space RFC 9421 PoP");
     assert_eq!(proof.credential_jwt, jwt);
     assert_eq!(proof.audience_did, writer);
-    if space.space_type == "blue.catbird.labyrinth.mailbox"
+    if space.space_type == "blue.catbird.partridge.mailbox"
         && (caller_account.is_some_and(|acct| acct != space.authority)
             || writer != space.authority
             || space.rkey != "self")
@@ -747,7 +748,7 @@ fn handle_space_read(
                 json!({
                     "uri": space.raw,
                     "policy": {
-                        "$type": "blue.catbird.labyrinth.conversationPolicy",
+                        "$type": "blue.catbird.partridge.conversationPolicy",
                         "authority": space.authority,
                     }
                 }),
@@ -1257,7 +1258,7 @@ fn dispatch_fetch_inner(
             let account = account_opt.expect("credential bearer");
             let b: Value = serde_json::from_slice(body).unwrap();
             let space = SpaceUri::parse_hedged(b["space"].as_str().unwrap()).unwrap();
-            if space.space_type == "blue.catbird.labyrinth.mailbox"
+            if space.space_type == "blue.catbird.partridge.mailbox"
                 && (space.authority != account || space.rkey != "self")
             {
                 return WireResponse::json(403, json!({"error": "NotAuthorized"}));
@@ -1411,7 +1412,7 @@ fn dispatch_fetch_inner(
             )
         }
         // --- Labyrinth zero-content mls-ds endpoints ---
-        "blue.catbird.labyrinth.publishEpochHead" => {
+        "blue.catbird.partridge.publishEpochHead" => {
             let account = account_opt.expect("publishEpochHead bearer");
             let b: Value = serde_json::from_slice(body).unwrap();
             let head: EpochPublicDef = serde_json::from_value(b["epoch"].clone()).unwrap();
@@ -1455,7 +1456,7 @@ fn dispatch_fetch_inner(
             });
             WireResponse::json(200, json!({}))
         }
-        "blue.catbird.labyrinth.getEpochHead" => {
+        "blue.catbird.partridge.getEpochHead" => {
             let did = params.get("did").unwrap();
             WORLD.with(|cell| {
                 let w = cell.borrow();
@@ -1478,7 +1479,7 @@ fn dispatch_fetch_inner(
                 }
             })
         }
-        "blue.catbird.labyrinth.getMailboxKeysRecord" => {
+        "blue.catbird.partridge.getMailboxKeysRecord" => {
             let did = params.get("did").unwrap();
             let rkey = params.get("rkey").unwrap();
             WORLD.with(|cell| {
@@ -1496,7 +1497,7 @@ fn dispatch_fetch_inner(
                 }
             })
         }
-        "blue.catbird.labyrinth.getChatDeviceKeys" => {
+        "blue.catbird.partridge.getChatDeviceKeys" => {
             let did = params.get("did").unwrap();
             WORLD.with(|cell| {
                 let w = cell.borrow();
@@ -1519,7 +1520,7 @@ fn dispatch_fetch_inner(
                 WireResponse::json(200, json!({ "items": items }))
             })
         }
-        "blue.catbird.labyrinth.getMemberDevices" => {
+        "blue.catbird.partridge.getMemberDevices" => {
             let did = params.get("did").unwrap();
             WORLD.with(|cell| {
                 let w = cell.borrow();
@@ -1540,24 +1541,90 @@ fn dispatch_fetch_inner(
                 WireResponse::json(200, json!({ "items": items }))
             })
         }
-        "blue.catbird.labyrinth.getRecoveryShareCapabilities" => WireResponse::json(
+        "blue.catbird.partridge.getRecoveryShareCapabilities" => WireResponse::json(
             200,
             json!({
                 "supported": true,
-                "version": 1,
-                "hpkeSuite": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM",
+                "version": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                "hpkeSuite": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_PQ_SUITE,
                 "keyId": "wave2-recovery-share-key-1",
             }),
         ),
-        "blue.catbird.labyrinth.getRecoveryShare" => {
-            WireResponse::json(400, json!({"error": "RecoveryShareUnavailable"}))
-        }
-        "blue.catbird.labyrinth.deleteRecoveryShare" => {
+        "blue.catbird.partridge.putRecoveryShare" => {
+            let account = account_opt.expect("putRecoveryShare bearer").to_owned();
             let input: Value = serde_json::from_slice(body).unwrap();
+            let vid: [u8; 16] = catbird_mls::client::chat_wire::json_bytes(&input["vdeviceId"])
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let share: [u8; 32] =
+                catbird_mls::client::chat_wire::json_bytes(&input["share"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            let verifier: [u8; 32] =
+                catbird_mls::client::chat_wire::json_bytes(&input["fetchVerifier"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            WORLD.with(|cell| {
+                cell.borrow_mut()
+                    .recovery_shares
+                    .insert((account, vid), (share, verifier));
+            });
+            WireResponse::json(200, json!({ "vdeviceId": input["vdeviceId"] }))
+        }
+        "blue.catbird.partridge.getRecoveryShare" => {
+            let account = account_opt.expect("getRecoveryShare bearer").to_owned();
+            let input: Value = serde_json::from_slice(body).unwrap();
+            let vid: [u8; 16] = catbird_mls::client::chat_wire::json_bytes(&input["vdeviceId"])
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let token: [u8; 32] = catbird_mls::client::chat_wire::json_bytes(&input["fetchToken"])
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let pk: [u8; labyrinth_protocol::limits::RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN] =
+                catbird_mls::client::chat_wire::json_bytes(&input["recipientPublicKey"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            let expected = labyrinth::recovery_share::fetch_verifier(&account, &vid, &token);
+            let stored = WORLD.with(|cell| cell.borrow().recovery_shares.get(&(account.clone(), vid)).copied());
+            match stored {
+                Some((share, verifier)) if verifier == expected => {
+                    let (enc, sealed) =
+                        labyrinth_protocol::recovery_transit::seal_recovery_share(
+                            &account, &vid, &pk, &share,
+                        )
+                        .unwrap();
+                    WireResponse::json(
+                        200,
+                        json!({
+                            "vdeviceId": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(vid) },
+                            "enc": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(enc) },
+                            "sealedShare": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(sealed) },
+                        }),
+                    )
+                }
+                _ => WireResponse::json(400, json!({"error": "RecoveryShareUnavailable"})),
+            }
+        }
+        "blue.catbird.partridge.deleteRecoveryShare" => {
+            let account = account_opt.expect("deleteRecoveryShare bearer").to_owned();
+            let input: Value = serde_json::from_slice(body).unwrap();
+            if let Ok(bytes) = catbird_mls::client::chat_wire::json_bytes(&input["vdeviceId"]) {
+                if let Ok(vid) = <[u8; 16]>::try_from(bytes) {
+                    WORLD.with(|cell| {
+                        cell.borrow_mut().recovery_shares.remove(&(account, vid));
+                    });
+                }
+            }
             WireResponse::json(200, json!({"vdeviceId": input["vdeviceId"]}))
         }
-        "blue.catbird.labyrinth.purgeMailbox" => WireResponse::json(200, json!({})),
-        "blue.catbird.labyrinth.deleteAccountData" => {
+        "blue.catbird.partridge.purgeMailbox" => WireResponse::json(200, json!({})),
+        "blue.catbird.partridge.deleteAccountData" => {
             let account = account_opt.expect("deleteAccountData bearer");
             let fault = WORLD.with(|cell| cell.borrow().delete_account_fault);
             if fault {
@@ -1621,6 +1688,7 @@ fn dispatch_fetch_inner(
                                 "signaturePublicKey": { "$bytes": d.signature_public_key_b64 },
                                 "authGeneration": d.auth_generation,
                                 "status": d.status,
+                                "verificationTier": "verified",
                                 "availablePackageCount": d.key_packages.len(),
                                 "reservedPackageCount": 0,
                                 "createdAt": "2026-11-14T00:00:00.000Z",
@@ -2525,7 +2593,7 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     let recovery_code = dev1.create_recovery_code_live().await.unwrap();
     assert!(!recovery_code.is_empty());
     let prf_status: LabyrinthBackupStatus = serde_wasm_bindgen::from_value(
-        dev1.register_passkey_prf_live(cred_id, &prf_secret)
+        dev1.register_passkey_prf_live(cred_id, &prf_secret, Some("passkey.catbird.blue".to_owned()))
             .await
             .unwrap(),
     )
@@ -2533,7 +2601,7 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     assert!(prf_status.has_passkey_prf);
     assert!(prf_status.has_recovery_code);
     let share_capabilities_before =
-        call_count("blue.catbird.labyrinth.getRecoveryShareCapabilities");
+        call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
 
     // 2. `dev2` restores while epoch publication is held. A later ordinary sync publishes the
     //    held head despite an empty archive queue, but its first authoritative mls-ds activation
@@ -2660,7 +2728,7 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     drop(dev1);
     drop(dev2);
     assert_eq!(
-        call_count("blue.catbird.labyrinth.getRecoveryShareCapabilities"),
+        call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
         share_capabilities_before,
         "ordinary v2 code and passkey restores must not require a share service"
     );
@@ -2689,7 +2757,7 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     let dev2 = open_client(&did, dev2_id).await;
     let _ = enroll(&dev2).await;
     set_declared_home(&did, "did:web:other.catbird.test");
-    let capabilities_before = call_count("blue.catbird.labyrinth.getRecoveryShareCapabilities");
+    let capabilities_before = call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
     let unproven = dev2
         .restore_with_recovery_code_live(v3_code.to_string())
         .await
@@ -2698,10 +2766,10 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
         .unwrap();
     assert!(unproven.contains("configured service"), "{unproven}");
     assert_eq!(
-        call_count("blue.catbird.labyrinth.getRecoveryShareCapabilities"),
+        call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
         capabilities_before
     );
-    assert_eq!(call_count("blue.catbird.labyrinth.getRecoveryShare"), 0);
+    assert_eq!(call_count("blue.catbird.partridge.getRecoveryShare"), 0);
 
     set_declared_home(&did, SEQUENCER);
     let missing_share = dev2
@@ -2718,10 +2786,10 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
         "{missing_share}"
     );
     assert_eq!(
-        call_count("blue.catbird.labyrinth.getRecoveryShareCapabilities"),
+        call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
         capabilities_before + 1
     );
-    assert_eq!(call_count("blue.catbird.labyrinth.getRecoveryShare"), 1);
+    assert_eq!(call_count("blue.catbird.partridge.getRecoveryShare"), 1);
     assert_eq!(call_count("com.atproto.identity.resolveDid"), 0);
 
     drop(dev1);
@@ -3134,7 +3202,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             c.borrow()
                 .space_records
                 .keys()
-                .filter(|(_, _, col, _)| col == "blue.catbird.labyrinth.batch")
+                .filter(|(_, _, col, _)| col == "blue.catbird.partridge.batch")
                 .count()
         }) >= 2
     );

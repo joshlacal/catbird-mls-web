@@ -212,10 +212,6 @@ name = "browser_key_package_profile"
 required-features = ["legacy-orchestrator"]
 
 [[test]]
-name = "enrollment"
-required-features = ["legacy-orchestrator"]
-
-[[test]]
 name = "provider"
 required-features = ["legacy-orchestrator"]
 

@@ -1822,7 +1822,7 @@ fn authorized_deletion_entry(cid: &str, did: &str, device: &str, seq: u64) -> Va
     let mut entry = account_deletion_entry_at(cid, did, seq, true, &instant);
     let body = serde_json::to_vec(&json!({
         "operationId": op, "actorDeviceId": device,
-        "endpointNsid": "blue.catbird.labyrinth.deleteAccountData",
+        "endpointNsid": "blue.catbird.partridge.deleteAccountData",
         "payloadSha256": hex::encode(Sha256::digest(b"{}")), "signedAt": instant,
     }))
     .unwrap();
@@ -2351,7 +2351,7 @@ async fn account_deletions_remain_quarantined_without_historical_nonrevocation()
     let write_body = serde_json::to_vec(&json!({
         "operationId": "0123456789abcdef0123456789abcdef",
         "actorDeviceId": BOB_DEVICE,
-        "endpointNsid": "blue.catbird.labyrinth.deleteAccountData",
+        "endpointNsid": "blue.catbird.partridge.deleteAccountData",
         "payloadSha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
         "signedAt": "2026-11-07T11:59:00.000Z",
     }))

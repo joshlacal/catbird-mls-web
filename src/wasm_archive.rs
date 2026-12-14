@@ -17,6 +17,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use catbird_mls::canonical_transport::{
@@ -26,10 +27,11 @@ use catbird_mls::client::deletion_authority::{
     self as deletion_authority, AppliedAccountDeletion, UnverifiedDeletionReason,
 };
 use catbird_mls::client::{
-    chat_wire, CircleOwnerStateDto, DeviceRevocationReport, LabyrinthBackupStatus,
-    LabyrinthRevocationOutcome, LabyrinthRotationExclusion, MailboxReadStateRecord,
-    OtcInitiatedSession, OtcPairingCompletion, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
-    UploadedConversationAttachment,
+    chat_wire, normalize_account_did, CircleOwnerStateDto, DeviceRevocationReport,
+    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
+    QueuedLabyrinthArchivePayload, RegisteredDeviceInfo, UploadedConversationAttachment,
 };
 use catbird_mls::labyrinth::session::{AuthorityResult, OrchestratorError};
 use catbird_mls::labyrinth::session::{
@@ -68,7 +70,7 @@ use crate::wasm_archive_space::{VerifiedArchiveInventory, WASM_UNAUTHENTICATED_D
 use crate::wasm_client::{now_ms, WasmMlsClient};
 
 const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
-const MAILBOX_KEYS_RELAY: &str = "blue.catbird.labyrinth.getMailboxKeysRecord";
+const MAILBOX_KEYS_RELAY: &str = "blue.catbird.partridge.getMailboxKeysRecord";
 const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str = "labyrinth_pending_device_activation_refresh";
 
 /// The enrolled chat device key: Labyrinth transport key and request signer (`[CB-3]`).
@@ -1362,6 +1364,32 @@ impl WasmMlsClient {
     ) -> Result<LabyrinthBackupStatus, MLSError> {
         let ts = now_ms();
         let db = self.require_db_mls()?;
+        // P0 S2b: when the restored/rotated Partridge session is on a chained epoch (>= 1),
+        // automatically mint and persist a canonical `#recoveryChainProof` so outgoing
+        // `requestLeafRecovery` (`add`) mutations carry it.
+        if session.latest_epoch() >= 1 {
+            if let Ok((epoch_number, epoch_head, promotion_sig)) =
+                session.sign_latest_recovery_chain_proof().await
+            {
+                if epoch_number >= 1 {
+                    let proof = catbird_mls::client::chat_wire::build_recovery_chain_proof(
+                        epoch_number,
+                        &epoch_head,
+                        &promotion_sig,
+                        None,
+                    );
+                    if let Ok(proof_json) = serde_json::to_string(&proof) {
+                        let _ = db.write_tx(|tx| {
+                            tx.put_account_meta(
+                                catbird_mls::client::chat_wire::OWN_ADMISSION_PROOF_META_KEY,
+                                &proof_json,
+                                ts,
+                            )
+                        });
+                    }
+                }
+            }
+        }
         let (status, retry_activation_refresh) = db.write_tx(|tx| {
             let mut status = match tx.get_labyrinth_state("status_json")? {
                 Some(raw) => serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
@@ -1553,6 +1581,7 @@ impl WasmMlsClient {
     }
 
     pub(crate) async fn create_recovery_code_live_impl(&self) -> Result<String, MLSError> {
+        self.ensure_recovery_share_home_service_pin().await?;
         let mut session = self
             .wasm_archive_deps()?
             .enable()
@@ -1592,6 +1621,7 @@ impl WasmMlsClient {
         &self,
         credential_id: &[u8],
         prf_output_32: &[u8],
+        rp_id: Option<&str>,
     ) -> Result<LabyrinthBackupStatus, MLSError> {
         if credential_id.is_empty() || prf_output_32.len() != 32 {
             return Err(MLSError::invalid_input(
@@ -1599,13 +1629,14 @@ impl WasmMlsClient {
             ));
         }
         let prf_zeroizing = Zeroizing::new(prf_output_32.to_vec());
+        self.ensure_recovery_share_home_service_pin().await?;
         let mut session = self
             .wasm_archive_deps()?
             .enable()
             .await
             .map_err(wasm_archive_error)?;
         session
-            .create_passkey_recovery(&prf_zeroizing, credential_id)
+            .create_passkey_recovery_with_rp_id(&prf_zeroizing, credential_id, rp_id)
             .await
             .map_err(wasm_archive_error)?;
         let status = self
@@ -1618,6 +1649,9 @@ impl WasmMlsClient {
             st.rotation_exclusions
                 .retain(|e| e.recovery_method.as_deref() != Some("passkey"));
             tx.put_labyrinth_state("passkey_credential_id", credential_id, ts)?;
+            if let Some(rp) = rp_id {
+                tx.put_labyrinth_state("passkey_rp_id", rp.as_bytes(), ts)?;
+            }
             tx.put_labyrinth_state(
                 "status_json",
                 &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
@@ -1625,6 +1659,27 @@ impl WasmMlsClient {
             )?;
             Ok(st)
         })
+    }
+
+    pub(crate) async fn list_passkey_bundles_for_rp_id_impl(
+        &self,
+        rp_id: &str,
+    ) -> Result<Vec<catbird_mls::client::PasskeyBundleView>, MLSError> {
+        let bundles = self
+            .wasm_archive_deps()?
+            .list_passkey_bundles_for_rp_id(rp_id)
+            .await
+            .map_err(wasm_archive_error)?;
+        Ok(bundles
+            .into_iter()
+            .map(|b| catbird_mls::client::PasskeyBundleView {
+                vdevice_id: b.vdevice_id.to_vec(),
+                credential_id: b.credential_id,
+                rp_id: b.rp_id,
+                created_at: b.created_at,
+                last_used_at: b.last_used_at,
+            })
+            .collect())
     }
 
     pub(crate) async fn restore_with_passkey_prf_impl(
@@ -1717,12 +1772,405 @@ impl WasmMlsClient {
             .start_otc_session(parsed.as_str(), now_u64)
             .await
             .map_err(wasm_archive_error)?;
-        *self.pending_otc_initiator.borrow_mut() =
-            Some((session_id_hex.clone(), initiator, ek_len, code_digest));
+        *self.pending_otc_initiator.borrow_mut() = Some(crate::wasm_client::PendingOtcInitiator {
+            session_id_hex: session_id_hex.clone(),
+            initiator,
+            initiator_mlkem768_ek_len: ek_len,
+            code_digest,
+            finished_reply_digest: None,
+        });
         Ok(OtcInitiatedSession {
             session_id_hex,
             expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
             initiator_mlkem768_ek_len: ek_len,
+        })
+    }
+
+    pub(crate) async fn start_otc_pairing_with_generated_code_impl(
+        &self,
+    ) -> Result<OtcInitiatedPairing, MLSError> {
+        let code = labyrinth::otc::OneTimeCode::generate()
+            .map_err(|e| MLSError::Cryptography(format!("generate OneTimeCode: {e}")))?;
+        let six_digit_code = code.as_str().to_owned();
+        let formatted_code = code.format_grouped();
+        let initiated = self.start_otc_pairing_impl(&six_digit_code).await?;
+        Ok(OtcInitiatedPairing {
+            session_id_hex: initiated.session_id_hex,
+            six_digit_code,
+            formatted_code,
+            expires_at_ms: initiated.expires_at_ms,
+            initiator_mlkem768_ek_len: initiated.initiator_mlkem768_ek_len,
+        })
+    }
+
+    pub(crate) async fn list_pending_otc_sessions_impl(
+        &self,
+    ) -> Result<Vec<PendingOtcSessionInfo>, MLSError> {
+        let now_u64 = now_ms().max(0) as u64;
+        let deps = self.wasm_archive_deps()?;
+        let own_pubkey = deps.signer.public_key();
+        let sessions = deps
+            .list_pending_otc_sessions(now_u64)
+            .await
+            .map_err(wasm_archive_error)?;
+        let mut out = Vec::new();
+        for session in sessions {
+            if session.initiator_device_key_pubkey.0.as_slice() == own_pubkey.as_slice() {
+                continue;
+            }
+            let created_at_ms = labyrinth::records::ms_from_datetime(&session.created_at)
+                .map_err(|_| MLSError::Internal("Malformed OTC createdAt".into()))?;
+            let expires_at_ms = labyrinth::records::ms_from_datetime(&session.expires_at)
+                .map_err(|_| MLSError::Internal("Malformed OTC expiresAt".into()))?;
+            out.push(PendingOtcSessionInfo {
+                session_id_hex: session.session_id,
+                initiator_device_key_pubkey: session.initiator_device_key_pubkey.0,
+                created_at_ms: i64::try_from(created_at_ms).unwrap_or(i64::MAX),
+                expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn cancel_otc_pairing_impl(&self) -> Result<(), MLSError> {
+        *self.pending_otc_initiator.borrow_mut() = None;
+        *self.pending_otc_offer_digits.borrow_mut() = None;
+        if let Ok(db) = self.require_db_mls() {
+            let _ = db.write_tx(|tx| {
+                let _ = tx.delete_labyrinth_state_key("pending_otc_offer");
+                let _ = tx.delete_labyrinth_state_key("pending_otc_digits");
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn poll_otc_pairing_impl(
+        &self,
+        six_digit_code: &str,
+    ) -> Result<OtcPairingPollOutcome, MLSError> {
+        let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
+            .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
+        let provided_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
+        let (session_id_hex, ek_len) = {
+            let guard = self.pending_otc_initiator.borrow();
+            let Some(pending) = guard.as_ref() else {
+                return Err(MLSError::InvalidState(
+                    "No pending live OTC initiator session".into(),
+                ));
+            };
+            if !bool::from(pending.code_digest.ct_eq(&provided_digest)) {
+                return Err(MLSError::insufficient_permissions(
+                    "OTC code does not match initiated session",
+                ));
+            }
+            (
+                pending.session_id_hex.clone(),
+                pending.initiator_mlkem768_ek_len,
+            )
+        };
+        let session_id = hex::decode(&session_id_hex)
+            .map_err(|_| MLSError::Internal("invalid OTC session_id_hex".into()))?;
+        let now_u64 = now_ms().max(0) as u64;
+        let reply = self
+            .wasm_archive_deps()?
+            .fetch_otc_responder_reply(&session_id_hex, now_u64)
+            .await
+            .map_err(wasm_archive_error)?;
+        let (responder_msg, sealed_payload, kem_ct_len) = match reply {
+            catbird_mls::labyrinth::OtcReplyPoll::Pending => {
+                return Ok(OtcPairingPollOutcome::WaitingForApproval);
+            }
+            catbird_mls::labyrinth::OtcReplyPoll::Expired => {
+                let mut guard = self.pending_otc_initiator.borrow_mut();
+                if guard
+                    .as_ref()
+                    .is_some_and(|p| p.session_id_hex == session_id_hex)
+                {
+                    *guard = None;
+                }
+                return Ok(OtcPairingPollOutcome::Expired);
+            }
+            catbird_mls::labyrinth::OtcReplyPoll::Ready {
+                responder_msg,
+                sealed_payload,
+                kem_ct_len,
+            } => (responder_msg, sealed_payload, kem_ct_len),
+        };
+        let reply_digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"catbird-mls-otc-reply-v1\0");
+            hasher.update(responder_msg.yb);
+            for part in [
+                responder_msg.kem_ct.as_slice(),
+                responder_msg.ad.as_slice(),
+                sealed_payload.as_slice(),
+            ] {
+                hasher.update((part.len() as u64).to_be_bytes());
+                hasher.update(part);
+            }
+            let d: [u8; 32] = hasher.finalize().into();
+            d
+        };
+        let initiator = {
+            let mut guard = self.pending_otc_initiator.borrow_mut();
+            let Some(pending) = guard.as_mut().filter(|p| {
+                p.session_id_hex == session_id_hex
+                    && bool::from(p.code_digest.ct_eq(&provided_digest))
+            }) else {
+                return Err(MLSError::InvalidState(
+                    "No pending live OTC initiator session".into(),
+                ));
+            };
+            match pending.finished_reply_digest {
+                Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
+                    *guard = None;
+                    return Err(MLSError::InvalidState(
+                        "OTC responder reply changed after it was first read; start pairing again"
+                            .into(),
+                    ));
+                }
+                _ => pending.finished_reply_digest = Some(reply_digest),
+            }
+            pending.initiator.clone()
+        };
+        let completed = self
+            .wasm_archive_deps()?
+            .complete_otc_session_with_reply(
+                initiator,
+                &session_id_hex,
+                responder_msg,
+                sealed_payload,
+                kem_ct_len,
+            )
+            .await;
+        let (session, new_epoch, kem_ct_len) = match completed {
+            Ok(out) => {
+                let mut guard = self.pending_otc_initiator.borrow_mut();
+                if guard
+                    .as_ref()
+                    .is_some_and(|p| p.session_id_hex == session_id_hex)
+                {
+                    *guard = None;
+                }
+                out
+            }
+            Err(failure) => {
+                if !failure.may_retry_same_reply {
+                    let mut guard = self.pending_otc_initiator.borrow_mut();
+                    if guard
+                        .as_ref()
+                        .is_some_and(|p| p.session_id_hex == session_id_hex)
+                    {
+                        *guard = None;
+                    }
+                }
+                return Err(wasm_archive_error(failure.error));
+            }
+        };
+        let status = self.save_wasm_archive_status(&session, false, true).await?;
+        let new_epoch_seq = status.epoch_seq.max(new_epoch);
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let mut st = status.clone();
+            st.epoch_seq = new_epoch_seq;
+            if !st.active_device_ids.contains(&self.device_id) {
+                st.active_device_ids.push(self.device_id.clone());
+            }
+            tx.upsert_mutation_journal(&MutationJournalRow {
+                journal_id: format!("otc-epoch-{new_epoch_seq}"),
+                op_type: "epoch_rotation".to_string(),
+                epoch_seq: new_epoch_seq,
+                state_json: json!({
+                    "trigger": "otc_pq_pairing",
+                    "sessionId": session_id_hex,
+                })
+                .to_string(),
+                status: "completed".to_string(),
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            })?;
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )
+        })?;
+        Ok(OtcPairingPollOutcome::Completed {
+            completion: OtcPairingCompletion {
+                session_id,
+                initiator_mlkem768_ek_len: ek_len,
+                responder_mlkem768_ct_len: kem_ct_len,
+                new_epoch_seq,
+            },
+        })
+    }
+
+    pub(crate) async fn propose_peer_repin_impl(
+        &self,
+        peer_did: &str,
+    ) -> Result<PeerRepinProposalInfo, MLSError> {
+        const PEER_REPIN_HOLD_MS: i64 = 72 * 60 * 60 * 1000;
+        let peer_did = normalize_account_did(peer_did)?;
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        let proposal = session
+            .propose_repin(&peer_did)
+            .await
+            .map_err(wasm_archive_error)?;
+        let offered_head_hex = hex::encode(proposal.offered_head);
+        let hold_key = format!("wasm.repin_hold:{peer_did}:{offered_head_hex}");
+        let ts = now_ms();
+        let first_seen_ms = self.require_db_mls()?.write_tx(|tx| {
+            if let Some(raw) = tx.get_labyrinth_state(&hold_key)? {
+                if let Some(saved) = std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    return Ok(saved);
+                }
+            }
+            tx.put_labyrinth_state(&hold_key, ts.to_string().as_bytes(), ts)?;
+            Ok(ts)
+        })?;
+        let eligible_at_ms = first_seen_ms.saturating_add(PEER_REPIN_HOLD_MS);
+        let hold_remaining_ms = (eligible_at_ms - ts).max(0);
+        Ok(PeerRepinProposalInfo {
+            did: proposal.did,
+            previous_seq: proposal.pinned_seq,
+            old_safety_number: proposal.old_safety_number,
+            offered_seq: proposal.offered_seq,
+            offered_head_hex,
+            safety_number: proposal.new_safety_number,
+            eligible_at_ms,
+            hold_remaining_ms,
+        })
+    }
+
+    pub(crate) async fn repin_peer_impl(
+        &self,
+        peer_did: &str,
+        confirmed_head: &[u8],
+    ) -> Result<(), MLSError> {
+        const PEER_REPIN_HOLD_MS: i64 = 72 * 60 * 60 * 1000;
+        let peer_did = normalize_account_did(peer_did)?;
+        let head: [u8; 32] = confirmed_head
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("confirmed_head must be 32 bytes"))?;
+        let head_hex = hex::encode(head);
+        let hold_key = format!("wasm.repin_hold:{peer_did}:{head_hex}");
+        let ts = now_ms();
+        let db = self.require_db_mls()?;
+        let first_seen_ms = db
+            .backend()
+            .get_labyrinth_state(&hold_key)?
+            .and_then(|raw| String::from_utf8(raw).ok()?.parse::<i64>().ok())
+            .ok_or_else(|| {
+                MLSError::InvalidState(
+                    "PeerRepinProposalRequired: call proposePeerRepin before repinPeer".into(),
+                )
+            })?;
+        let eligible_at_ms = first_seen_ms.saturating_add(PEER_REPIN_HOLD_MS);
+        if ts < eligible_at_ms {
+            return Err(MLSError::InvalidState(format!(
+                "PeerRepinHoldActive: {}ms remaining before peer chain reset can be accepted",
+                eligible_at_ms - ts
+            )));
+        }
+        let mut session = self
+            .wasm_archive_deps()?
+            .enable()
+            .await
+            .map_err(wasm_archive_error)?;
+        session
+            .repin_peer(&peer_did, head)
+            .await
+            .map_err(wasm_archive_error)?;
+        self.save_wasm_archive_status(&session, false, false).await?;
+        db.write_tx(|tx| {
+            let _ = tx.delete_labyrinth_state_key(&hold_key);
+            Ok(())
+        })
+    }
+
+    fn reserve_recovery_generation_tx(
+        tx: &crate::sqlite_conn::SqliteConn,
+        current: u64,
+        ts: i64,
+    ) -> Result<u64, MLSError> {
+        const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
+        let high_water = tx
+            .get_labyrinth_state(RECOVERY_GENERATION_HIGH_WATER)?
+            .map(|value| {
+                serde_json::from_slice::<u64>(&value)
+                    .map_err(|e| MLSError::Internal(e.to_string()))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let generation = match high_water.max(current) {
+            0 => ((uuid::Uuid::new_v4().as_u128() as u64) >> 1).max(1),
+            old => old
+                .checked_add(1)
+                .ok_or_else(|| MLSError::InvalidState("RecoveryGenerationExhausted".into()))?,
+        };
+        tx.put_labyrinth_state(
+            RECOVERY_GENERATION_HIGH_WATER,
+            &serde_json::to_vec(&generation).map_err(|e| MLSError::Internal(e.to_string()))?,
+            ts,
+        )?;
+        Ok(generation)
+    }
+
+    fn begin_recovery_generation(&self) -> Result<(bool, u64), MLSError> {
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            let previous_attention = status.recovery_needs_attention;
+            status.recovery_generation =
+                Self::reserve_recovery_generation_tx(tx, status.recovery_generation, ts)?;
+            status.recovery_needs_attention = true;
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )?;
+            Ok((previous_attention, status.recovery_generation))
+        })
+    }
+
+    pub(crate) fn acknowledge_recovery_generation_impl(
+        &self,
+        expected_generation: u64,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
+        if expected_generation == 0 {
+            return Err(MLSError::invalid_input(
+                "recovery receipt generation must be nonzero",
+            ));
+        }
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            if status.recovery_generation != expected_generation {
+                return Err(MLSError::InvalidState("StaleRecoveryReceipt".into()));
+            }
+            status.recovery_needs_attention = false;
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )?;
+            Ok(status)
         })
     }
 
@@ -1790,7 +2238,13 @@ impl WasmMlsClient {
                     &serde_json::to_vec(&offer).map_err(|e| MLSError::Internal(e.to_string()))?,
                     ts,
                 )?;
-                if candidate_digest != expected_digest {
+                let digest_eq = candidate_digest.len() == expected_digest.len()
+                    && bool::from(
+                        candidate_digest
+                            .as_bytes()
+                            .ct_eq(expected_digest.as_bytes()),
+                    );
+                if !digest_eq {
                     return Ok(Err(MLSError::insufficient_permissions(
                         "OTC code does not match active offer",
                     )));
@@ -1804,6 +2258,31 @@ impl WasmMlsClient {
             };
             let parsed = labyrinth::otc::OneTimeCode::parse(provided)
                 .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
+            // P1 S6: persist reverse-flow 3-attempt counter per session in OPFS SQLite.
+            let reverse_key = format!("otc_reverse_attempts:{session_id_hex}");
+            let mut reverse_attempts = 0u64;
+            if let Some(raw_rev) = tx.get_labyrinth_state(&reverse_key)? {
+                if let Ok(rev_val) = serde_json::from_slice::<Value>(&raw_rev) {
+                    let rev_exp = rev_val["expires_at_ms"].as_i64().unwrap_or(0);
+                    if ts < rev_exp {
+                        reverse_attempts = rev_val["attempts"].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+            if reverse_attempts >= u64::from(labyrinth::otc::MAX_ATTEMPTS) {
+                return Ok(Err(MLSError::insufficient_permissions(
+                    "OTC reverse-flow session exceeded maximum attempts",
+                )));
+            }
+            let next_rev = json!({
+                "attempts": reverse_attempts.saturating_add(1),
+                "expires_at_ms": ts.saturating_add(10 * 60 * 1000),
+            });
+            tx.put_labyrinth_state(
+                &reverse_key,
+                &serde_json::to_vec(&next_rev).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )?;
             Ok(Ok(Zeroizing::new(parsed.as_str().to_owned())))
         })?;
         let digits = match resolved_digits {
@@ -1835,6 +2314,7 @@ impl WasmMlsClient {
         let _ = db.write_tx(|tx| {
             let _ = tx.delete_labyrinth_state_key("pending_otc_offer");
             let _ = tx.delete_labyrinth_state_key("pending_otc_digits");
+            let _ = tx.delete_labyrinth_state_key(&format!("otc_reverse_attempts:{session_id_hex}"));
             Ok(())
         });
         *self.pending_otc_offer_digits.borrow_mut() = None;
@@ -1850,18 +2330,22 @@ impl WasmMlsClient {
         let provided_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
         let (session_id_hex, initiator, ek_len) = {
             let mut guard = self.pending_otc_initiator.borrow_mut();
-            let Some((_, _, _, expected_digest)) = guard.as_ref() else {
+            let Some(pending) = guard.as_ref() else {
                 return Err(MLSError::InvalidState(
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            if *expected_digest != provided_digest {
+            if !bool::from(pending.code_digest.ct_eq(&provided_digest)) {
                 return Err(MLSError::insufficient_permissions(
                     "OTC code does not match initiated session",
                 ));
             }
-            let (sid, init, ek, _) = guard.take().expect("checked Some");
-            (sid, init, ek)
+            let pending = guard.take().expect("checked Some");
+            (
+                pending.session_id_hex,
+                pending.initiator,
+                pending.initiator_mlkem768_ek_len,
+            )
         };
         let session_id = hex::decode(&session_id_hex)
             .map_err(|_| MLSError::Internal("invalid OTC session_id_hex".into()))?;
@@ -2765,7 +3249,16 @@ impl WasmMlsClient {
     pub(crate) async fn list_devices_impl(&self) -> Result<Vec<RegisteredDeviceInfo>, MLSError> {
         let (session_token, own_device_id) = self.require_live_session()?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
-        let ds_resp = self
+        // P0 S4: Cross-check home DS device inventory against CARv1-verified PDS
+        // `blue.catbird.chat.device` records and local `recognized_own_device:{id}` markers so
+        // web surfaces real `pds_only` and `unrecognized` flags identically to native.
+        let mut pds_by_device: BTreeMap<String, Vec<u8>> = self
+            .fetch_verified_peer_pds_devices_and_revoked(&session_token, &self.account_did)
+            .await?
+            .0
+            .into_iter()
+            .collect();
+        let ds_resp = match self
             .ds_signed_get(
                 &session_token,
                 &own_device_id,
@@ -2773,7 +3266,14 @@ impl WasmMlsClient {
                 &[("actorDeviceId", &own_device_id), ("limit", "100")],
                 &signer,
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => Some(resp),
+            Err(error) => {
+                tracing::warn!(%error, "home DS device inventory unavailable in WASM; showing verified PDS records");
+                None
+            }
+        };
         let mailbox_by_transport: BTreeMap<[u8; 32], String> =
             if self.is_device_pending_approval_impl()? {
                 BTreeMap::new()
@@ -2795,8 +3295,13 @@ impl WasmMlsClient {
             } else {
                 BTreeMap::new()
             };
+        let db = self.require_db_mls()?;
         let mut out = Vec::new();
-        for item in Self::extract_own_device_views(&ds_resp) {
+        for item in ds_resp
+            .as_ref()
+            .map(Self::extract_own_device_views)
+            .unwrap_or_default()
+        {
             let Some(device_id) = item["deviceId"].as_str().map(str::to_owned) else {
                 continue;
             };
@@ -2808,22 +3313,65 @@ impl WasmMlsClient {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| derive_key_id(&pubkey_bytes));
-            let is_current = item["isCurrentDevice"]
-                .as_bool()
-                .unwrap_or_else(|| device_id == own_device_id);
+            // Never trust server `isCurrentDevice` to suppress an unrecognized-device alert.
+            let is_current = device_id == own_device_id;
+            let pds_key = pds_by_device.remove(&device_id);
+            let recognized_key = db
+                .backend()
+                .get_account_meta(&format!("recognized_own_device:{device_id}"))?;
+            let status = item["status"].as_str().unwrap_or("unknown").to_owned();
+            let unrecognized = if status == "revoked" {
+                pds_key.is_some()
+            } else {
+                pds_key.as_deref() != Some(pubkey_bytes.as_slice())
+                    || (is_current && pubkey_bytes.as_slice() != signer.public())
+                    || (!is_current
+                        && recognized_key.as_deref() != Some(hex::encode(&pubkey_bytes).as_str()))
+            };
             out.push(RegisteredDeviceInfo {
                 device_id,
                 device_name: item["deviceName"].as_str().map(str::to_owned),
                 signature_public_key: pubkey_bytes,
                 key_id,
                 auth_generation: item["authGeneration"].as_i64().unwrap_or(1),
-                status: item["status"].as_str().unwrap_or("active").to_owned(),
+                status,
                 created_at: item["createdAt"].as_str().unwrap_or("").to_owned(),
                 last_active_at: item["lastActiveAt"].as_str().map(str::to_owned),
                 dormant_at: item["dormantAt"].as_str().map(str::to_owned),
                 labyrinth_device_key_hex,
                 is_current_device: is_current,
-                unrecognized: false,
+                unrecognized,
+            });
+        }
+        for (device_id, signature_public_key) in pds_by_device {
+            let key_id = derive_key_id(&signature_public_key);
+            let is_current_device = device_id == own_device_id;
+            let recognized_key = db
+                .backend()
+                .get_account_meta(&format!("recognized_own_device:{device_id}"))?;
+            let unrecognized = if is_current_device {
+                signature_public_key.as_slice() != signer.public()
+            } else {
+                recognized_key.as_deref() != Some(hex::encode(&signature_public_key).as_str())
+            };
+            out.push(RegisteredDeviceInfo {
+                is_current_device,
+                device_id,
+                device_name: None,
+                signature_public_key,
+                key_id,
+                auth_generation: 0,
+                status: if ds_resp.is_some() {
+                    "pds_only"
+                } else {
+                    "ds_unavailable"
+                }
+                .to_owned(),
+                created_at: String::new(),
+                last_active_at: None,
+                dormant_at: None,
+                labyrinth_device_key_hex: None,
+                unrecognized: ds_resp.is_some() || unrecognized,
             });
         }
         Ok(out)
@@ -2867,20 +3415,21 @@ impl WasmMlsClient {
         )
         .ok();
         let already_revoked = target_entry["status"].as_str() == Some("revoked");
-        let raw = self
-            .require_db_mls()?
-            .backend()
-            .get_labyrinth_state("status_json")?
-            .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-        let prior_needs_attention = serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
-            .map_err(|e| MLSError::Internal(e.to_string()))?
-            .recovery_needs_attention;
-        if target_pubkey_opt.is_some() {
+        let (prior_needs_attention, recovery_generation) = if target_pubkey_opt.is_some() {
             // No server or live-group mutation may start until v3 removal can reach the
             // independently proven home service and the replacement-code reminder is durable.
             self.ensure_recovery_share_home_service_pin().await?;
-            self.set_recovery_needs_attention(true)?;
-        }
+            self.begin_recovery_generation()?
+        } else {
+            let raw = self
+                .require_db_mls()?
+                .backend()
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            (status.recovery_needs_attention, status.recovery_generation)
+        };
 
         if !already_revoked {
             let revoke_body = json!({
@@ -3001,6 +3550,7 @@ impl WasmMlsClient {
             }
             status.recovery_needs_attention =
                 prior_needs_attention || rekeyed_recovery_code.is_some();
+            status.recovery_generation = status.recovery_generation.max(recovery_generation);
             if rekeyed_recovery_code.is_some() {
                 status.has_recovery_code = true;
             }
@@ -3024,7 +3574,7 @@ impl WasmMlsClient {
         }
 
         Ok(DeviceRevocationReport {
-            recovery_generation: 0,
+            recovery_generation,
             target_device_id: target_trimmed.to_owned(),
             ds_revoked,
             groups_updated,
@@ -3053,7 +3603,7 @@ impl WasmMlsClient {
         let prior_status: LabyrinthBackupStatus =
             serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
         self.ensure_recovery_share_home_service_pin().await?;
-        self.set_recovery_needs_attention(true)?;
+        let (prior_needs_attention, recovery_generation) = self.begin_recovery_generation()?;
 
         let mut session = self
             .wasm_archive_deps()?
@@ -3089,12 +3639,12 @@ impl WasmMlsClient {
                     .map(|method| method.as_str().to_owned()),
             })
             .collect();
-        let prior_needs_attention = prior_status.recovery_needs_attention;
         let mut fallback_status = prior_status;
         fallback_status.epoch_seq = new_epoch;
         fallback_status.rotation_exclusions = exclusions.clone();
         fallback_status.recovery_needs_attention =
             prior_needs_attention || rekeyed_recovery_code.is_some();
+        fallback_status.recovery_generation = recovery_generation;
         fallback_status.has_recovery_code |= rekeyed_recovery_code.is_some();
         if !rekeyed_passkey_ids.is_empty() {
             fallback_status.has_passkey_prf = false;
@@ -3111,6 +3661,7 @@ impl WasmMlsClient {
             status.rotation_exclusions = exclusions;
             status.recovery_needs_attention =
                 prior_needs_attention || rekeyed_recovery_code.is_some();
+            status.recovery_generation = status.recovery_generation.max(recovery_generation);
             status.has_recovery_code |= rekeyed_recovery_code.is_some();
             if !rekeyed_passkey_ids.is_empty() {
                 status.has_passkey_prf = false;
@@ -3611,7 +4162,7 @@ impl WasmMlsClient {
             .collect()
     }
 
-    /// Persist an admin `inviteSecret` record in `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`, `Spec §5.3`).
+    /// Persist an admin `inviteSecret` record in `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`, `Spec §5.3`).
     pub(crate) async fn put_owner_mailbox_invite_link_secret_impl(
         &self,
         record: &catbird_mls::client::invite_link::AdminInviteLinkSecretRecord,
@@ -3628,7 +4179,7 @@ impl WasmMlsClient {
             .map_err(wasm_archive_error)
     }
 
-    /// Read one admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    /// Read one admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
     pub(crate) async fn get_owner_mailbox_invite_link_secret_impl(
         &self,
         invite_link_id: &str,
@@ -3645,7 +4196,7 @@ impl WasmMlsClient {
             .map_err(wasm_archive_error)
     }
 
-    /// List all admin `inviteSecret` records from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    /// List all admin `inviteSecret` records from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
     pub(crate) async fn list_owner_mailbox_invite_link_secrets_impl(
         &self,
     ) -> Result<Vec<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
@@ -3660,7 +4211,7 @@ impl WasmMlsClient {
             .map_err(wasm_archive_error)
     }
 
-    /// Delete an admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`).
+    /// Delete an admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
     pub(crate) async fn delete_owner_mailbox_invite_link_secret_impl(
         &self,
         invite_link_id: &str,

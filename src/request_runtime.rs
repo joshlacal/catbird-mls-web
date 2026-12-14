@@ -164,9 +164,9 @@ pub(crate) async fn setup() -> Result<JsValue, JsValue> {
         journal.validate_local(&did, &ctx).map_err(err)?;
         journal.mls_did
     } else {
-        crate::browser_enrollment::initialize_enrollment(ctx, creds.clone(), api.clone(), &did)
-            .await
-            .map_err(err)?
+        return Err(err(
+            "legacy browser_enrollment retired; enroll via WasmMlsClient::enrollDevice",
+        ));
     };
     current(&did, &engine)?;
     let device = creds

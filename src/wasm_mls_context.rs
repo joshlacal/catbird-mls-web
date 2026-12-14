@@ -404,6 +404,7 @@ impl WasmMLSContext {
                 config.maximum_forward_distance,
             ))
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(64)
             .capabilities(clean_leaf_capabilities())
             .lifetime(key_package_lifetime()?)
             .use_ratchet_tree_extension(true)
@@ -413,6 +414,7 @@ impl WasmMLSContext {
     fn make_join_config(config: &GroupConfig) -> MlsGroupJoinConfig {
         MlsGroupJoinConfig::builder()
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(64)
             .max_past_epochs(config.max_past_epochs as usize)
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(
                 config.out_of_order_tolerance,

@@ -1329,7 +1329,7 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
         let status = catbird_mls::client::LabyrinthBackupStatus {
             backup_enabled: true,
             archive_established: true,
-            mailbox_space_uri: format!("at:space/{bob_did}/blue.catbird.labyrinth.mailbox/self"),
+            mailbox_space_uri: format!("at:space/{bob_did}/blue.catbird.partridge.mailbox/self"),
             has_recovery_code: false,
             has_passkey_prf: false,
             recovery_needs_attention: false,

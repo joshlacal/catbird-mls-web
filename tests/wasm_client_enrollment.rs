@@ -161,7 +161,8 @@ async fn reenrolling_after_reopen_keeps_the_signer_and_skips_the_ds() {
     );
     let client = open(did, device).await;
     let enrolled = enroll(&client).await.unwrap();
-    client.setup_recovery_code().unwrap();
+    let initial_status: LabyrinthBackupStatus =
+        serde_wasm_bindgen::from_value(client.labyrinth_status().unwrap()).unwrap();
     drop(client);
     let client = open(did, device).await;
     let again = enroll(&client)
@@ -172,7 +173,10 @@ async fn reenrolling_after_reopen_keeps_the_signer_and_skips_the_ds() {
     assert_eq!((dsCalls(ENROLL), dsRevision(device)), (1, 1));
     let status: LabyrinthBackupStatus =
         serde_wasm_bindgen::from_value(client.labyrinth_status().unwrap()).unwrap();
-    assert!(status.has_recovery_code, "archive status survives");
+    assert_eq!(
+        status.mailbox_space_uri, initial_status.mailbox_space_uri,
+        "archive status survives reopen"
+    );
     drop(client);
     let canonical_spelling = open(did, &device.to_ascii_uppercase()).await;
     assert_eq!(

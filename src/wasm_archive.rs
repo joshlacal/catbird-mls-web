@@ -1451,6 +1451,25 @@ impl WasmMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 ts,
             )?;
+            if let Ok(own_pub) = session.latest_public() {
+                let anchor_key =
+                    catbird_mls::client::chat_wire::partridge_epoch_anchor_key(&self.account_did);
+                let existing = tx
+                    .get_account_meta(&anchor_key)?
+                    .and_then(|raw| {
+                        catbird_mls::client::chat_wire::decode_partridge_epoch_anchor(&raw)
+                    });
+                if existing.is_none_or(|(seq, _)| own_pub.seq > seq) {
+                    tx.put_account_meta(
+                        &anchor_key,
+                        &catbird_mls::client::chat_wire::encode_partridge_epoch_anchor(
+                            own_pub.seq,
+                            &own_pub.head,
+                        ),
+                        ts,
+                    )?;
+                }
+            }
             Ok((status, retry_activation_refresh))
         })?;
         self.finish_pending_approval_after_archive_promotion(retry_activation_refresh)
@@ -2089,9 +2108,22 @@ impl WasmMlsClient {
             .repin_peer(&peer_did, head)
             .await
             .map_err(wasm_archive_error)?;
+        let updated_peer_anchor = session.peer_pin_anchor(&peer_did);
         self.save_wasm_archive_status(&session, false, false).await?;
         db.write_tx(|tx| {
             let _ = tx.delete_labyrinth_state_key(&hold_key);
+            if let Some((seq, pinned_head)) = updated_peer_anchor {
+                let anchor_key =
+                    catbird_mls::client::chat_wire::partridge_epoch_anchor_key(&peer_did);
+                tx.put_account_meta(
+                    &anchor_key,
+                    &catbird_mls::client::chat_wire::encode_partridge_epoch_anchor(
+                        seq,
+                        &pinned_head,
+                    ),
+                    ts,
+                )?;
+            }
             Ok(())
         })
     }

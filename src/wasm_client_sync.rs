@@ -5507,9 +5507,11 @@ impl WasmMlsClient {
         Ok((chain, floor_seq))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_leaf_recovery_admission_proof_wasm(
         &self,
         session_token: &str,
+        canonical_dev_id: &str,
         authorization: &Value,
         requester_did: &str,
         requester_device_id: &str,
@@ -5551,15 +5553,61 @@ impl WasmMlsClient {
                         inline_car.as_deref(),
                     )
                     .await?;
-                chat_wire::verify_recovery_chain_proof_wire(
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(requester_did);
+                let db = self.require_db_mls()?;
+                let pinned_anchor = db
+                    .backend()
+                    .get_account_meta(&anchor_key)?
+                    .and_then(|raw| chat_wire::decode_partridge_epoch_anchor(&raw));
+                let mut trusted_ancestor_keys = Vec::new();
+                if requester_did == self.account_did {
+                    for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                        if leaf_did != requester_did
+                            || leaf_dev == requester_device_id
+                            || *leaf_pk == req_pk
+                        {
+                            continue;
+                        }
+                        if leaf_dev == canonical_dev_id {
+                            trusted_ancestor_keys.push(*leaf_pk);
+                        } else {
+                            let pk_hex = hex::encode(leaf_pk);
+                            if db
+                                .backend()
+                                .get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?
+                                .is_some_and(|stored| stored.eq_ignore_ascii_case(&pk_hex))
+                            {
+                                trusted_ancestor_keys.push(*leaf_pk);
+                            }
+                        }
+                    }
+                } else {
+                    for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                        if leaf_did == requester_did
+                            && leaf_dev != requester_device_id
+                            && *leaf_pk != req_pk
+                        {
+                            trusted_ancestor_keys.push(*leaf_pk);
+                        }
+                    }
+                }
+                let verified = chat_wire::verify_recovery_chain_proof_anchored(
                     proof,
                     requester_did,
                     requester_device_id,
                     &req_pk,
                     &chain,
                     floor_seq,
-                    None,
+                    pinned_anchor,
+                    &trusted_ancestor_keys,
                 )?;
+                if pinned_anchor.is_none_or(|(pin_seq, _)| verified.latest.seq > pin_seq) {
+                    let encoded = chat_wire::encode_partridge_epoch_anchor(
+                        verified.latest.seq,
+                        &verified.latest.head,
+                    );
+                    db.write_tx(|tx| tx.put_account_meta(&anchor_key, &encoded, now_ms()))?;
+                }
                 Ok(Some(true))
             }
             other => Err(MLSError::Cryptography(format!(
@@ -5839,6 +5887,7 @@ impl WasmMlsClient {
                             match self
                                 .verify_leaf_recovery_admission_proof_wasm(
                                     session_token,
+                                    canonical_dev_id,
                                     &authorization,
                                     did,
                                     device,

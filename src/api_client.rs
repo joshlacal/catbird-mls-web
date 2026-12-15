@@ -868,10 +868,7 @@ mod canonical_admission_projection_tests {
             let view = canonical_conversation_view(&state);
             assert_eq!(view.canonical_state.as_ref(), Some(&state));
             assert_eq!(view.epoch, state.coordinates.epoch as u64);
-            assert_eq!(
-                view.group_id,
-                hex::encode(&state.coordinates.group_id.0)
-            );
+            assert_eq!(view.group_id, hex::encode(&state.coordinates.group_id.0));
             let persisted: ConversationView =
                 serde_json::from_slice(&serde_json::to_vec(&view).unwrap()).unwrap();
             let retained = persisted.canonical_state.unwrap();

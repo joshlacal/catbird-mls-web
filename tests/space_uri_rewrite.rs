@@ -34,8 +34,8 @@ fn state(conn: &SqliteConn, key: &str) -> Value {
 fn stored_space_uris_move_to_the_new_form_once() {
     let db = WasmAccountDb::new(SqliteConn::open_in_memory(&"ad".repeat(32)).unwrap());
     let conn = db.backend();
-    let convo = "blue.catbird.labyrinth.conversation/c1-0";
-    let mailbox = "blue.catbird.labyrinth.mailbox/self";
+    let convo = "blue.catbird.partridge.conversation/c1-0";
+    let mailbox = "blue.catbird.partridge.mailbox/self";
     // A record URI in an ordinary repository: has `/space/` nowhere, must not change.
     let post = "at://did:plc:alice/app.bsky.feed.post/3kabc";
 
@@ -48,7 +48,7 @@ fn stored_space_uris_move_to_the_new_form_once() {
         "INSERT INTO conversations(conversation_id, group_id, space_uri) VALUES(?1, x'00', ?2)",
         &[
             (1, "c2"),
-            (2, &new(SEQ, "blue.catbird.labyrinth.conversation/c2-0")),
+            (2, &new(SEQ, "blue.catbird.partridge.conversation/c2-0")),
         ],
     )
     .unwrap();
@@ -124,7 +124,7 @@ fn stored_space_uris_move_to_the_new_form_once() {
             conn,
             "SELECT space_uri FROM conversations WHERE conversation_id = 'c2'"
         ),
-        new(SEQ, "blue.catbird.labyrinth.conversation/c2-0")
+        new(SEQ, "blue.catbird.partridge.conversation/c2-0")
     );
     let pending: Value =
         serde_json::from_str(&text(conn, "SELECT payload_json FROM pending_ops")).unwrap();

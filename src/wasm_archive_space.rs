@@ -330,7 +330,7 @@ impl WebArchiveGateway {
         if !atproto_spaces::is_valid_did(&writer) {
             return Err("wasm_space_invalid_writer".into());
         }
-        let personal = space.space_type == "blue.catbird.labyrinth.mailbox";
+        let personal = space.space_type == "blue.catbird.partridge.mailbox";
         if personal {
             if space.authority != self.client.account_did
                 || space.rkey != "self"
@@ -338,7 +338,7 @@ impl WebArchiveGateway {
             {
                 return Err("wasm_space_personal_mailbox_binding_mismatch".into());
             }
-        } else if space.space_type != "blue.catbird.labyrinth.conversation" {
+        } else if space.space_type != "blue.catbird.partridge.conversation" {
             return Err("wasm_space_unsupported_space_type".into());
         }
         let authority = self.space_document(&space.authority).await?;
@@ -368,7 +368,7 @@ impl WebArchiveGateway {
             kem_key,
             credential,
         };
-        if context.space.space_type == "blue.catbird.labyrinth.conversation"
+        if context.space.space_type == "blue.catbird.partridge.conversation"
             && matches!(request.nsid.as_str(), GET_RECORD | LIST_RECORDS)
         {
             if request.nsid == LIST_RECORDS && !self.inventory_verified(&context.space) {
@@ -1781,7 +1781,7 @@ impl WebArchiveGateway {
         params: &BTreeMap<String, String>,
         response: &mut LabyrinthSpaceResponse,
     ) -> Result<(), String> {
-        if context.space.space_type == "blue.catbird.labyrinth.conversation" {
+        if context.space.space_type == "blue.catbird.partridge.conversation" {
             return self.release_verified_inventory_records(context, params, response);
         }
         let page: ListedPage = decode(&response.body, "listRecords envelope")?;

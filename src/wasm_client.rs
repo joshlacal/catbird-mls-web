@@ -14,18 +14,16 @@ use zeroize::Zeroizing;
 
 use catbird_mls::canonical_transport::derive_key_id;
 use catbird_mls::client::{
-    account_did_hash_hex, evaluate_spaces_eligibility, execute_pq_otc_handshake,
-    generate_otc_offer, generate_recovery_code_vdevice, normalize_account_did,
-    personal_mailbox_space_uri, verify_recovery_code_vdevice, CircleOwnerStateDto,
-    EnrollmentReceipt, LabyrinthBackupStatus, SpacesEligibilityInput,
-    UploadedConversationAttachment,
+    account_did_hash_hex, evaluate_spaces_eligibility, generate_otc_offer, normalize_account_did,
+    personal_mailbox_space_uri, CircleOwnerStateDto, EnrollmentReceipt, LabyrinthBackupStatus,
+    SpacesEligibilityInput, UploadedConversationAttachment,
 };
 use catbird_mls::requests::c33::{
     validate_direct_request_key_package_lifetime, DIRECT_REQUEST_KP_MIN_LIFETIME_SECS,
     RECOVERY_KP_MAX_LIFETIME_SECS,
 };
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend};
-use catbird_mls::storage::{MutationJournalRow, OpenMlsKvProvider};
+use catbird_mls::storage::OpenMlsKvProvider;
 use catbird_mls::MLSError;
 
 use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
@@ -41,7 +39,7 @@ fn to_js_val<T: serde::Serialize>(val: &T) -> Result<JsValue, JsValue> {
 
 /// The conversation Space of `cid` at `generation`, hosted by its sequencer.
 pub(crate) fn conversation_space_uri(sequencer_did: &str, cid: &str, generation: i64) -> String {
-    format!("at:space/{sequencer_did}/blue.catbird.labyrinth.conversation/{cid}-{generation}")
+    format!("at:space/{sequencer_did}/blue.catbird.partridge.conversation/{cid}-{generation}")
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -57,11 +55,18 @@ pub(crate) fn uuid_v4(value: &str) -> Option<uuid::Uuid> {
     (uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122).then_some(uuid)
 }
 
-pub(crate) type PendingOtcInitiator = (String, labyrinth::otc::Initiator, u32, [u8; 32]);
+pub(crate) struct PendingOtcInitiator {
+    pub(crate) session_id_hex: String,
+    pub(crate) initiator: labyrinth::otc::Initiator,
+    pub(crate) initiator_mlkem768_ek_len: u32,
+    pub(crate) code_digest: [u8; 32],
+    pub(crate) finished_reply_digest: Option<[u8; 32]>,
+}
 
 #[derive(Clone)]
 pub(crate) struct CachedEpochRoster {
     pub(crate) leaves: Vec<(String, String)>,
+    pub(crate) leaves_with_keys: Vec<(String, String, [u8; 32])>,
     pub(crate) member_dids: Vec<String>,
 }
 
@@ -601,6 +606,36 @@ impl WasmMlsClient {
             .borrow_mut()
             .remove(&self.account_did);
         res
+    }
+
+    #[wasm_bindgen(js_name = signSiblingLeafApproval)]
+    pub fn sign_sibling_leaf_approval(
+        &self,
+        target_device_id: String,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> Result<String, JsValue> {
+        self.sign_sibling_leaf_approval_impl(
+            &target_device_id,
+            target_signature_public_key,
+            target_auth_generation,
+        )
+        .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = issuedSiblingLeafApproval)]
+    pub fn issued_sibling_leaf_approval(
+        &self,
+        target_device_id: String,
+    ) -> Result<Option<String>, JsValue> {
+        self.issued_sibling_leaf_approval_impl(&target_device_id)
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = storeOwnAdmissionProof)]
+    pub fn store_own_admission_proof(&self, proof_json: String) -> Result<(), JsValue> {
+        self.store_own_admission_proof_impl(&proof_json)
+            .map_err(mls_to_js_err)
     }
 
     #[wasm_bindgen(js_name = listDevices)]
@@ -1185,12 +1220,22 @@ impl WasmMlsClient {
         &self,
         credential_id: &[u8],
         prf_output_32: &[u8],
+        rp_id: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let status = self
-            .register_passkey_prf_live_impl(credential_id, prf_output_32)
+            .register_passkey_prf_live_impl(credential_id, prf_output_32, rp_id.as_deref())
             .await
             .map_err(mls_to_js_err)?;
         to_js_val(&status)
+    }
+
+    #[wasm_bindgen(js_name = listPasskeyBundlesForRpId)]
+    pub async fn list_passkey_bundles_for_rp_id(&self, rp_id: &str) -> Result<JsValue, JsValue> {
+        let bundles = self
+            .list_passkey_bundles_for_rp_id_impl(rp_id)
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&bundles)
     }
 
     #[wasm_bindgen(js_name = restoreWithPasskeyPrf)]
@@ -1299,117 +1344,13 @@ impl WasmMlsClient {
         to_js_val(&out)
     }
 
-    #[wasm_bindgen(js_name = setupRecoveryCode)]
-    pub fn setup_recovery_code(&self) -> Result<String, JsValue> {
-        let (grouped, vdev_id) =
-            generate_recovery_code_vdevice(&self.account_did).map_err(mls_to_js_err)?;
-        let ts = now_ms();
-        self.require_db()?
-            .write_tx(|tx| {
-                let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                    MLSError::InvalidState("Labyrinth status not initialized".to_string())
-                })?;
-                let mut st: LabyrinthBackupStatus =
-                    serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-                st.has_recovery_code = true;
-                tx.put_labyrinth_state("recovery_vdevice_id", &vdev_id, ts)?;
-                tx.put_labyrinth_state(
-                    "status_json",
-                    &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                    ts,
-                )?;
-                Ok(())
-            })
-            .map_err(mls_to_js_err)?;
-        Ok(grouped)
-    }
-
-    #[wasm_bindgen(js_name = restoreWithRecoveryCode)]
-    pub fn restore_with_recovery_code(
+    #[wasm_bindgen(js_name = acknowledgeRecoveryGeneration)]
+    pub fn acknowledge_recovery_generation(
         &self,
-        recovery_code_input: String,
+        expected_generation: u64,
     ) -> Result<JsValue, JsValue> {
-        let ts = now_ms();
         let status = self
-            .require_db()?
-            .write_tx(|tx| {
-                let expected = tx.get_labyrinth_state("recovery_vdevice_id")?;
-                let vdev_id = verify_recovery_code_vdevice(
-                    &self.account_did,
-                    &recovery_code_input,
-                    expected.as_deref(),
-                )?;
-                tx.put_labyrinth_state("recovery_vdevice_id", &vdev_id, ts)?;
-
-                let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                    MLSError::InvalidState("Labyrinth status not initialized".to_string())
-                })?;
-                let mut st: LabyrinthBackupStatus =
-                    serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-                st.epoch_seq = st.epoch_seq.saturating_add(1);
-                st.has_recovery_code = true;
-                if !st.active_device_ids.contains(&self.device_id) {
-                    st.active_device_ids.push(self.device_id.clone());
-                }
-                tx.upsert_mutation_journal(&MutationJournalRow {
-                    journal_id: format!("restore-epoch-{}", st.epoch_seq),
-                    op_type: "epoch_rotation".to_string(),
-                    epoch_seq: st.epoch_seq,
-                    state_json: serde_json::json!({ "trigger": "recovery_code_restore" })
-                        .to_string(),
-                    status: "done".to_string(),
-                    created_at_ms: ts,
-                    updated_at_ms: ts,
-                })?;
-                tx.put_labyrinth_state(
-                    "status_json",
-                    &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                    ts,
-                )?;
-                Ok(st)
-            })
-            .map_err(mls_to_js_err)?;
-        to_js_val(&status)
-    }
-
-    #[wasm_bindgen(js_name = registerPasskeyPrf)]
-    pub fn register_passkey_prf(
-        &self,
-        credential_id: &[u8],
-        prf_output_32: &[u8],
-    ) -> Result<JsValue, JsValue> {
-        if credential_id.is_empty() || prf_output_32.len() != 32 {
-            return Err(JsValue::from_str(
-                "passkey PRF requires non-empty credential_id and 32-byte PRF output",
-            ));
-        }
-        let mut digest_hasher = Sha256::new();
-        digest_hasher.update(b"catbird.wasm.passkey_prf.v1\0");
-        digest_hasher.update(self.account_did.as_bytes());
-        digest_hasher.update([0u8]);
-        digest_hasher.update(credential_id);
-        digest_hasher.update([0u8]);
-        digest_hasher.update(prf_output_32);
-        let prf_digest: [u8; 32] = digest_hasher.finalize().into();
-        let ts = now_ms();
-        let status = self
-            .require_db()?
-            .write_tx(|tx| {
-                let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                    MLSError::InvalidState("Labyrinth status not initialized".to_string())
-                })?;
-                let mut st: LabyrinthBackupStatus =
-                    serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-                st.has_passkey_prf = true;
-                tx.put_labyrinth_state("passkey_credential_id", credential_id, ts)?;
-                tx.put_labyrinth_state("passkey_prf_digest", &prf_digest, ts)?;
-                tx.put_labyrinth_state(
-                    "status_json",
-                    &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                    ts,
-                )?;
-                Ok(st)
-            })
+            .acknowledge_recovery_generation_impl(expected_generation)
             .map_err(mls_to_js_err)?;
         to_js_val(&status)
     }
@@ -1434,9 +1375,11 @@ impl WasmMlsClient {
             "expires_at_ms": ts.saturating_add(10 * 60 * 1000),
             "attempts": 0u64,
         });
+        // P1 S6: never write plaintext `pending_otc_digits` to OPFS SQLite; store only the
+        // salted SHA-256 digest and hold digits in volatile zeroizing memory.
         self.require_db()?
             .write_tx(|tx| {
-                tx.put_labyrinth_state("pending_otc_digits", offer.six_digit_code.as_bytes(), ts)?;
+                let _ = tx.delete_labyrinth_state_key("pending_otc_digits");
                 tx.put_labyrinth_state(
                     "pending_otc_offer",
                     &serde_json::to_vec(&offer_state)
@@ -1457,6 +1400,38 @@ impl WasmMlsClient {
             .await
             .map_err(mls_to_js_err)?;
         to_js_val(&initiated)
+    }
+
+    #[wasm_bindgen(js_name = startOtcPairingWithGeneratedCode)]
+    pub async fn start_otc_pairing_with_generated_code(&self) -> Result<JsValue, JsValue> {
+        let initiated = self
+            .start_otc_pairing_with_generated_code_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&initiated)
+    }
+
+    #[wasm_bindgen(js_name = pollOtcPairing)]
+    pub async fn poll_otc_pairing(&self, six_digit_code: String) -> Result<JsValue, JsValue> {
+        let outcome = self
+            .poll_otc_pairing_impl(&six_digit_code)
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&outcome)
+    }
+
+    #[wasm_bindgen(js_name = listPendingOtcSessions)]
+    pub async fn list_pending_otc_sessions(&self) -> Result<JsValue, JsValue> {
+        let sessions = self
+            .list_pending_otc_sessions_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&sessions)
+    }
+
+    #[wasm_bindgen(js_name = cancelOtcPairing)]
+    pub fn cancel_otc_pairing(&self) -> Result<(), JsValue> {
+        self.cancel_otc_pairing_impl().map_err(mls_to_js_err)
     }
 
     #[wasm_bindgen(js_name = respondOtcPairing)]
@@ -1482,52 +1457,20 @@ impl WasmMlsClient {
         to_js_val(&completion)
     }
 
-    #[wasm_bindgen(js_name = completeOtcPairing)]
-    pub fn complete_otc_pairing(&self, six_digit_code: String) -> Result<JsValue, JsValue> {
-        let db = self.require_db()?;
-        let expected = db
-            .backend()
-            .get_labyrinth_state("pending_otc_digits")
-            .map_err(mls_to_js_err)?
-            .and_then(|b| String::from_utf8(b).ok());
-
-        let ts = now_ms();
-        let completion = db
-            .write_tx(|tx| {
-                let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                    MLSError::InvalidState("Labyrinth status not initialized".to_string())
-                })?;
-                let mut st: LabyrinthBackupStatus =
-                    serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-                let next_epoch = st.epoch_seq.saturating_add(1);
-                let done = execute_pq_otc_handshake(
-                    &self.account_did,
-                    &six_digit_code,
-                    expected.as_deref(),
-                    next_epoch,
-                )?;
-                st.epoch_seq = next_epoch;
-                if !st.active_device_ids.contains(&self.device_id) {
-                    st.active_device_ids.push(self.device_id.clone());
-                }
-                tx.upsert_mutation_journal(&MutationJournalRow {
-                    journal_id: format!("otc-epoch-{next_epoch}"),
-                    op_type: "epoch_rotation".to_string(),
-                    epoch_seq: next_epoch,
-                    state_json: serde_json::json!({ "trigger": "otc_pq_pairing" }).to_string(),
-                    status: "done".to_string(),
-                    created_at_ms: ts,
-                    updated_at_ms: ts,
-                })?;
-                tx.put_labyrinth_state(
-                    "status_json",
-                    &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                    ts,
-                )?;
-                Ok(done)
-            })
+    #[wasm_bindgen(js_name = proposePeerRepin)]
+    pub async fn propose_peer_repin(&self, peer_did: String) -> Result<JsValue, JsValue> {
+        let proposal = self
+            .propose_peer_repin_impl(&peer_did)
+            .await
             .map_err(mls_to_js_err)?;
-        to_js_val(&completion)
+        to_js_val(&proposal)
+    }
+
+    #[wasm_bindgen(js_name = repinPeer)]
+    pub async fn repin_peer(&self, peer_did: String, confirmed_head: &[u8]) -> Result<(), JsValue> {
+        self.repin_peer_impl(&peer_did, confirmed_head)
+            .await
+            .map_err(mls_to_js_err)
     }
 
     #[wasm_bindgen(js_name = revokeLabyrinthDevice)]
@@ -1577,12 +1520,14 @@ impl WasmMlsClient {
         else {
             return Ok(CachedEpochRoster {
                 leaves: Vec::new(),
+                leaves_with_keys: Vec::new(),
                 member_dids: Vec::new(),
             });
         };
         let is_active = group.is_active();
         let actual_epoch = group.epoch().as_u64() as i64;
         let mut leaves = Vec::new();
+        let mut leaves_with_keys = Vec::new();
         let mut seen_dids = BTreeSet::new();
         let mut member_dids = Vec::new();
         for member in group.members() {
@@ -1594,11 +1539,19 @@ impl WasmMlsClient {
                 if seen_dids.insert(did.clone()) {
                     member_dids.push(did.clone());
                 }
+                if let Ok(pk) = <[u8; 32]>::try_from(member.signature_key.as_slice()) {
+                    leaves_with_keys.push((did.clone(), dev.clone(), pk));
+                }
                 leaves.push((did, dev));
             }
         }
         let roster = CachedEpochRoster {
             leaves: if is_active { leaves } else { Vec::new() },
+            leaves_with_keys: if is_active {
+                leaves_with_keys
+            } else {
+                Vec::new()
+            },
             member_dids,
         };
         if is_active && actual_epoch == epoch {
@@ -2319,6 +2272,158 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         wire_digest_blake3: computed_wire_blake3,
         post_state_blake3: computed_post_blake3,
     })
+}
+
+#[wasm_bindgen]
+pub struct WasmQrRendezvousInitiator {
+    inner: RefCell<Option<catbird_mls::client::qr_rendezvous::QrRendezvousInitiator>>,
+}
+
+#[wasm_bindgen]
+impl WasmQrRendezvousInitiator {
+    #[wasm_bindgen(constructor)]
+    pub fn start(
+        jkt_new: String,
+        client_id: Option<String>,
+        device_label: Option<String>,
+    ) -> Result<WasmQrRendezvousInitiator, JsValue> {
+        let init = catbird_mls::client::qr_rendezvous::QrRendezvousInitiator::start(
+            &jkt_new,
+            client_id.as_deref(),
+            device_label.as_deref(),
+        )
+        .map_err(mls_to_js_err)?;
+        Ok(Self {
+            inner: RefCell::new(Some(init)),
+        })
+    }
+
+    #[wasm_bindgen(js_name = offerBytes)]
+    pub fn offer_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        let guard = self.inner.borrow();
+        let init = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
+        Ok(init.offer_bytes.clone())
+    }
+
+    #[wasm_bindgen(js_name = qrPayloadJson)]
+    pub fn qr_payload_json(&self, channel_url: String) -> Result<String, JsValue> {
+        let guard = self.inner.borrow();
+        let init = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
+        init.qr_payload(&channel_url)
+            .and_then(|p| p.to_qr_json())
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = acceptKemReply)]
+    pub fn accept_kem_reply(&self, kem_accept_bytes: &[u8]) -> Result<String, JsValue> {
+        let mut guard = self.inner.borrow_mut();
+        let init = guard
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
+        init.accept_kem_reply(kem_accept_bytes)
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = finishHandoff)]
+    pub fn finish_handoff(&self, handoff_frame_bytes: &[u8]) -> Result<JsValue, JsValue> {
+        let mut guard = self.inner.borrow_mut();
+        let init = guard
+            .take()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
+        let bundle = init
+            .finish_handoff(handoff_frame_bytes)
+            .map_err(mls_to_js_err)?;
+        to_js_val(&bundle)
+    }
+}
+
+#[wasm_bindgen]
+pub struct WasmQrRendezvousResponder {
+    inner: RefCell<Option<catbird_mls::client::qr_rendezvous::QrRendezvousResponder>>,
+}
+
+#[wasm_bindgen]
+impl WasmQrRendezvousResponder {
+    #[wasm_bindgen(constructor)]
+    pub fn accept_offer(
+        qr_json: String,
+        offer_bytes: &[u8],
+    ) -> Result<WasmQrRendezvousResponder, JsValue> {
+        let qr = catbird_mls::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)
+            .map_err(mls_to_js_err)?;
+        let resp = catbird_mls::client::qr_rendezvous::QrRendezvousResponder::accept_offer(
+            &qr,
+            offer_bytes,
+        )
+        .map_err(mls_to_js_err)?;
+        Ok(Self {
+            inner: RefCell::new(Some(resp)),
+        })
+    }
+
+    #[wasm_bindgen(js_name = kemAcceptBytes)]
+    pub fn kem_accept_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        let guard = self.inner.borrow();
+        let resp = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
+        Ok(resp.kem_accept_bytes.clone())
+    }
+
+    #[wasm_bindgen(js_name = checkCode)]
+    pub fn check_code(&self) -> Result<String, JsValue> {
+        let guard = self.inner.borrow();
+        let resp = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
+        Ok(resp.check_code().to_owned())
+    }
+
+    #[wasm_bindgen(js_name = requestedJkt)]
+    pub fn requested_jkt(&self) -> Result<String, JsValue> {
+        let guard = self.inner.borrow();
+        let resp = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
+        Ok(resp.offer.jkt_new.clone())
+    }
+
+    #[wasm_bindgen(js_name = deviceLabel)]
+    pub fn device_label(&self) -> Result<Option<String>, JsValue> {
+        let guard = self.inner.borrow();
+        let resp = guard
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
+        Ok(resp.offer.device_label.clone())
+    }
+
+    #[wasm_bindgen(js_name = sealConfirmedHandoff)]
+    pub fn seal_confirmed_handoff(
+        &self,
+        entered_check_code: String,
+        bundle_js: JsValue,
+    ) -> Result<Vec<u8>, JsValue> {
+        let bundle: catbird_mls::client::qr_rendezvous::RendezvousHandoffBundle =
+            serde_wasm_bindgen::from_value(bundle_js)
+                .map_err(|e| JsValue::from_str(&format!("invalid RendezvousHandoffBundle: {e}")))?;
+        let mut guard = self.inner.borrow_mut();
+        let resp = guard
+            .take()
+            .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
+        resp.seal_confirmed_handoff(&entered_check_code, &bundle)
+            .map_err(mls_to_js_err)
+    }
+}
+
+#[wasm_bindgen(js_name = parseQrRendezvousPayload)]
+pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsValue> {
+    let parsed = catbird_mls::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)
+        .map_err(mls_to_js_err)?;
+    to_js_val(&parsed)
 }
 
 #[cfg(test)]

@@ -229,6 +229,7 @@ fn build_join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(catbird_mls::messaging::receive::LIVE_MLS_PADDING_SIZE)
         .max_past_epochs(5)
         .sender_ratchet_configuration(
             catbird_mls::GroupConfig::default().sender_ratchet_configuration(),
@@ -734,9 +735,19 @@ pub(crate) fn apply_verified_roster_effects(
             "true",
             ts,
         )?;
+        if let (Some(dev_id), Some(key_id)) =
+            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+        {
+            tx.put_account_meta(
+                &chat_wire::verified_admitted_device_key(cid, did),
+                &format!("{dev_id}|{key_id}"),
+                ts,
+            )?;
+        }
     }
     for did in removed {
         tx.delete_account_meta(&chat_wire::verified_participant_admission_key(cid, &did))?;
+        tx.delete_account_meta(&chat_wire::verified_admitted_device_key(cid, &did))?;
     }
     let updated = roster.to_string();
     if updated != stored {
@@ -1745,6 +1756,14 @@ impl WasmMlsClient {
             )),
         };
 
+        if let Some(cached) = self.fresh_cached_did_document(clean_did)? {
+            return Ok(Some(cached));
+        }
+        Err(failure)
+    }
+
+    pub(crate) fn fresh_cached_did_document(&self, did: &str) -> Result<Option<Vec<u8>>, MLSError> {
+        let clean_did = catbird_mls::client::did_url::bare_did(did);
         let backend = self.require_db_mls()?.backend();
         let cached = backend.get_account_meta(&did_doc_cache_key(clean_did))?;
         let meta = backend.get_account_meta(&did_doc_meta_key(clean_did))?;
@@ -1757,7 +1776,7 @@ impl WasmMlsClient {
                 }
             }
         }
-        Err(failure)
+        Ok(None)
     }
 
     pub(crate) fn observe_pds_repo_rev_floor_wasm(
@@ -4068,16 +4087,25 @@ impl WasmMlsClient {
             .into_iter()
             .flatten()
             .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
+        let recovery_kind = if holds_leaf { "replace" } else { "add" };
+        let own_admission_proof: Option<Value> = if recovery_kind == "add" {
+            db.backend()
+                .get_account_meta(chat_wire::OWN_ADMISSION_PROOF_META_KEY)?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        } else {
+            None
+        };
         let recovery_request_id = uuid::Uuid::new_v4().to_string();
-        let body = chat_wire::leaf_recovery_request_body(
+        let body = chat_wire::leaf_recovery_request_body_with_admission_proof(
             &recovery_request_id,
             &self.account_did,
             canonical_dev_id,
             &derive_key_id(signer.public()),
             auth_gen,
             &current,
-            if holds_leaf { "replace" } else { "add" },
+            recovery_kind,
             &chat_wire::now_rfc3339_millis(),
+            own_admission_proof.as_ref(),
         )?;
         let record = match self
             .submit_signed_chat_op(
@@ -5339,6 +5367,259 @@ impl WasmMlsClient {
         Ok((total_fulfilled, last_unused_state))
     }
 
+    async fn fetch_verified_mailbox_keys_chain_wasm(
+        &self,
+        session_token: &str,
+        target_did: &str,
+        tip_epoch: u64,
+        inline_tip_car: Option<&[u8]>,
+    ) -> Result<(Vec<labyrinth_protocol::EpochPublicHeader>, u64), MLSError> {
+        const COLLECTION: &str = "blue.catbird.partridge.mailboxKeys";
+        const MAX_CHAIN_EPOCHS: usize = 64;
+        let max_car_bytes = catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES;
+        let resolved_doc = self
+            .resolve_did_document(session_token, target_did)
+            .await?
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!("S2b missing DID document for `{target_did}`"))
+            })?;
+        let parsed_doc =
+            atproto_spaces::did_resolver::DidDocument::parse_json(target_did, &resolved_doc)
+                .map_err(|e| {
+                    MLSError::Cryptography(format!(
+                        "S2b malformed DID document for `{target_did}`: {e}"
+                    ))
+                })?;
+        let pds_endpoint = parsed_doc
+            .pds_endpoint()
+            .map_err(|e| {
+                MLSError::Cryptography(format!(
+                    "S2b missing PDS endpoint in DID document for `{target_did}`: {e}"
+                ))
+            })?
+            .to_owned();
+        let atproto_key = parsed_doc.atproto_key.ok_or_else(|| {
+            MLSError::Cryptography(format!(
+                "S2b missing #atproto key in DID document for `{target_did}`"
+            ))
+        })?;
+
+        let tip_rkey = format!("{tip_epoch:012}");
+        let tip_header = if let Some(inline) = inline_tip_car {
+            let decoded = match chat_wire::decode_verified_car_mailbox_keys_header(
+                inline,
+                target_did,
+                &tip_rkey,
+                &atproto_key,
+            ) {
+                Ok(Some(found)) => Some(found),
+                _ => chat_wire::decode_verified_car_mailbox_keys_header(
+                    inline,
+                    target_did,
+                    "self",
+                    &atproto_key,
+                )?,
+            };
+            let Some((header, commit_rev)) = decoded else {
+                return Err(MLSError::Cryptography(
+                    "S2b inline mailboxKeysProof excluded tip epoch".into(),
+                ));
+            };
+            self.observe_pds_repo_rev_floor_wasm(
+                target_did,
+                &commit_rev,
+                &format!("mailboxKeys `{target_did}/{tip_rkey}`"),
+            )?;
+            header
+        } else {
+            let mut found = None;
+            for rkey in [tip_rkey.as_str(), "self"] {
+                if let Ok(car) = self
+                    .fetch_pds_record_car_wasm(
+                        &pds_endpoint,
+                        target_did,
+                        COLLECTION,
+                        rkey,
+                        max_car_bytes,
+                    )
+                    .await
+                {
+                    if let Some((header, commit_rev)) =
+                        chat_wire::decode_verified_car_mailbox_keys_header(
+                            &car,
+                            target_did,
+                            rkey,
+                            &atproto_key,
+                        )?
+                    {
+                        self.observe_pds_repo_rev_floor_wasm(
+                            target_did,
+                            &commit_rev,
+                            &format!("mailboxKeys `{target_did}/{rkey}`"),
+                        )?;
+                        found = Some(header);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                MLSError::Cryptography(format!(
+                    "S2b mailboxKeys epoch {tip_epoch} absent on PDS for `{target_did}`"
+                ))
+            })?
+        };
+
+        let mut chain = vec![tip_header];
+        let mut cursor = tip_epoch;
+        while chain.len() < MAX_CHAIN_EPOCHS {
+            let last = chain.last().expect("non-empty chain");
+            if last.is_genesis() {
+                break;
+            }
+            let Some(prev_seq) = cursor.checked_sub(1) else {
+                break;
+            };
+            let prev_rkey = format!("{prev_seq:012}");
+            let car = self
+                .fetch_pds_record_car_wasm(
+                    &pds_endpoint,
+                    target_did,
+                    COLLECTION,
+                    &prev_rkey,
+                    max_car_bytes,
+                )
+                .await?;
+            let Some((prev_header, commit_rev)) =
+                chat_wire::decode_verified_car_mailbox_keys_header(
+                    &car,
+                    target_did,
+                    &prev_rkey,
+                    &atproto_key,
+                )?
+            else {
+                return Err(MLSError::Cryptography(format!(
+                    "S2b missing predecessor mailboxKeys epoch {prev_seq} for `{target_did}`"
+                )));
+            };
+            self.observe_pds_repo_rev_floor_wasm(
+                target_did,
+                &commit_rev,
+                &format!("mailboxKeys `{target_did}/{prev_rkey}`"),
+            )?;
+            chain.push(prev_header);
+            cursor = prev_seq;
+        }
+        chain.reverse();
+        let floor_seq = chain.first().map(|h| h.seq).unwrap_or(0);
+        Ok((chain, floor_seq))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_leaf_recovery_admission_proof_wasm(
+        &self,
+        session_token: &str,
+        canonical_dev_id: &str,
+        authorization: &Value,
+        requester_did: &str,
+        requester_device_id: &str,
+        requester_key: &[u8],
+        group_leaves_with_keys: &[(String, String, [u8; 32])],
+    ) -> Result<Option<bool>, MLSError> {
+        // Returns Ok(None) when absent, Ok(Some(false)) for valid SiblingLeafApproval,
+        // Ok(Some(true)) for valid RecoveryChainProof.
+        let Some(proof) = authorization.get("admissionProof").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let req_pk: [u8; 32] = requester_key.try_into().map_err(|_| {
+            MLSError::Cryptography("admissionProof requester key must be 32 bytes".into())
+        })?;
+        match proof.get("$type").and_then(Value::as_str) {
+            Some("blue.catbird.chat.defs#siblingLeafApproval") => {
+                let auth_gen = authorization["authGeneration"].as_i64().unwrap_or(0);
+                chat_wire::verify_sibling_leaf_approval(
+                    proof,
+                    requester_did,
+                    requester_device_id,
+                    &req_pk,
+                    auth_gen,
+                    group_leaves_with_keys,
+                )?;
+                Ok(Some(false))
+            }
+            Some("blue.catbird.chat.defs#recoveryChainProof") => {
+                let (epoch_number, _, _, inline_car) =
+                    chat_wire::parse_recovery_chain_proof_wire(proof)?;
+                let (chain, floor_seq) = self
+                    .fetch_verified_mailbox_keys_chain_wasm(
+                        session_token,
+                        requester_did,
+                        epoch_number,
+                        inline_car.as_deref(),
+                    )
+                    .await?;
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(requester_did);
+                let db = self.require_db_mls()?;
+                let pinned_anchor = db
+                    .backend()
+                    .get_account_meta(&anchor_key)?
+                    .and_then(|raw| chat_wire::decode_partridge_epoch_anchor(&raw));
+                let mut trusted_ancestor_keys = Vec::new();
+                if requester_did == self.account_did {
+                    for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                        if leaf_did != requester_did
+                            || leaf_dev == requester_device_id
+                            || *leaf_pk == req_pk
+                        {
+                            continue;
+                        }
+                        if leaf_dev == canonical_dev_id {
+                            trusted_ancestor_keys.push(*leaf_pk);
+                        } else {
+                            let pk_hex = hex::encode(leaf_pk);
+                            if db
+                                .backend()
+                                .get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?
+                                .is_some_and(|stored| stored.eq_ignore_ascii_case(&pk_hex))
+                            {
+                                trusted_ancestor_keys.push(*leaf_pk);
+                            }
+                        }
+                    }
+                } else {
+                    for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                        if leaf_did == requester_did
+                            && leaf_dev != requester_device_id
+                            && *leaf_pk != req_pk
+                        {
+                            trusted_ancestor_keys.push(*leaf_pk);
+                        }
+                    }
+                }
+                let verified = chat_wire::verify_recovery_chain_proof_anchored(
+                    proof,
+                    requester_did,
+                    requester_device_id,
+                    &req_pk,
+                    &chain,
+                    floor_seq,
+                    pinned_anchor,
+                    &trusted_ancestor_keys,
+                )?;
+                if pinned_anchor.is_none_or(|(pin_seq, _)| verified.latest.seq > pin_seq) {
+                    let encoded = chat_wire::encode_partridge_epoch_anchor(
+                        verified.latest.seq,
+                        &verified.latest.head,
+                    );
+                    db.write_tx(|tx| tx.put_account_meta(&anchor_key, &encoded, now_ms()))?;
+                }
+                Ok(Some(true))
+            }
+            other => Err(MLSError::Cryptography(format!(
+                "unsupported admissionProof $type: {other:?}"
+            ))),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn fulfill_single_leaf_recovery_with_state(
         &self,
@@ -5376,10 +5657,10 @@ impl WasmMlsClient {
             return Ok((0, false, preloaded_state));
         };
         let prior_generation = prior_coords["generation"].as_i64().unwrap_or(-1);
-        // `(did, device)` of every current leaf of the active local group; none without one.
-        let leaves = self
-            .cached_epoch_roster(&convo.group_id, convo.epoch)?
-            .leaves;
+        // `(did, device)` and `(did, device, sig_key)` of every current leaf of the active local group.
+        let epoch_roster = self.cached_epoch_roster(&convo.group_id, convo.epoch)?;
+        let leaves = epoch_roster.leaves;
+        let leaves_with_keys = epoch_roster.leaves_with_keys;
         if !leaves
             .iter()
             .any(|(did, device)| *did == self.account_did && device == canonical_dev_id)
@@ -5411,6 +5692,7 @@ impl WasmMlsClient {
         let invite_links = stored_invite_links(db.backend(), cid)?;
         let requests = leaf_recovery_requests(&resp, target_request_id);
         let mut peer_map = BTreeMap::new();
+        let mut cached_own_devices: Option<Value> = None;
         let mut found = None;
         for request in requests {
             if request["requesterDeviceStatus"].as_str() == Some("pending_approval")
@@ -5540,6 +5822,49 @@ impl WasmMlsClient {
                         let key = self
                             .pds_device_key(session_token, &mut peer_map, did, device)
                             .await?;
+                        // P0 S2b (closes WASM `pending_approval` gap, parity with native):
+                        // For own-DID siblings, verify via `getOwnDevices` that the target
+                        // device is `status == "active"`, `verificationTier == "verified"`,
+                        // and has an identical public key on DS and PDS.
+                        if did == self.account_did {
+                            if cached_own_devices.is_none() {
+                                cached_own_devices = Some(
+                                    self.ds_signed_get(
+                                        session_token,
+                                        canonical_dev_id,
+                                        "blue.catbird.chat.getOwnDevices",
+                                        &[("actorDeviceId", canonical_dev_id), ("limit", "100")],
+                                        signer,
+                                    )
+                                    .await?,
+                                );
+                            }
+                            let items = cached_own_devices
+                                .as_ref()
+                                .and_then(|response| response.get("items"))
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| refused("getOwnDevices returned no device list"))?;
+                            let own_device = items
+                                .iter()
+                                .map(|item| item.get("device").unwrap_or(item))
+                                .find(|candidate| candidate["deviceId"].as_str() == Some(device))
+                                .ok_or_else(|| {
+                                    refused("own requester absent from getOwnDevices")
+                                })?;
+                            if own_device["status"].as_str() != Some("active") {
+                                return Err(refused("own requester is not active"));
+                            }
+                            if own_device["verificationTier"].as_str() != Some("verified") {
+                                return Err(refused(
+                                    "own requester verificationTier is not verified",
+                                ));
+                            }
+                            if chat_wire::json_bytes(&own_device["signaturePublicKey"])? != key {
+                                return Err(refused(
+                                    "own requester key differs between PDS and home DS",
+                                ));
+                            }
+                        }
                         let body = chat_wire::verify_signed_mutation_body(
                             &request["signedRequest"],
                             SignedMutationKind::LeafRecoveryRequest,
@@ -5561,14 +5886,91 @@ impl WasmMlsClient {
                                 cid, did,
                             ))?
                             .is_some();
-                        if !chat_wire::recovery_request_entitled(
-                            &authorization,
-                            &leaves,
-                            roster.as_ref(),
-                            verified_admission,
-                            &self.account_did,
-                            canonical_dev_id,
-                        ) {
+                        let has_admission_proof_field = authorization
+                            .get("admissionProof")
+                            .is_some_and(|v| !v.is_null());
+                        let verified_proof_is_chain = if authorization["recoveryKind"] == "add" {
+                            match self
+                                .verify_leaf_recovery_admission_proof_wasm(
+                                    session_token,
+                                    canonical_dev_id,
+                                    &authorization,
+                                    did,
+                                    device,
+                                    &key,
+                                    &leaves_with_keys,
+                                )
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        conversation_id = cid,
+                                        requester_did = did,
+                                        requester_device_id = device,
+                                        error = %err,
+                                        "P0 S2b: rejecting leaf recovery add with invalid admissionProof"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let prior_verified_zero_leaf_device = authorization["recoveryKind"]
+                            == "add"
+                            && !has_admission_proof_field
+                            && verified_proof_is_chain.is_none()
+                            && !leaves
+                                .iter()
+                                .any(|(leaf_did, leaf_dev)| leaf_did == did && leaf_dev == device)
+                            && {
+                                let req_key_id = derive_key_id(&key);
+                                let expected_accept_binding = format!("{device}|{req_key_id}");
+                                let expected_pk_hex = hex::encode(&key);
+                                let backend = self.require_db_mls()?.backend();
+                                let from_acceptance = backend
+                                    .get_account_meta(&chat_wire::verified_admitted_device_key(
+                                        cid, did,
+                                    ))?
+                                    .is_some_and(|v| v == expected_accept_binding);
+                                let from_reset = backend
+                                    .get_account_meta(&chat_wire::verified_reset_prior_leaf_key(
+                                        cid,
+                                        prior_generation,
+                                        did,
+                                        device,
+                                    ))?
+                                    .is_some_and(|v| v.eq_ignore_ascii_case(&expected_pk_hex));
+                                from_acceptance || from_reset
+                            };
+                        let admission_proof_verified =
+                            verified_proof_is_chain.is_some() || prior_verified_zero_leaf_device;
+                        let own_sibling_ok =
+                            if did == self.account_did && authorization["recoveryKind"] == "add" {
+                                let expected_hex = hex::encode(&key);
+                                let locally_recognized = self
+                                    .require_db_mls()?
+                                    .backend()
+                                    .get_account_meta(&format!("recognized_own_device:{device}"))?
+                                    .is_some_and(|stored_hex| {
+                                        stored_hex.eq_ignore_ascii_case(&expected_hex)
+                                    });
+                                locally_recognized || verified_proof_is_chain == Some(true)
+                            } else {
+                                true
+                            };
+                        if !own_sibling_ok
+                            || !chat_wire::recovery_request_entitled(
+                                &authorization,
+                                &leaves,
+                                roster.as_ref(),
+                                verified_admission,
+                                admission_proof_verified,
+                                &self.account_did,
+                                canonical_dev_id,
+                            )
+                        {
                             tracing::info!(
                                 conversation_id = cid,
                                 "leaf recovery: skipping a request this device cannot entitle"
@@ -6241,9 +6643,28 @@ impl WasmMlsClient {
                 MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
                     .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
             {
+                let prior_leaves: Vec<(String, String, String)> = group
+                    .members()
+                    .filter_map(|m| {
+                        let (leaf_did, leaf_dev) = chat_wire::parse_scoped_credential_did_device(
+                            m.credential.serialized_content(),
+                        )
+                        .ok()?;
+                        Some((leaf_did, leaf_dev, hex::encode(m.signature_key.as_slice())))
+                    })
+                    .collect();
                 group
                     .delete(provider.storage())
                     .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                for (leaf_did, leaf_dev, pk_hex) in prior_leaves {
+                    tx.put_account_meta(
+                        &chat_wire::verified_reset_prior_leaf_key(
+                            cid, generation, &leaf_did, &leaf_dev,
+                        ),
+                        &pk_hex,
+                        ts,
+                    )?;
+                }
             }
             prune_commit_transitions(tx, cid, generation, 0, true)?;
             convo.group_id = successor_group;
@@ -8884,12 +9305,8 @@ impl WasmMlsClient {
                                     ));
                                 };
                                 let app_bytes = app_msg.into_bytes();
-                                let inner: PrivateMessagePlaintextEnvelope =
-                                    serde_json::from_slice(&app_bytes).map_err(|e| {
-                                        MLSError::Cryptography(format!(
-                                            "application archive envelope: {e}"
-                                        ))
-                                    })?;
+                                let inner =
+                                    PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
                                 let (
                                     _display_body,
                                     json_str,
@@ -9224,6 +9641,15 @@ impl WasmMlsClient {
                             "true",
                             ts,
                         )?;
+                        if let (Some(dev_id), Some(key_id)) =
+                            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+                        {
+                            tx.put_account_meta(
+                                &chat_wire::verified_admitted_device_key(cid, did),
+                                &format!("{dev_id}|{key_id}"),
+                                ts,
+                            )?;
+                        }
                         if let Some(mut roster) = stored_roster(tx, cid)? {
                             if let Some(obj) = roster.as_object_mut() {
                                 obj.insert(
@@ -9528,10 +9954,7 @@ impl WasmMlsClient {
                         return Err(MLSError::Cryptography("expected ApplicationMessage".into()));
                     };
                     let app_bytes = app_msg.into_bytes();
-                    let inner: PrivateMessagePlaintextEnvelope = serde_json::from_slice(&app_bytes)
-                        .map_err(|e| {
-                            MLSError::Cryptography(format!("application archive envelope: {e}"))
-                        })?;
+                    let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
                     let (
                         _display_body,
                         json_str,

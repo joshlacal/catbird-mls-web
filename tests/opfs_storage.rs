@@ -219,8 +219,8 @@ async fn space_uri_rewrite_covers_send_journals_and_staged_openings() {
     SqliteConn::initialize_opfs().await.unwrap();
     let path = format!("space-uri-rewrite-{}.db", uuid::Uuid::new_v4());
     let key = "ac".repeat(32);
-    let legacy = "at://did:web:ds.example/space/blue.catbird.labyrinth.conversation/c1-0";
-    let current = "at:space/did:web:ds.example/blue.catbird.labyrinth.conversation/c1-0";
+    let legacy = "at://did:web:ds.example/space/blue.catbird.partridge.conversation/c1-0";
+    let current = "at:space/did:web:ds.example/blue.catbird.partridge.conversation/c1-0";
     // Signed bytes that happen to hold a legacy-form URI must survive unchanged.
     let send = serde_json::json!({
         "body": {"$type": "blue.catbird.chat.defs#applicationSendBody", "sendCounter": 7,

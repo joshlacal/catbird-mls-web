@@ -30,21 +30,62 @@
 //! (base64-encoded), MLS DID, and device UUID were readable by any
 //! same-origin script with IndexedDB access.
 
-use crate::{
-    api_client::WasmApiClient,
-    browser_enrollment::{invalid, EnrollmentJournal},
-    wasm_mls_context::WasmMLSContext,
-};
+use crate::{api_client::WasmApiClient, wasm_mls_context::WasmMLSContext};
 use async_trait::async_trait;
+use catbird_mls::orchestrator::canonical_transport as transport;
 use catbird_mls::orchestrator::credentials::CleanChatSigningAuthority;
 use catbird_mls::orchestrator::credentials::CredentialStore;
 use catbird_mls::orchestrator::error::{OrchestratorError, Result};
 use catbird_mls::orchestrator::mls_provider::MlsCryptoContext;
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::sqlite_conn::SqliteConn;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentJournal {
+    pub did: String,
+    pub device_id: String,
+    pub mls_did: String,
+    pub public_key: Vec<u8>,
+    pub key_id: String,
+    pub request_body: Vec<u8>,
+    pub auth_generation: Option<i64>,
+}
+
+pub(crate) fn invalid() -> OrchestratorError {
+    OrchestratorError::Credential(
+        "device identity mismatch; explicit new-device enrollment is required, existing custody was retained"
+            .into(),
+    )
+}
+
+impl EnrollmentJournal {
+    pub(crate) fn validate_local(&self, did: &str, ctx: &WasmMLSContext) -> Result<()> {
+        let uuid = uuid::Uuid::parse_str(&self.device_id).map_err(|_| invalid())?;
+        if self.did != did
+            || uuid.get_version_num() != 4
+            || uuid.get_variant() != uuid::Variant::RFC4122
+            || uuid.to_string() != self.device_id
+            || self.mls_did != format!("{did}#{}", self.device_id)
+            || self.public_key.len() != 32
+            || transport::derive_key_id(&self.public_key) != self.key_id
+            || self
+                .auth_generation
+                .is_some_and(|generation| generation <= 0)
+            || ctx
+                .identity_public_key(self.mls_did.as_bytes().to_vec())
+                .map_err(|_| invalid())?
+                != self.public_key
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Constants

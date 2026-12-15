@@ -116,7 +116,7 @@ fn vendored_artifacts_match_sealed_input_manifest() {
 }
 
 #[test]
-fn service_auth_audience_and_inventory_schema_match_d9d8e34b_contract() {
+fn service_auth_audience_and_inventory_schema_match_partridge_contract() {
     assert_eq!(
         catbird_mls_web::security_policy::format_ds_service_auth_audience(
             "did:web:chat.catbird.blue"
@@ -124,17 +124,18 @@ fn service_auth_audience_and_inventory_schema_match_d9d8e34b_contract() {
         .unwrap(),
         "did:web:chat.catbird.blue#atproto_mls"
     );
-    let schema: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
-        "src/generated/blue.catbird.chat.defs.json",
-    )))
-    .unwrap();
+    let schema_bytes = read_bytes(&vendored("src/generated/blue.catbird.chat.defs.json"));
     assert_eq!(
-        schema["_catbird_mls_provenance"]["sourceRevision"].as_str(),
-        Some("ff393b6b3b9edf72b46fe4002e90c7f434d3480a")
+        sha256(&schema_bytes),
+        "a2c2e24fb0b6f89a8007065fe882520f71ebf2078e67fc070a479a4b5b2610b1",
+        "vendored blue.catbird.chat.defs.json must match the sealed Partridge PetrelCatbird schema"
     );
-    assert_eq!(
-        schema["_catbird_mls_provenance"]["sourceSha256"].as_str(),
-        Some("d9d8e34bb94854b495c81360c982d0dc1735a4b71c3d6a32314d72b3186b632b")
+    let schema: serde_json::Value = serde_json::from_slice(&schema_bytes).unwrap();
+    assert_eq!(schema["lexicon"].as_u64(), Some(1));
+    assert_eq!(schema["id"].as_str(), Some("blue.catbird.chat.defs"));
+    assert!(
+        schema["defs"].get("recoveryChainProof").is_some(),
+        "Partridge blue.catbird.chat.defs.json must include recoveryChainProof"
     );
     let inv_props = &schema["defs"]["conversationInventoryState"]["properties"];
     assert_eq!(inv_props["lastSeq"]["type"].as_str(), Some("integer"));

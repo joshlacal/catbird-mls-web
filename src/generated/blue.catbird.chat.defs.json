@@ -3694,6 +3694,11 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "newSequencerDid": {
+          "type": "ref",
+          "ref": "#bareDid",
+          "description": "Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a)."
         }
       }
     },
@@ -3782,6 +3787,17 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "newSequencerDid": {
+          "type": "ref",
+          "ref": "#bareDid",
+          "description": "Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a); must match the consumed resetRequestBody.newSequencerDid."
+        },
+        "newSequencerTerm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Optional strictly increasing sequencer term (prior sequencerTerm + 1) required whenever newSequencerDid is present."
         }
       },
       "description": "CASes prior to retired with stateVersion = prior.stateVersion + 1 and lifecycle superseded while conversationId, generation, groupId, epoch, GroupContext hash, and confirmation tag remain unchanged. successor keeps conversationId, immutable conversationKind, exact participant statuses/roles/provenance, sets generation = prior.generation + 1, stateVersion 0, epoch 0, lifecycle active, and uses a fresh random groupId, successor GroupContext-derived hash, and exact client-produced confirmation tag whose GroupInfo/public-state/signed-coordinate/snapshot bytes agree; the public-only service does not derive or verify the secret confirmation MAC. The registered signing activator must be an active roster admin but need not be an old-generation leaf; it becomes the sole successor genesis leaf. In direct conversations both participants retain role admin, but a pending invitee remains unauthorized and cannot activate. Checked stateVersion or generation overflow rejects the entire activation. There is no reset KeyPackage reservation, bootstrap Commit, or Welcome."
@@ -3841,6 +3857,11 @@
         "expiresAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "newSequencerDid": {
+          "type": "ref",
+          "ref": "#bareDid",
+          "description": "Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a), projected from resetRequestBody."
         }
       }
     },

@@ -104,7 +104,9 @@ export function installArchiveFixture() {
           authGeneration: 1, status: 'active', availablePackageCount: 2, reservedPackageCount: 0,
           createdAt: '2026-11-07T00:00:00.000Z', updatedAt: '2026-11-07T00:00:00.000Z'}});
       case 'blue.catbird.chat.publishDirectRequestKeys': return reply({revision: b.revision, enabled: true});
-      case 'blue.catbird.chat.replenishKeyPackages': return reply({acceptedCount: b.keyPackages.length});
+      case 'blue.catbird.chat.replenishKeyPackages':
+        fx.lastKey = b.keyPackages[0].bytes.$bytes || b.keyPackages[0].bytes;
+        return reply({acceptedCount: b.keyPackages.length});
       case 'com.atproto.repo.getRecord':
         return ownPds ? mailboxKeys(fx.ownPds, q('repo'), q('rkey')) : denied();
       case 'blue.catbird.partridge.getMailboxKeysRecord':
@@ -139,12 +141,14 @@ export function publishMailboxKeys(did, record, cid, ownPds) {
   (ownPds ? fx.ownPds : fx.relay)[did] = {value: JSON.parse(record), cid};
 }
 export function publishEpochHead(did, epoch) { fx.heads[did] = JSON.parse(epoch); }
+export function lastKey() { return fx.lastKey; }
 export function spaceWrites() { return JSON.stringify(fx.writes); }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
 export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
 extern "C" {
     fn installArchiveFixture();
+    fn lastKey() -> String;
     fn publishDidDoc(did: &str, doc: &str);
     fn faultDidDoc(did: &str, fault: &str);
     fn publishRepoProof(uri: &str, cid: &str, proof: &str);
@@ -691,7 +695,20 @@ async fn flush_distributes_a_transport_mek_every_member_epoch_opens() {
     let sealed = batch.to_messages().unwrap();
     assert_eq!(sealed.len(), 1);
     assert_eq!(sealed[0].mek_id, record.mek_id);
-    let (nonce, frame) = labyrinth::message::open_sender_committed(&sealed[0], cid, &mek).unwrap();
+    let (nonce, frame, binding) =
+        labyrinth::message::open_sender_committed_with_binding(&sealed[0], cid, &mek, Some(&space))
+            .unwrap();
+    let binding = binding.expect("browser writes v6");
+    assert_eq!(binding.sender_did, alice);
+    assert_eq!(binding.mls_group_id, vec![9u8; 32]);
+    assert_eq!(binding.mls_epoch, 1);
+    assert!(labyrinth::message::open_sender_committed_with_binding(
+        &sealed[0],
+        cid,
+        &mek,
+        Some("different")
+    )
+    .is_err());
     assert_eq!(STANDARD.encode(nonce), queued.frame_nonce_b64.unwrap());
     assert_eq!(frame, queued.labyrinth_frame_json.into_bytes());
     assert_eq!(queued_rows(&alice), 0);
@@ -717,4 +734,82 @@ async fn flush_refuses_a_single_source_epoch_and_keeps_the_row() {
 
     assert!(space_writes().is_empty());
     assert_eq!(queued_rows(&alice), 1);
+}
+
+#[wasm_bindgen_test]
+async fn replenishment_publishes_the_stored_leaf_floor_and_refuses_corruption() {
+    use catbird_mls::client::partridge_leaf_ext as floors;
+    use openmls::prelude::tls_codec::Deserialize as _;
+    use openmls_traits::OpenMlsProvider;
+
+    let _fetch = install();
+    let (alice, bob) = (did("flooralice"), did("floorbob"));
+    let _ = enroll(&alice, &bob).await;
+    let floor = floors::PartridgeEpochFloorExt {
+        genesis_id: [4; 16],
+        epoch_floor: 7,
+        epoch_pk_hash: [5; 32],
+    };
+    let set = |value: &str| {
+        account_db(&alice)
+            .write_tx(|tx| {
+                tx.put_account_meta(&floors::partridge_leaf_ext_snapshot_key(&alice), value, 1)
+            })
+            .unwrap()
+    };
+    set(&floors::encode_partridge_leaf_ext_snapshot(&floor).unwrap());
+    let client = open(&alice, ALICE_DEVICE).await;
+    client.replenish_key_packages(1).await.unwrap();
+    let msg =
+        openmls::prelude::MlsMessageIn::tls_deserialize_exact(STANDARD.decode(lastKey()).unwrap())
+            .unwrap();
+    let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
+        panic!("expected key package")
+    };
+    let provider = openmls_libcrux_crypto::Provider::new().unwrap();
+    let validated = kp
+        .validate(provider.crypto(), openmls::prelude::ProtocolVersion::Mls10)
+        .unwrap();
+    assert_eq!(
+        floors::extract_leaf_partridge_epoch_floor(validated.leaf_node()).unwrap(),
+        Some(floor)
+    );
+    drop(client);
+    set("damaged");
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert!(client.replenish_key_packages(1).await.is_err());
+}
+
+#[wasm_bindgen_test]
+async fn flush_holds_old_mailbox_epoch_before_distributing_a_key() {
+    let _fetch = install();
+    let (alice, bob) = (did("oldalice"), did("oldbob"));
+    let cid = "00000000-0000-4000-8000-0000000c013a";
+    let mid = "00000000-0000-4000-8000-0000000d013a";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 1, true, true);
+    publish_epoch(&bob, &bob_signer, 2, false, true);
+    queue_own_send(&alice, &bob, &alice_signer, cid, mid);
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &catbird_mls::client::partridge_witness_epoch_floor_key(&bob),
+                "1",
+                1,
+            )
+        })
+        .unwrap();
+    let client = open(&alice, ALICE_DEVICE).await;
+    let error = client.flush_labyrinth_queue().await.unwrap_err();
+    assert!(
+        error
+            .as_string()
+            .unwrap()
+            .to_lowercase()
+            .contains("rolled back"),
+        "{error:?}"
+    );
+    drop(client);
+    assert_eq!(queued_rows(&alice), 1);
+    assert!(space_writes().is_empty());
 }

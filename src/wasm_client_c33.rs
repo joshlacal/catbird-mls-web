@@ -395,7 +395,7 @@ impl WasmMlsClient {
         getrandom::getrandom(&mut group_id)
             .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
         let overlay = KvWriteOverlay::new(self.require_db_mls()?.backend());
-        let (_, bootstrap) = direct_request_bootstrap::prepare_with_provider(
+        let (_, bootstrap) = direct_request_bootstrap::prepare_with_provider_and_partridge_ext(
             &OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?,
             signer,
             &DirectRequestBootstrapInput {
@@ -424,6 +424,7 @@ impl WasmMlsClient {
                 },
             },
             now_secs(),
+            self.own_partridge_floor()?.as_ref(),
         )?;
         let kv_batch = overlay.into_batch();
 

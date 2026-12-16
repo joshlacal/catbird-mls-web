@@ -123,6 +123,13 @@ fn vendored_artifacts_match_sealed_input_manifest() {
             "Missing request contract {key}"
         );
     }
+    for (name, field, expected) in [
+        ("resetRequestBody", "newSequencerDid", "ref"),
+        ("resetActivationBody", "newSequencerDid", "ref"),
+        ("resetActivationBody", "newSequencerTerm", "integer"),
+    ] {
+        assert_eq!(schema["defs"][name]["properties"][field]["type"], expected);
+    }
     let inv_props = &schema["defs"]["conversationInventoryState"]["properties"];
     assert!(
         inv_props.get("lastSeq").is_some(),
@@ -146,7 +153,7 @@ fn service_auth_audience_and_inventory_schema_match_partridge_contract() {
     let schema_bytes = read_bytes(&vendored("src/generated/blue.catbird.chat.defs.json"));
     assert_eq!(
         sha256(&schema_bytes),
-        "a2c2e24fb0b6f89a8007065fe882520f71ebf2078e67fc070a479a4b5b2610b1",
+        "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b",
         "vendored blue.catbird.chat.defs.json must match the sealed Partridge PetrelCatbird schema"
     );
     let schema: serde_json::Value = serde_json::from_slice(&schema_bytes).unwrap();
@@ -189,6 +196,29 @@ fn wasm_package_provenance_names_the_vendored_core_revision() {
             id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "{key} must be a full commit id"
         );
+    }
+    // Both workflow checkouts must compile against the same five siblings
+    // as the release package. A green build using an older checkout is stale.
+    for workflow in ["ci.yml", "rustdoc-pages.yml"] {
+        let yaml =
+            std::fs::read_to_string(vendored(&format!(".github/workflows/{workflow}"))).unwrap();
+        for (repo, field) in [
+            ("catbird-mls", "coreRevision"),
+            ("catbird-atproto", "catbirdAtprotoRevision"),
+            ("labyrinth", "labyrinthRevision"),
+            ("Petrel", "petrelRevision"),
+            ("PetrelCatbird", "petrelCatbirdRevision"),
+        ] {
+            let mut lines = yaml.lines().map(str::trim);
+            let key = format!("repository: joshlacal/{repo}");
+            assert!(lines.any(|line| line == key), "{workflow} missing {repo}");
+            let expected = format!("ref: {}", package[field].as_str().unwrap());
+            assert_eq!(
+                lines.next(),
+                Some(expected.as_str()),
+                "{workflow} has stale {repo} revision"
+            );
+        }
     }
     let wasm = package["files"]["catbird_mls_web_bg.wasm"]
         .as_str()

@@ -1,57 +1,57 @@
 # catbird-mls-web
 
-Use `WasmMlsClient` to enroll a browser device, sync encrypted conversations and back up their history. The WebAssembly package runs in a dedicated worker.
+Browser `wasm32-unknown-unknown` package exposing `WasmMlsClient` to enroll a browser device, synchronize post-quantum MLS (`0x0010`) conversations, and archive encrypted history to Partridge (`blue.catbird.partridge.*`) over AT Protocol Spaces. `WasmMlsClient` runs inside a dedicated Web Worker backed by an encrypted Origin Private File System (OPFS) SQLite VFS with zero `SharedArrayBuffer` requirement.
 
 ## Documentation
 
 Rust API documentation: <https://joshlacal.github.io/catbird-mls-web/> (rustdoc, rebuilt from `main`; start at `catbird_mls_web`).
 
+## Architecture Highlights
+
+- **Post-quantum MLS (`0x0010`) & pure-WASM Petrel Rust stack:** Uses OpenMLS `=0.10.0-rc.1` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, `0x0010`) alongside pure-Rust `petrel` and `petrel-core` (`features = ["wasm"]`, replacing `jacquard`) and `atproto-spaces` compiled directly for `wasm32-unknown-unknown`.
+- **Partridge cutover (`#26`, `blue.catbird.partridge.*`) & 5-plane decoupling (`CB-44`–`CB-48`):** The current delivery server retains compatibility routes. Browser history flushes write transport-authenticated `blue.catbird.partridge.*` records into owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`), cross-check peer PDS CAR `mailboxKeys` against standalone `#labyrinth_witness` (`labyrinth-witness`, `CB-47`), authenticate v3 recovery share custody via `RecoveryCustodianBinding` (`#labyrinth_recovery`, `CB-48`), anchor dual-proof `recoveryChainProof` against a local pin or trusted MLS leaf, and export post-OAuth stateless QR Partridge handoff helpers.
+- **OPFS-backed encrypted SQLite VFS & `+atomics` safety guard:** Persists per-account state via `sqlite-wasm-rs` (`0.6.3`, `sqlite3mc` ChaCha20 encryption) and `sqlite-wasm-vfs` (`0.3.0`, `sahpool` Synchronous Access Handle pool) in a dedicated Web Worker. `src/sqlite_conn.rs` and `src/mls_storage.rs` harden the C SQLite/OPFS `unsafe` FFI boundary, close prepared-statement leaks, and enforce a compile-time `#[cfg(not(target_feature = "atomics"))]` guard on `wasm32` `Send`/`Sync` impls so multi-threaded `+atomics` builds cannot silently violate single-threaded worker handle invariants.
+- **OPFS 512B torn-sector & `worker.terminate()` crash recovery (`#25`):** Headless browser tests (`tests/opfs_torn_sector_recovery.rs`, `tests/opfs_worker_terminate.rs`) inject 512-byte torn-sector writes, post-spill multi-chunk rollback-journal tears, and abrupt `worker.terminate()` kills to prove transactional recovery on reopen.
+
 ## Build and test
 
-Install `wasm-pack` and use the Rust toolchain and target pinned in `rust-toolchain.toml`. Place `catbird-mls`, `catbird-atproto`, `labyrinth`, `Petrel` and `PetrelCatbird` beside this checkout so Cargo can resolve its path dependencies. Browser tests use Firefox.
+Install `wasm-pack` and use the Rust toolchain and target pinned in `rust-toolchain.toml`. Place `catbird-mls`, `catbird-atproto`, `labyrinth`, `Petrel` and `PetrelCatbird` beside this checkout so Cargo resolves its path dependencies. Browser tests run in headless Firefox.
 
 ```bash
-./build.sh        # release (with wasm-opt if available)
-./build-dev.sh    # dev (faster, debug symbols)
-./test-native.sh  # host crate smoke tests; WASM-only dependencies excluded
-./test-wasm.sh    # wasm-bindgen tests in headless Firefox
+./build.sh               # release (wasm-pack --release + wasm-opt -Oz if available)
+./build-dev.sh           # dev (faster, debug symbols)
+./test-native.sh         # host crate smoke & provenance tests; WASM-only deps excluded
+./test-wasm.sh           # wasm-bindgen tests in headless Firefox (incl. OPFS torn-sector & worker.terminate)
+./test-tooling-config.sh # guard against Unix-only global Cargo archiver overrides
 ```
 
-The Unix WASM build/test scripts inject a target-local archiver probe for
-`wasm32-unknown-unknown`. This avoids relying on a toolchain-manager shim such
-as `~/.swiftly/bin/llvm-ar`; `build-tools/wasm-ar` selects a usable LLVM
-archiver from the active Rust toolchain or another installed Rust toolchain.
-There is no unconditional `.cargo/config.toml` archiver override, so native
-Windows Cargo builds retain Cargo's platform default. Run
-`./test-tooling-config.sh` to check this invariant.
-The encrypted `sqlite-wasm-rs` dependency and shared `catbird_mls` adapter are
-WASM-target-only. This keeps host smoke tests from building the OPFS SQLite
-amalgamation, native Opus, or its CMake dependency at all.
+The Unix WASM build/test scripts inject a target-local archiver probe (`build-tools/wasm-ar`) for `wasm32-unknown-unknown` to avoid broken toolchain-manager shims such as `~/.swiftly/bin/llvm-ar` while keeping `.cargo/config.toml` free of platform-specific archiver overrides. Both `sqlite-wasm-rs` and `catbird_mls` (`features = ["browser"]`) are `wasm32`-target-only dependencies so host smoke tests never compile the OPFS C amalgamation, `audiopus_sys`, or CMake.
 
-Both build scripts write JavaScript, WebAssembly and TypeScript declarations to `pkg/`. Check the generated `catbird_mls_web.d.ts` for the signatures in your build.
+Both build scripts write JavaScript, WebAssembly and TypeScript declarations to `pkg/`. Check the generated `pkg/catbird_mls_web.d.ts` for the authoritative JS/TS signatures.
 
 ## Enrollment, chat and history
 
-The default client uses OpenMLS `0.10.0-rc.1` and hybrid ciphersuite `0x0010`. Its storage generation is `2026-12-pq0010`. When the client opens an incompatible pre-cutover database, it resets that local database. Call `localStateWasReset()` to tell the user when that happened.
+The default client uses OpenMLS `0.10.0-rc.1` (`0x0010`) with storage generation `2026-12-pq0010`. When the client opens an incompatible pre-cutover database, it resets that local database and surfaces `localStateWasReset()` so the host UI can notify the user.
 
-Before enrollment, check whether the account’s personal data server (PDS) supports Spaces and whether the OAuth session has the required Labyrinth scopes. `evaluateSpacesEligibility` uses the same `REQUIRED_LABYRINTH_OAUTH_SCOPES` list as the Rust client. The retired mailbox and conversation scopes lack the required explicit actions and collections. Ask the user to authorize the current scopes if eligibility reports them missing. Retrying `enrollDevice` after a lost response preserves the signer and resumes enrollment.
+Before enrollment, check whether the account's PDS (or `#atproto_spaces` declaration) supports Spaces and whether the OAuth session holds the required `blue.catbird.partridge.*` scopes. `evaluateSpacesEligibility` enforces `catbird_mls::REQUIRED_LABYRINTH_OAUTH_SCOPES`; sessions holding only retired `blue.catbird.labyrinth.*` or default-action grants report missing scopes and must re-authorize. Retrying `enrollDevice` after a lost response preserves the generated signer and resumes enrollment idempotently.
 
-An enrolled client can send and receive messages, manage direct requests and encrypted group invite links, and flush encrypted history to Labyrinth. Recovery supports recovery codes, passkey PRF and six-digit pairing.
+An enrolled client sends and receives encrypted messages, manages C33 direct requests and fragment-isolated encrypted group invite links, flushes encrypted history to Partridge, and supports 40-character `GF(32)` recovery codes, WebAuthn Passkey PRF, 6-digit `CPace + ML-KEM-768` OTC pairing, and stateless QR handoff.
 
 ## Contract artifacts
 
-The strict chat schema (`src/generated/blue.catbird.chat.defs.json`) and the signing/contract vector fixtures are copied verbatim from `catbird-mls`. `tests/fixtures/chat-artifact-provenance.json` records the source commit and hashes, and `cargo test --test provenance` fails on any drift from the sibling. After a `catbird-mls` contract change, re-sync and rebuild:
+The strict chat schema (`src/generated/blue.catbird.chat.defs.json`) and signing/contract vector fixtures are synced verbatim from `catbird-mls`. `tests/fixtures/chat-artifact-provenance.json` records the source commits and SHA-256 digests, and `cargo test --test provenance` fails on any drift. After a `catbird-mls` or `labyrinth` contract change, re-sync and rebuild:
 
 ```bash
 python3 scripts/sync-chat-artifacts.py --core-revision <catbird-mls revision>
 ./build.sh
+python3 scripts/check-pkg-provenance.py
 ```
 
-The same fixture's `wasmPackage` entry records which `catbird-mls`, `labyrinth`, `catbird-atproto`, `Petrel` and `PetrelCatbird` commits the local `pkg/` was built from and the SHA-256 of each built file; update it after every `./build.sh` and confirm with `python3 scripts/check-pkg-provenance.py`, which checks the file hashes and that the five sibling checkouts are clean and still at the recorded commits. `pkg/` is not a published or release-qualified artifact; re-sync and rebuild after any source change. The browser build uses `catbird_mls` with `default-features = false, features = ["browser"]` (Labyrinth on, `sim` off), so `buggify!` is `false` and planted bugs cannot activate.
+`check-pkg-provenance.py` verifies every built `pkg/` digest and confirms all five sibling checkouts (`catbird-mls`, `labyrinth`, `catbird-atproto`, `Petrel`, `PetrelCatbird`) are clean at their recorded revisions. The browser build compiles `catbird_mls` with `default-features = false, features = ["browser"]` (`labyrinth` on, `sim` off), so `buggify!` compiles to `false` and planted bugs cannot activate.
 
 ## Open the browser client
 
-Run `WasmMlsClient` inside a dedicated Web Worker. It stores the account’s encrypted SQLite database in the origin-private file system (OPFS). Pass the account DID, a stable UUIDv4 device ID, the home delivery service DID and URL, the account’s PDS URL, and the persistent database key as hex. The host app supplies the signed-in Petrel session and the scopes that session actually received.
+Run `WasmMlsClient` inside a dedicated Web Worker. Pass the account DID, a stable UUIDv4 device ID, the home delivery service DID and URL, the account's PDS URL, and the persistent 256-bit database key as hex. Bind the signed-in Petrel auth client and pass the scopes actually granted to the session:
 
 ```js
 import init, { WasmMlsClient } from "./pkg/catbird_mls_web.js";
@@ -68,6 +68,6 @@ if (eligibility.eligible) {
 }
 ```
 
-For subsequent updates, call `syncForPoll()` for account inventory, `syncJoinedConversations()` for entry updates across joined rooms, or `syncConversation(conversationId)` for an active room. After sync, read the updated conversation and message lists. If the app schedules work on tab visibility changes, forward the event from the page to the worker that owns the client.
+For subsequent updates, call `syncForPoll()` for account inventory, `syncJoinedConversations()` for entry updates across joined rooms, or `syncConversation(conversationId)` for an active room. Forward page visibility events to the worker if the host schedules foreground catch-up.
 
-The flat `catbird_mls_start_background_tasks` timer and `catbird_mls_run_deferred_recovery` entry points belong to the optional `legacy-orchestrator` feature. The default build uses the client methods above.
+The flat `catbird_mls_start_background_tasks` timer and `catbird_mls_run_deferred_recovery` entry points belong to the optional `legacy-orchestrator` feature; default builds use `WasmMlsClient`.

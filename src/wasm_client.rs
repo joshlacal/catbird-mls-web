@@ -26,7 +26,7 @@ use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend};
 use catbird_mls::storage::OpenMlsKvProvider;
 use catbird_mls::MLSError;
 
-use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
+use crate::protocol::CIPHERSUITE;
 use crate::sqlite_conn::SqliteConn;
 
 pub(crate) fn mls_to_js_err(err: MLSError) -> JsValue {
@@ -482,17 +482,21 @@ impl WasmMlsClient {
                     credential: BasicCredential::new(cred_identity.as_bytes().to_vec()).into(),
                     signature_key: signer.public().into(),
                 };
-                let caps = clean_leaf_capabilities();
-                let dr_bundle = KeyPackage::builder()
-                    .leaf_node_capabilities(caps.clone())
-                    .key_package_lifetime(dr_lifetime)
-                    .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
-                    .map_err(|e| MLSError::Internal(format!("build dr kp: {e:?}")))?;
-                let rec_bundle = KeyPackage::builder()
-                    .leaf_node_capabilities(caps)
-                    .key_package_lifetime(rec_lifetime)
-                    .build(CIPHERSUITE, &provider, &signer, cred_with_key)
-                    .map_err(|e| MLSError::Internal(format!("build rec kp: {e:?}")))?;
+                let floor = self.own_partridge_floor()?;
+                let dr_bundle = catbird_mls::client::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder(),
+                    floor.as_ref(),
+                )?
+                .key_package_lifetime(dr_lifetime)
+                .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
+                .map_err(|e| MLSError::Internal(format!("build dr kp: {e:?}")))?;
+                let rec_bundle = catbird_mls::client::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder(),
+                    floor.as_ref(),
+                )?
+                .key_package_lifetime(rec_lifetime)
+                .build(CIPHERSUITE, &provider, &signer, cred_with_key)
+                .map_err(|e| MLSError::Internal(format!("build rec kp: {e:?}")))?;
 
                 let dr_bytes = dr_bundle
                     .key_package()

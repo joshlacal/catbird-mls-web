@@ -30,7 +30,7 @@ use catbird_mls::client::{
 use catbird_mls::direct_request_keys::{
     DirectRequestKeyPublication, DirectRequestKeyPublicationInput,
 };
-use catbird_mls::direct_request_shared_crypto::build_request_key_publication;
+use catbird_mls::direct_request_shared_crypto::build_request_key_publication_with_partridge_ext;
 use catbird_mls::groups::metadata_v1::validate_metadata_snapshot_size;
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
@@ -55,7 +55,7 @@ use crate::wasm_client_sync::{
     MAX_CONCURRENT_ROOM_TASKS,
 };
 
-use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE, CIPHERSUITE_NAME};
+use crate::protocol::{CIPHERSUITE, CIPHERSUITE_NAME};
 use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
 
 pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
@@ -529,17 +529,19 @@ impl WasmMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: pub_key.into(),
             };
-            let caps = clean_leaf_capabilities();
+            let floor = self.own_partridge_floor()?;
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(2);
             for _ in 0..2 {
-                let kp_bundle = KeyPackage::builder()
-                    .key_package_lifetime(Lifetime::init(
-                        now_s.saturating_sub(60),
-                        now_s + 29 * 86_400,
-                    ))
-                    .leaf_node_capabilities(caps.clone())
-                    .build(CIPHERSUITE, &provider, signer, cred_with_key.clone())
-                    .map_err(|e| MLSError::Cryptography(format!("build enroll KP: {e:?}")))?;
+                let kp_bundle = catbird_mls::client::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder(),
+                    floor.as_ref(),
+                )?
+                .key_package_lifetime(Lifetime::init(
+                    now_s.saturating_sub(60),
+                    now_s + 29 * 86_400,
+                ))
+                .build(CIPHERSUITE, &provider, signer, cred_with_key.clone())
+                .map_err(|e| MLSError::Cryptography(format!("build enroll KP: {e:?}")))?;
                 let kp_bytes = MlsMessageOut::from(kp_bundle.key_package().clone())
                     .tls_serialize_detached()
                     .map_err(|e| MLSError::Internal(format!("serialize enroll KP: {e:?}")))?;
@@ -697,7 +699,7 @@ impl WasmMlsClient {
             let dr_exact_request = db.write_tx(|tx| {
                 let provider =
                     OpenMlsKvProvider::new(catbird_mls::storage::OpenMlsKvStorage::new(tx))?;
-                let (raw_pub_rec, _) = build_request_key_publication(
+                let (raw_pub_rec, _) = build_request_key_publication_with_partridge_ext(
                     &provider,
                     signer,
                     &DirectRequestKeyPublicationInput {
@@ -709,6 +711,7 @@ impl WasmMlsClient {
                         count: 8,
                     },
                     now_s as i64,
+                    self.own_partridge_floor()?.as_ref(),
                 )?;
                 let parsed_rec: DirectRequestKeyPublication = serde_json::from_slice(&raw_pub_rec)
                     .map_err(|e| {
@@ -1108,17 +1111,19 @@ impl WasmMlsClient {
                 .into(),
                 signature_key: signer.public().into(),
             };
-            let caps = clean_leaf_capabilities();
+            let floor = self.own_partridge_floor()?;
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(clamped as usize);
             for _ in 0..clamped {
-                let bundle = KeyPackage::builder()
-                    .key_package_lifetime(Lifetime::init(
-                        now_s.saturating_sub(60),
-                        now_s + 29 * 86_400,
-                    ))
-                    .leaf_node_capabilities(caps.clone())
-                    .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
-                    .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
+                let bundle = catbird_mls::client::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder(),
+                    floor.as_ref(),
+                )?
+                .key_package_lifetime(Lifetime::init(
+                    now_s.saturating_sub(60),
+                    now_s + 29 * 86_400,
+                ))
+                .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
+                .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
                 let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
                     .tls_serialize_detached()
                     .map_err(|e| MLSError::Internal(format!("serialize replenish KP: {e:?}")))?;
@@ -1300,10 +1305,11 @@ impl WasmMlsClient {
                 signer
                     .store(provider.storage())
                     .map_err(|e| MLSError::Internal(format!("store signer: {e:?}")))?;
-                let caps = clean_leaf_capabilities();
-                let create_cfg = MlsGroupCreateConfig::builder()
-                    .ciphersuite(CIPHERSUITE)
-                    .capabilities(caps)
+                let create_cfg =
+                    catbird_mls::client::apply_partridge_leaf_ext_to_group_config_builder(
+                        MlsGroupCreateConfig::builder().ciphersuite(CIPHERSUITE),
+                        self.own_partridge_floor()?.as_ref(),
+                    )?
                     .lifetime(Lifetime::init(
                         now_s.saturating_sub(60),
                         now_s + 29 * 86_400,

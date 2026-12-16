@@ -37,6 +37,10 @@ Before enrollment, check whether the account's PDS (or `#atproto_spaces` declara
 
 An enrolled client sends and receives encrypted messages, manages C33 direct requests and fragment-isolated encrypted group invite links, flushes encrypted history to Partridge, and supports 40-character `GF(32)` recovery codes, WebAuthn Passkey PRF, 6-digit `CPace + ML-KEM-768` OTC pairing, and stateless QR handoff.
 
+Once a browser has a verified mailbox snapshot, new group leaves and key packages carry the minimum mailbox key version (extension `0xFF02`). An unenrolled device can create a leaf without a snapshot. A corrupt snapshot stops publication. Before distributing a history key, the browser checks each recipient’s mailbox against available evidence from active groups, the local database and stored witness observations.
+
+New version 6 archive records bind the original sender and the signed delivery receipt to the conversation Space. The reader still accepts version 4 and 5 records. A reset that moves a conversation to another delivery service requires an active administrator’s signature, the successor service’s receipt and the next sequencer term (the counter for service changes). The browser updates the conversation’s service and Space together as it retires its old group membership.
+
 ## Contract artifacts
 
 The strict chat schema (`src/generated/blue.catbird.chat.defs.json`) and signing/contract vector fixtures are synced verbatim from `catbird-mls`. `tests/fixtures/chat-artifact-provenance.json` records the source commits and SHA-256 digests, and `cargo test --test provenance` fails on any drift. After a `catbird-mls` or `labyrinth` contract change, re-sync and rebuild:
@@ -48,6 +52,8 @@ python3 scripts/check-pkg-provenance.py
 ```
 
 `check-pkg-provenance.py` verifies every built `pkg/` digest and confirms all five sibling checkouts (`catbird-mls`, `labyrinth`, `catbird-atproto`, `Petrel`, `PetrelCatbird`) are clean at their recorded revisions. The browser build compiles `catbird_mls` with `default-features = false, features = ["browser"]` (`labyrinth` on, `sim` off), so `buggify!` compiles to `false` and planted bugs cannot activate.
+
+To verify the vendored files and the recorded core revision in a Jujutsu workspace without rewriting anything, run `python3 scripts/sync-chat-artifacts.py --check`. To verify the built package and all five sibling revisions, run `python3 scripts/check-pkg-provenance.py`.
 
 ## Open the browser client
 

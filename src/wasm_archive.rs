@@ -26,6 +26,7 @@ use catbird_mls::canonical_transport::{
 use catbird_mls::client::deletion_authority::{
     self as deletion_authority, AppliedAccountDeletion, UnverifiedDeletionReason,
 };
+use catbird_mls::client::partridge_leaf_ext as floors;
 use catbird_mls::client::{
     chat_wire, normalize_account_did, CircleOwnerStateDto, DeviceRevocationReport,
     LabyrinthBackupStatus, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
@@ -834,6 +835,16 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
         Ok(Vec::new())
     }
 
+    async fn verify_peer_mailbox_key_floor(
+        &self,
+        did: &str,
+        fetched: &EpochPublic,
+        fetched_genesis_id: Option<[u8; 16]>,
+    ) -> labyrinth::Result<()> {
+        self.client
+            .check_mailbox_floor(did, fetched, fetched_genesis_id)
+    }
+
     async fn shared_group_leaf_keys(&self, did: &str) -> AuthorityResult<Option<Vec<[u8; 32]>>> {
         if did == self.client.account_did {
             return Ok(None);
@@ -1159,6 +1170,102 @@ fn hide_deleted_accounts_wasm(
 }
 
 impl WasmMlsClient {
+    /// A device can enroll before its first archive. Never turn a damaged
+    /// snapshot into a legacy leaf with no floor.
+    pub(crate) fn own_partridge_floor(
+        &self,
+    ) -> Result<Option<floors::PartridgeEpochFloorExt>, MLSError> {
+        self.require_db_mls()?
+            .backend()
+            .get_account_meta(&floors::partridge_leaf_ext_snapshot_key(&self.account_did))?
+            .map(|raw| {
+                floors::decode_partridge_leaf_ext_snapshot(&raw)
+                    .ok_or_else(|| MLSError::Cryptography("invalid Partridge leaf snapshot".into()))
+            })
+            .transpose()
+    }
+
+    /// Used by both enrolled sessions and the transport-only archive queue.
+    /// Look up local state at wrapping time, even for cached directory answers.
+    fn check_mailbox_floor(
+        &self,
+        did: &str,
+        fetched: &EpochPublic,
+        genesis: Option<[u8; 16]>,
+    ) -> labyrinth::Result<()> {
+        let lookup = || -> Result<_, MLSError> {
+            let db = self.require_db_mls()?;
+            let tx = db.backend();
+            let anchor = tx
+                .get_account_meta(&chat_wire::partridge_epoch_anchor_key(did))?
+                .map(|raw| {
+                    chat_wire::decode_partridge_epoch_anchor(&raw)
+                        .map(|(seq, head)| floors::PartridgeLocalAnchor {
+                            seq,
+                            head,
+                            genesis_id: None,
+                        })
+                        .ok_or_else(|| MLSError::Cryptography("invalid Partridge anchor".into()))
+                })
+                .transpose()?;
+            if did == self.account_did {
+                return Ok((None, None, anchor));
+            }
+            let witness = tx
+                .get_account_meta(&floors::partridge_witness_epoch_floor_key(did))?
+                .map(|raw| {
+                    raw.parse::<u64>().map_err(|_| {
+                        MLSError::Cryptography("invalid Partridge witness floor".into())
+                    })
+                })
+                .transpose()?;
+            let provider = db.openmls_provider()?;
+            let mut entries = Vec::new();
+            for cid in tx.all_conversation_ids()? {
+                if tx
+                    .get_account_meta(&format!("retired_conversation:{cid}"))?
+                    .is_some()
+                    || tx
+                        .get_account_meta(&format!("conversation_closed:{cid}"))?
+                        .is_some()
+                {
+                    continue;
+                }
+                let Some(convo) = tx.get_conversation(&cid)? else {
+                    continue;
+                };
+                let Some(group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| {
+                            MLSError::Internal(format!("load Partridge floor group: {e:?}"))
+                        })?
+                        .filter(MlsGroup::is_active)
+                else {
+                    continue;
+                };
+                if let Some(floor) = floors::extract_peer_mls_tree_epoch_floor(&group, did)? {
+                    entries.push(floor);
+                }
+            }
+            Ok((
+                floors::merge_peer_partridge_epoch_floors(did, entries)?,
+                witness,
+                anchor,
+            ))
+        };
+        let (tree, witness, anchor) =
+            lookup().map_err(|e| labyrinth::Error::Backend(format!("Partridge floor: {e}")))?;
+        floors::enforce_partridge_mailbox_key_floor_with_genesis(
+            did,
+            fetched,
+            genesis.as_ref(),
+            tree.as_ref(),
+            witness,
+            anchor.as_ref(),
+        )
+        .map_err(|e| e.to_labyrinth_error())
+    }
+
     pub(crate) fn wasm_archive_deps_with_gateway(
         &self,
     ) -> Result<(SessionDeps, Arc<WebArchiveGateway>), MLSError> {
@@ -1449,6 +1556,22 @@ impl WasmMlsClient {
     ) -> Result<LabyrinthBackupStatus, MLSError> {
         let ts = now_ms();
         let db = self.require_db_mls()?;
+        let own_pub = session.latest_public().map_err(wasm_archive_error)?;
+        // Resolve the genesis once, including when this device first restores
+        // an archive at a non-zero epoch. Do not hold a SQLite write over HTTP.
+        let genesis = if own_pub.is_genesis() {
+            floors::derive_partridge_genesis_id(&own_pub.head)
+        } else if let Some(prior) = self.own_partridge_floor()? {
+            prior.genesis_id
+        } else {
+            session
+                .resolve_own_genesis_id()
+                .await
+                .map_err(wasm_archive_error)?
+        };
+        let floor = session
+            .own_partridge_epoch_floor_ext(genesis)
+            .map_err(wasm_archive_error)?;
         // P0 S2b: when the restored/rotated Partridge session is on a chained epoch (>= 1),
         // automatically mint and persist a canonical `#recoveryChainProof` so outgoing
         // `requestLeafRecovery` (`add`) mutations carry it.
@@ -1536,23 +1659,41 @@ impl WasmMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 ts,
             )?;
-            if let Ok(own_pub) = session.latest_public() {
-                let anchor_key =
-                    catbird_mls::client::chat_wire::partridge_epoch_anchor_key(&self.account_did);
-                let existing = tx.get_account_meta(&anchor_key)?.and_then(|raw| {
-                    catbird_mls::client::chat_wire::decode_partridge_epoch_anchor(&raw)
-                });
-                if existing.is_none_or(|(seq, _)| own_pub.seq > seq) {
-                    tx.put_account_meta(
-                        &anchor_key,
-                        &catbird_mls::client::chat_wire::encode_partridge_epoch_anchor(
-                            own_pub.seq,
-                            &own_pub.head,
-                        ),
-                        ts,
-                    )?;
+            let anchor_key = chat_wire::partridge_epoch_anchor_key(&self.account_did);
+            if let Some(raw) = tx.get_account_meta(&anchor_key)? {
+                let (seq, head) = chat_wire::decode_partridge_epoch_anchor(&raw)
+                    .ok_or_else(|| MLSError::Cryptography("invalid own Partridge anchor".into()))?;
+                if own_pub.seq < seq || (own_pub.seq == seq && own_pub.head != head) {
+                    return Err(MLSError::Cryptography(
+                        "own Partridge anchor rollback".into(),
+                    ));
                 }
             }
+            if let Some(previous) = self.own_partridge_floor()? {
+                if previous.genesis_id != floor.genesis_id
+                    || previous.epoch_floor > floor.epoch_floor
+                    || (previous.epoch_floor == floor.epoch_floor && previous != floor)
+                {
+                    return Err(MLSError::Cryptography(
+                        "conflicting Partridge leaf snapshot".into(),
+                    ));
+                }
+            }
+            tx.put_account_meta(
+                &anchor_key,
+                &chat_wire::encode_partridge_epoch_anchor(own_pub.seq, &own_pub.head),
+                ts,
+            )?;
+            tx.put_account_meta(
+                &floors::partridge_leaf_ext_snapshot_key(&self.account_did),
+                &floors::encode_partridge_leaf_ext_snapshot(&floor)?,
+                ts,
+            )?;
+            tx.put_account_meta(
+                &floors::partridge_genesis_id_key(&self.account_did),
+                &floors::encode_partridge_genesis_id(&genesis),
+                ts,
+            )?;
             Ok((status, retry_activation_refresh))
         })?;
         self.finish_pending_approval_after_archive_promotion(retry_activation_refresh)
@@ -3153,6 +3294,23 @@ impl WasmMlsClient {
             .await?;
         let db = self.require_db_mls()?;
         hide_deleted_accounts_wasm(db, conversation_id, &tombstoned_dids, &mut history)?;
+        // Older generations may have a different group and Space. Their
+        // receipts still need verification against the stored v6 binding.
+        let convo = db.backend().get_conversation(conversation_id)?;
+        for message in &history {
+            let current = convo.as_ref().filter(|c| {
+                message
+                    .archived_receipt
+                    .as_ref()
+                    .is_some_and(|r| Some(r.generation) == u64::try_from(c.generation).ok())
+            });
+            catbird_mls::verify_loaded_message_mls_binding(
+                message,
+                current.map(|c| c.group_id.as_slice()),
+                current.and_then(|c| c.space_uri.as_deref()),
+                None,
+            )?;
+        }
         let copies = wasm_restore_copies(conversation_id, &self.account_did, history)?;
         let ts = now_ms();
         db.write_tx(|tx| {
@@ -4594,6 +4752,9 @@ impl WasmMlsClient {
             ));
         }
 
+        for (did, epoch) in &recipients {
+            self.check_mailbox_floor(did, epoch, None).map_err(lab)?;
+        }
         let heads: Vec<[u8; 32]> = recipients.iter().map(|(_, epoch)| epoch.head).collect();
         let mek_key = format!("web.transport_mek:{cid}");
         let stored = db

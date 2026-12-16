@@ -31,7 +31,7 @@ use catbird_mls::storage::driver_wasm::WasmSqlBackend;
 use catbird_mls::storage::{ConversationRow, OpenMlsKvProvider, OpenMlsKvStorage};
 use catbird_mls::MLSError;
 
-use crate::protocol::{clean_leaf_capabilities, CIPHERSUITE};
+use crate::protocol::CIPHERSUITE;
 use crate::wasm_client::{mls_to_js_err, now_ms, now_secs, WasmMlsClient};
 use crate::wasm_client_group_creation::http_refusal;
 use crate::wasm_client_sync::{
@@ -1149,15 +1149,17 @@ impl WasmMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: signer.public().into(),
             };
-            let caps = clean_leaf_capabilities();
-            let bundle = KeyPackage::builder()
-                .key_package_lifetime(Lifetime::init(
-                    now_s.saturating_sub(60),
-                    now_s + INVITE_JOIN_KP_LIFETIME_SECS,
-                ))
-                .leaf_node_capabilities(caps)
-                .build(CIPHERSUITE, &provider, &signer, cred_with_key)
-                .map_err(|e| MLSError::Cryptography(format!("build invite-join KP: {e:?}")))?;
+            let floor = self.own_partridge_floor()?;
+            let bundle = catbird_mls::client::apply_partridge_leaf_ext_to_kp_builder(
+                KeyPackage::builder(),
+                floor.as_ref(),
+            )?
+            .key_package_lifetime(Lifetime::init(
+                now_s.saturating_sub(60),
+                now_s + INVITE_JOIN_KP_LIFETIME_SECS,
+            ))
+            .build(CIPHERSUITE, &provider, &signer, cred_with_key)
+            .map_err(|e| MLSError::Cryptography(format!("build invite-join KP: {e:?}")))?;
             let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
                 .tls_serialize_detached()
                 .map_err(|e| MLSError::Internal(format!("serialize invite-join KP: {e:?}")))?;

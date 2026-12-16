@@ -138,7 +138,7 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
       return reply(JSON.parse(pdsRepo('doc', did, 'https://pds.catbird.test', '', '')));
     }
     if (url.pathname === '/.well-known/did.json')
-      return reply(JSON.parse(url.hostname === 'home-b.catbird.test' ? crossHomeDidDoc : didDoc));
+      return reply(JSON.parse(url.hostname === 'home-b.example.org' ? crossHomeDidDoc : didDoc));
     const nsid = url.pathname.replace('/xrpc/', '');
     const text = request.method === 'POST' ? await request.clone().text() : '';
     const b = text ? JSON.parse(text).signedRequest?.body : undefined;
@@ -431,7 +431,7 @@ impl Drop for RestoreFetch {
 }
 
 const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CROSS_HOME_DS: &str = "did:web:home-b.catbird.test";
+const CROSS_HOME_DS: &str = "did:web:home-b.example.org";
 const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
@@ -3397,8 +3397,21 @@ async fn one_conversations_failing_entry_never_stops_another() {
 /// kept the retired group as current and went on applying old-generation entries.
 #[wasm_bindgen_test]
 async fn reset_activation_retires_the_old_leaf_from_exactly_its_current_state() {
+    exercise_reset_activation(false).await;
+}
+
+#[wasm_bindgen_test]
+async fn reset_migration_requires_the_new_service_receipt_and_next_term() {
+    exercise_reset_activation(true).await;
+}
+
+async fn exercise_reset_activation(migrating: bool) {
     let _restore = install_ds();
-    let (alice, bob) = (did("resetalice"), did("resetbob"));
+    let (alice, bob) = if migrating {
+        (did("movealice"), did("movebob"))
+    } else {
+        (did("resetalice"), did("resetbob"))
+    };
     let cid = "00000000-0000-4000-8000-0000000c001a";
     let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
     alice_client
@@ -3496,6 +3509,22 @@ async fn reset_activation_retires_the_old_leaf_from_exactly_its_current_state() 
     };
 
     let genuine = activation(&prior, &successor_group);
+    let migrate = |mut entry: Value, term: i64, issuer: &str| {
+        let mut body = entry["signedRequest"]["body"].take();
+        body["newSequencerDid"] = json!(CROSS_HOME_DS);
+        body["newSequencerTerm"] = json!(term);
+        entry["signedRequest"] = signed(CanonicalOperation::ActivateReset, body, &alice_signer);
+        entry["sequencerReceipt"] = serde_json::from_str(&receipt_for(
+            json!({
+                "body": entry["signedRequest"]["body"], "seq": entry["seq"],
+                "entryId": entry["entryId"], "control": true, "keyGeneration": 1,
+                "sequencerDid": issuer,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        entry
+    };
     let mut left = prior.clone();
     left["stateVersion"] = json!(prior["stateVersion"].as_i64().unwrap() - 1);
     let retired_group = chat_wire::json_bytes(&prior["groupId"]).unwrap();
@@ -3547,6 +3576,21 @@ async fn reset_activation_retires_the_old_leaf_from_exactly_its_current_state() 
         assert_eq!(stored_coords(&bob, cid), Some(prior.clone()), "{case}");
     }
 
+    let genuine = if migrating {
+        for entry in [
+            migrate(genuine.clone(), 1, SEQUENCER),
+            migrate(genuine.clone(), 2, CROSS_HOME_DS),
+        ] {
+            setEntry(cid, &entry.to_string());
+            let client = open(&bob, BOB_DEVICE).await;
+            assert!(client.sync().await.is_err());
+            assert_eq!(conversation_row(&client, cid), before);
+            assert_eq!(members(&client), 2);
+        }
+        migrate(genuine, 1, CROSS_HOME_DS)
+    } else {
+        genuine
+    };
     setEntry(cid, &genuine.to_string());
     let bob_client = open(&bob, BOB_DEVICE).await;
     bob_client
@@ -3563,6 +3607,26 @@ async fn reset_activation_retires_the_old_leaf_from_exactly_its_current_state() 
         ),
         (generation + 1, successor_group.as_slice(), 0, 3)
     );
+    if migrating {
+        assert_eq!(retired.sequencer_did, CROSS_HOME_DS);
+        assert_eq!(
+            retired.space_uri,
+            Some(format!(
+                "at:space/{CROSS_HOME_DS}/blue.catbird.partridge.conversation/{cid}-{}",
+                generation + 1
+            ))
+        );
+        drop(bob_client);
+        assert_eq!(
+            account_db(&bob)
+                .backend()
+                .get_account_meta(&catbird_mls::client::sequencer_term_key(cid))
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        return;
+    }
     assert_eq!(members(&bob_client), 0, "the old group is erased");
     assert!(send(&bob_client, cid, 9, "retired").await.is_err());
     assert_eq!(

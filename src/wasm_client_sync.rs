@@ -6608,7 +6608,8 @@ impl WasmMlsClient {
         chat_wire::require_coordinate_names_group(&prior, &group, &provider)?;
         chat_wire::require_active_admin(stored_roster(db.backend(), cid)?.as_ref(), actor, cid)?;
         let roster = chat_wire::roster_from_participants(&verified["manifest"]["participants"])?;
-        self.apply_reset_retirement(cid, &successor, &roster, reset_seq)
+        let migration = catbird_mls::client::extract_reset_activation_migration(verified)?;
+        self.apply_reset_retirement(cid, &successor, &roster, reset_seq, migration.as_ref())
     }
 
     /// A verified reset activation retires this device's old-generation leaf (`CHAT_PROTOCOL` §5
@@ -6626,6 +6627,7 @@ impl WasmMlsClient {
         successor: &Value,
         roster: &Value,
         reset_seq: i64,
+        migration: Option<&catbird_mls::ResetSequencerMigration>,
     ) -> Result<(), MLSError> {
         let successor_group = chat_wire::json_bytes(&successor["groupId"])?;
         let generation = successor["generation"]
@@ -6637,6 +6639,29 @@ impl WasmMlsClient {
             let mut convo = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
+            if convo.generation.checked_add(1) != Some(generation) {
+                return Err(MLSError::Cryptography("reset: stale generation".into()));
+            }
+            if let Some(mig) = migration {
+                let term_key = catbird_mls::client::sequencer_term_key(cid);
+                let current_term = tx
+                    .get_account_meta(&term_key)?
+                    .unwrap_or_else(|| "0".into())
+                    .parse::<i64>()
+                    .map_err(|_| MLSError::Cryptography("reset: corrupt sequencer term".into()))?;
+                if current_term < 0 || current_term.checked_add(1) != Some(mig.new_sequencer_term) {
+                    return Err(MLSError::Cryptography(
+                        "reset: invalid successor term".into(),
+                    ));
+                }
+                convo.sequencer_did.clone_from(&mig.new_sequencer_did);
+                tx.put_account_meta(&term_key, &mig.new_sequencer_term.to_string(), ts)?;
+            }
+            convo.space_uri = Some(crate::wasm_client::conversation_space_uri(
+                &convo.sequencer_did,
+                cid,
+                generation,
+            ));
             retired_group_id = Some(convo.group_id.clone());
             let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
             if let Some(mut group) =
@@ -7638,9 +7663,26 @@ impl WasmMlsClient {
                 ))
             }
         };
+        // A migration receipt is issued by the signed successor, not the old
+        // delivery service. Authorize the actor before resolving that DID.
+        let migration = if kind == K::ResetActivation {
+            catbird_mls::client::extract_reset_activation_migration(&body)?
+        } else {
+            None
+        };
+        let receipt_did = if let Some(mig) = &migration {
+            chat_wire::require_active_admin(
+                stored_roster(self.require_db_mls()?.backend(), cid)?.as_ref(),
+                actor,
+                cid,
+            )?;
+            &mig.new_sequencer_did
+        } else {
+            &sequencer_did
+        };
         self.verify_control_entry_receipt(
             pass.session_token,
-            &sequencer_did,
+            receipt_did,
             cid,
             entry,
             &body,

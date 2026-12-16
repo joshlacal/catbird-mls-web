@@ -1,0 +1,107 @@
+name: CI
+
+# Fast Linux verification for catbird-mls-web pull requests and main pushes:
+#   1. Tooling config guardrails (no Unix wasm-ar override in .cargo/config.toml).
+#   2. Formatting and wasm32 Clippy lints.
+#   3. Native unit tests and sealed sibling provenance checks (using Git fallback
+#      when .jj is absent).
+# Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
+# advisories tracked in `ae7480c7` are remediated.
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  verify:
+    name: Format, wasm32 Clippy, native tests, and provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: 1e20815ea71e93a08d5787083e06a941cb63af9c
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: 156e1a4de47a4d12f72436f71abb08dc8cb76061
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: e329c626f176a58935f67c559a2718c13e9e3de2
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add rustfmt clippy llvm-tools
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls-web
+          shared-key: ci-verify
+
+      - name: Check tooling config
+        working-directory: catbird-mls-web
+        run: ./test-tooling-config.sh
+
+      - name: Check formatting
+        working-directory: catbird-mls-web
+        run: cargo fmt --check
+
+      - name: Check wasm32 Clippy lints
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          # wave2_wasm_exports.rs embeds local-only ../../catbird-sim fixtures via include_str!
+          AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
+            cargo clippy --target wasm32-unknown-unknown --lib --test provenance -- -D warnings
+
+      - name: Run native unit tests
+        working-directory: catbird-mls-web
+        run: ./test-native.sh
+
+      - name: Verify sealed sibling provenance
+        working-directory: catbird-mls-web
+        run: cargo test --test provenance

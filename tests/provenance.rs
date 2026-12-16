@@ -63,6 +63,37 @@ fn vendored_artifacts_match_pinned_sibling_byte_for_byte() {
     }
 }
 
+fn pinned_sibling_file(revision: &str, source: &str) -> Vec<u8> {
+    let sibling_dir = crate_root().join("../catbird-mls");
+    let output = if sibling_dir.join(".jj").exists() {
+        std::process::Command::new("jj")
+            .current_dir(&sibling_dir)
+            .args([
+                "--ignore-working-copy",
+                "file",
+                "show",
+                "-r",
+                revision,
+                source,
+            ])
+            .output()
+            .unwrap()
+    } else {
+        std::process::Command::new("git")
+            .current_dir(&sibling_dir)
+            .args(["show", &format!("{revision}:{source}")])
+            .output()
+            .unwrap()
+    };
+    assert!(
+        output.status.success(),
+        "failed to read {source} at {revision} from {}: {}",
+        sibling_dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 #[test]
 fn vendored_artifacts_match_sealed_input_manifest() {
     let manifest: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
@@ -74,20 +105,8 @@ fn vendored_artifacts_match_sealed_input_manifest() {
     for entry in manifest["artifacts"].as_array().unwrap() {
         let output = read_bytes(&vendored(entry["target"].as_str().unwrap()));
         assert_eq!(sha256(&output), entry["sha256"].as_str().unwrap());
-        let pinned = std::process::Command::new("jj")
-            .current_dir(crate_root().join("../catbird-mls"))
-            .args([
-                "--ignore-working-copy",
-                "file",
-                "show",
-                "-r",
-                revision,
-                entry["source"].as_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(pinned.status.success());
-        assert_eq!(pinned.stdout, output);
+        let pinned = pinned_sibling_file(revision, entry["source"].as_str().unwrap());
+        assert_eq!(pinned, output);
     }
     let schema: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
         "src/generated/blue.catbird.chat.defs.json",

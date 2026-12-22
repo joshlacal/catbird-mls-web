@@ -232,18 +232,17 @@ dependencies = [
  "ciborium",
  "cid",
  "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "http",
  "ipld-core",
- "k256 0.13.4",
+ "k256",
  "multibase",
  "multihash",
- "p256 0.13.2",
+ "p256 0.14.0",
  "petrel-api",
  "petrel-core",
- "rand 0.8.5",
  "serde",
  "serde_bytes",
  "serde_ipld_dagcbor",
@@ -554,6 +553,7 @@ dependencies = [
  "labyrinth",
  "labyrinth-protocol",
  "lazy_static",
+ "libc",
  "libcrux-ecdh",
  "libcrux-kem",
  "multibase",
@@ -566,6 +566,7 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "p256 0.13.2",
+ "p256 0.14.0",
  "petrel",
  "petrel-api",
  "petrel-catbird",
@@ -1265,19 +1266,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
 dependencies = [
  "base16ct 0.2.0",
- "base64ct",
  "crypto-bigint 0.5.5",
  "digest 0.10.7",
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
- "serde_json",
- "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -1811,7 +1808,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "hkdf 0.13.0",
  "hpke-rs-crypto",
- "k256 0.14.0",
+ "k256",
  "ml-kem",
  "p256 0.14.0",
  "p384",
@@ -2142,20 +2139,6 @@ dependencies = [
 
 [[package]]
 name = "k256"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
-dependencies = [
- "cfg-if",
- "ecdsa 0.16.9",
- "elliptic-curve 0.13.8",
- "once_cell",
- "sha2 0.10.9",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "k256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
@@ -2165,6 +2148,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.0",
+ "signature 3.0.0",
  "wnaf",
 ]
 
@@ -3097,7 +3081,7 @@ dependencies = [
  "gloo-timers",
  "http",
  "js-sys",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-api",
  "petrel-core",
@@ -3148,7 +3132,7 @@ dependencies = [
  "bs58",
  "getrandom 0.2.17",
  "hmac 0.12.1",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-core",
  "primeorder 0.14.0",
@@ -3347,7 +3331,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
- "serdect 0.4.3",
+ "serdect",
  "wnaf",
 ]
 
@@ -3855,7 +3839,6 @@ dependencies = [
  "der 0.7.10",
  "generic-array",
  "pkcs8 0.10.2",
- "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -3978,16 +3961,6 @@ dependencies = [
  "form_urlencoded",
  "itoa",
  "ryu",
- "serde",
-]
-
-[[package]]
-name = "serdect"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
-dependencies = [
- "base16ct 0.2.0",
  "serde",
 ]
 

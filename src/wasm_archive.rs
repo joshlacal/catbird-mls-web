@@ -3615,6 +3615,9 @@ impl WasmMlsClient {
                 labyrinth_device_key_hex,
                 is_current_device: is_current,
                 unrecognized,
+                // The browser keeps no enrollment snapshot or admission marker.
+                predates_this_device: false,
+                admitted_this_device: false,
             });
         }
         for (device_id, signature_public_key) in pds_by_device {
@@ -3646,6 +3649,8 @@ impl WasmMlsClient {
                 dormant_at: None,
                 labyrinth_device_key_hex: None,
                 unrecognized: ds_resp.is_some() || unrecognized,
+                predates_this_device: false,
+                admitted_this_device: false,
             });
         }
         Ok(out)

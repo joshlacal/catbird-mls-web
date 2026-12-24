@@ -73,6 +73,16 @@ use crate::wasm_client::{now_ms, WasmMlsClient};
 const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
 const MAILBOX_KEYS_RELAY: &str = "blue.catbird.partridge.getMailboxKeysRecord";
 const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str = "labyrinth_pending_device_activation_refresh";
+const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
+/// `Number.MAX_SAFE_INTEGER`. Exports return integers as JavaScript numbers, and serialization
+/// fails above this.
+const MAX_JS_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// A random starting point, so a receipt that outlives a local reset cannot match a new code. It
+/// is below 2^52, which leaves room to count up within [`MAX_JS_SAFE_INTEGER`].
+fn new_recovery_generation() -> u64 {
+    ((uuid::Uuid::new_v4().as_u128() as u64) >> 12).max(1)
+}
 
 /// The enrolled chat device key: Labyrinth transport key and request signer (`[CB-3]`).
 pub(crate) struct WebArchiveSigner {
@@ -2358,7 +2368,6 @@ impl WasmMlsClient {
         current: u64,
         ts: i64,
     ) -> Result<u64, MLSError> {
-        const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
         let high_water = tx
             .get_labyrinth_state(RECOVERY_GENERATION_HIGH_WATER)?
             .map(|value| {
@@ -2367,10 +2376,9 @@ impl WasmMlsClient {
             .transpose()?
             .unwrap_or_default();
         let generation = match high_water.max(current) {
-            0 => ((uuid::Uuid::new_v4().as_u128() as u64) >> 1).max(1),
-            old => old
-                .checked_add(1)
-                .ok_or_else(|| MLSError::InvalidState("RecoveryGenerationExhausted".into()))?,
+            0 => new_recovery_generation(),
+            old if old < MAX_JS_SAFE_INTEGER => old + 1,
+            _ => new_recovery_generation(),
         };
         tx.put_labyrinth_state(
             RECOVERY_GENERATION_HIGH_WATER,
@@ -2378,6 +2386,32 @@ impl WasmMlsClient {
             ts,
         )?;
         Ok(generation)
+    }
+
+    /// Earlier builds stored recovery generations that JavaScript cannot represent, so every call
+    /// returning the backup status failed. Replace such a value when the database is opened. No
+    /// receipt can refer to it, because it never reached the caller.
+    pub(crate) fn repair_recovery_generation_tx(
+        tx: &crate::sqlite_conn::SqliteConn,
+        ts: i64,
+    ) -> Result<(), MLSError> {
+        let Some(raw) = tx.get_labyrinth_state("status_json")? else {
+            return Ok(());
+        };
+        // Reading a status that does not parse is for its own callers to report.
+        let Ok(mut status) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) else {
+            return Ok(());
+        };
+        if status.recovery_generation <= MAX_JS_SAFE_INTEGER {
+            return Ok(());
+        }
+        status.recovery_generation =
+            Self::reserve_recovery_generation_tx(tx, status.recovery_generation, ts)?;
+        tx.put_labyrinth_state(
+            "status_json",
+            &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+            ts,
+        )
     }
 
     fn begin_recovery_generation(&self) -> Result<(bool, u64), MLSError> {

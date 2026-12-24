@@ -114,6 +114,7 @@ jobs:
             --test perf_chat_hotpaths \
             --test provenance \
             --test provider \
+            --test recovery_generation \
             --test request_custody \
             --test send_order \
             --test space_uri_rewrite \

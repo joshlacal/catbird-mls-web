@@ -94,9 +94,32 @@ jobs:
         working-directory: catbird-mls-web
         run: |
           set -euo pipefail
-          # wave2_wasm_exports.rs embeds local-only ../../catbird-sim fixtures via include_str!
           AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
             cargo clippy --target wasm32-unknown-unknown --lib --test provenance -- -D warnings
+
+      - name: Type-check the browser tests
+        working-directory: catbird-mls-web
+        # CI does not run these, so this is what notices when they stop compiling.
+        # leaf_recovery is left out until its own fix lands; then use --all-targets.
+        run: |
+          set -euo pipefail
+          AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
+            cargo check --locked --target wasm32-unknown-unknown --features legacy-orchestrator \
+            --test browser_key_package_profile \
+            --test browser_transport \
+            --test c33_custody \
+            --test opfs_storage \
+            --test opfs_torn_sector_recovery \
+            --test opfs_worker_terminate \
+            --test perf_chat_hotpaths \
+            --test provenance \
+            --test provider \
+            --test request_custody \
+            --test send_order \
+            --test space_uri_rewrite \
+            --test wasm_client_enrollment \
+            --test wave2_wasm_exports \
+            --test web_archive
 
       - name: Run native unit tests
         working-directory: catbird-mls-web

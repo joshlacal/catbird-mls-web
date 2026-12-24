@@ -42,7 +42,7 @@ use catbird_mls::metadata::{
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::MessageRow;
 use catbird_mls::MLSMessagePayload;
-use catbird_mls_web::{verify_golden_transcript_json, SqliteConn, WasmMlsClient};
+use catbird_mls_web::{SqliteConn, WasmMlsClient};
 use labyrinth::records::EpochPublicDef;
 use labyrinth::recovery_code::RecoveryCode;
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
@@ -254,7 +254,8 @@ fn p256_key(did: &str, purpose: &[u8]) -> P256SecretKey {
 }
 
 fn sequencer_signing_key() -> p256::ecdsa::SigningKey {
-    p256::ecdsa::SigningKey::from(&p256_key(SEQUENCER, b"receipt-1"))
+    // The Spaces crate and this test use different p256 versions; the scalar bytes are common.
+    p256::ecdsa::SigningKey::from_slice(&p256_key(SEQUENCER, b"receipt-1").to_bytes()).unwrap()
 }
 
 fn tid(seq: u64) -> String {
@@ -1459,17 +1460,25 @@ fn dispatch_fetch_inner(
         }
         "blue.catbird.partridge.getEpochHead" => {
             let did = params.get("did").unwrap();
+            // As mls-ds: the named epoch when `epochNumber` is given, else the latest, with the
+            // chain ending at the epoch returned.
+            let wanted = params.get("epochNumber").map(|n| n.parse::<u64>().unwrap());
             WORLD.with(|cell| {
                 let w = cell.borrow();
-                match w
+                let chain = w
                     .epoch_heads
                     .get(did)
-                    .and_then(|c| c.last().map(|l| (l, c)))
-                {
-                    Some((latest, chain)) => WireResponse::json(
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let found = match wanted {
+                    Some(n) => chain.iter().position(|e| e.epoch_number as u64 == n),
+                    None => chain.len().checked_sub(1),
+                };
+                match found.map(|i| (&chain[i], &chain[..=i])) {
+                    Some((epoch, chain)) => WireResponse::json(
                         200,
                         json!({
-                            "epoch": latest,
+                            "epoch": epoch,
                             "chain": chain,
                             "floorSeq": 0,
                         }),
@@ -2766,6 +2775,8 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     let _ = enroll(&dev2).await;
     set_declared_home(&did, "did:web:other.catbird.test");
     let capabilities_before = call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
+    // Creating the code above reads its share back once to verify it.
+    let shares_before = call_count("blue.catbird.partridge.getRecoveryShare");
     let unproven = dev2
         .restore_with_recovery_code_live(v3_code.to_string())
         .await
@@ -2777,7 +2788,10 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
         capabilities_before
     );
-    assert_eq!(call_count("blue.catbird.partridge.getRecoveryShare"), 0);
+    assert_eq!(
+        call_count("blue.catbird.partridge.getRecoveryShare"),
+        shares_before
+    );
 
     set_declared_home(&did, SEQUENCER);
     let missing_share = dev2
@@ -2797,7 +2811,10 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
         capabilities_before + 1
     );
-    assert_eq!(call_count("blue.catbird.partridge.getRecoveryShare"), 1);
+    assert_eq!(
+        call_count("blue.catbird.partridge.getRecoveryShare"),
+        shares_before + 1
+    );
     assert_eq!(call_count("com.atproto.identity.resolveDid"), 0);
 
     drop(dev1);
@@ -3812,8 +3829,12 @@ fn add_bob_leaf_to_local_group(alice: &str, alice_dev: &str, bob: &str, bob_dev:
     .unwrap();
 }
 
+// The transcript is in catbird-sim, which is not published, so a clean checkout cannot build this.
+// With that repository beside this one, run it with `--features catbird-sim-fixtures`.
+#[cfg(feature = "catbird-sim-fixtures")]
 #[wasm_bindgen_test]
 fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed() {
+    use catbird_mls_web::verify_golden_transcript_json;
     let raw = include_str!(
         "../../catbird-sim/fixtures/golden_50/transcript_01_direct_1to1_bootstrap_accept_reply.json"
     );

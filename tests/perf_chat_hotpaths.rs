@@ -397,14 +397,14 @@ fn receipt_for(request: String) -> String {
     .to_string()
 }
 
-fn pds_repo_key(did: &str) -> p256::SecretKey {
+fn pds_repo_key(did: &str) -> atproto_spaces::kem::P256SecretKey {
     let mut h = Sha256::new();
     h.update(b"test-pds-repo-key:");
     h.update(did.as_bytes());
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&h.finalize());
     seed[0] = (seed[0] & 0x7f) | 1;
-    p256::SecretKey::from_slice(&seed).unwrap()
+    atproto_spaces::kem::P256SecretKey::from_slice(&seed).unwrap()
 }
 
 fn pds_tid(seq: u64) -> String {

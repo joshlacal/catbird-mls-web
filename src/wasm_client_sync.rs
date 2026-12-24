@@ -7936,11 +7936,20 @@ impl WasmMlsClient {
                 if message.epoch() != group.epoch() {
                     return Err(refused("not for the local epoch"));
                 }
+                // An added KeyPackage's lifetime is checked at the time the sequencer accepted
+                // this Commit (its I13 receipt, verified above), not on this device's clock.
+                // RFC 9420 Section 7.3 leaves the receiver's check optional because "the
+                // LeafNode might have expired in the time between when the message was sent and
+                // when it was received"; mls-ds keeps the entry, so a device syncing after the
+                // expiry would otherwise fail here on every sync.
+                let sequenced_at_ms = entry["sequencerReceipt"]["issuedAtMs"]
+                    .as_i64()
+                    .ok_or_else(|| refused("receipt has no issuance time"))?;
                 let processed = group
                     .process_message_with_lifetime_policy(
                         &provider,
                         message,
-                        LeafNodeLifetimePolicy::VerifyAt(ts.max(0) as u64 / 1000),
+                        LeafNodeLifetimePolicy::VerifyAt(sequenced_at_ms.max(0) as u64 / 1000),
                     )
                     .map_err(|e| refused(&format!("process: {e:?}")))?;
                 let actor = format!(

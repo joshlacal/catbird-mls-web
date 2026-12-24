@@ -316,6 +316,17 @@ export function loseWelcomes(device) { ds.welcomes[device] = []; }
 export function welcomeAcks() { return JSON.stringify(ds.welcomeAcks); }
 export function ackedUpTo(cid, device) { return ds.acked[`${cid} ${device}`] || 0; }
 export function sleepMs(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+// The injected clock: every `Date.now()` (the clients', OpenMLS's and the fixture's) reads `ms`
+// later than real time until `restoreClock`. No test waits.
+const realNow = Date.now;
+export function shiftClock(ms) { Date.now = () => realNow() + ms; }
+export function restoreClock() { Date.now = realNow; }
+// mls-ds's receipt for `cid`'s entry at `seq`, issued again at the clock's present time.
+export function reissueReceipt(cid, seq) {
+  const e = ds.entries[cid].find((entry) => entry.seq === seq);
+  e.sequencerReceipt = JSON.parse(receiptFor(JSON.stringify({
+    body: e.signedRequest.body, seq: e.seq, entryId: e.entryId, control: true})));
+}
 "#)]
 extern "C" {
     fn installDs(receipt: &js_sys::Function, repo_op: &js_sys::Function, did_doc: &str);
@@ -344,6 +355,23 @@ extern "C" {
     fn welcomeAcks() -> String;
     fn ackedUpTo(cid: &str, device: &str) -> u32;
     fn sleepMs(ms: u32) -> js_sys::Promise;
+    fn shiftClock(ms: f64);
+    fn restoreClock();
+    fn reissueReceipt(cid: &str, seq: u32);
+}
+
+/// The injected clock set `ms` ahead; real time again once dropped.
+struct ShiftedClock;
+impl ShiftedClock {
+    fn ahead_by(ms: f64) -> Self {
+        shiftClock(ms);
+        Self
+    }
+}
+impl Drop for ShiftedClock {
+    fn drop(&mut self) {
+        restoreClock();
+    }
 }
 
 struct RestoreFetch;
@@ -440,14 +468,14 @@ fn receipt_for(request: String) -> String {
     .to_string()
 }
 
-fn pds_repo_key(did: &str) -> p256::SecretKey {
+fn pds_repo_key(did: &str) -> atproto_spaces::kem::P256SecretKey {
     let mut h = Sha256::new();
     h.update(b"test-pds-repo-key:");
     h.update(did.as_bytes());
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&h.finalize());
     seed[0] = (seed[0] & 0x7f) | 1;
-    p256::SecretKey::from_slice(&seed).unwrap()
+    atproto_spaces::kem::P256SecretKey::from_slice(&seed).unwrap()
 }
 
 fn pds_tid(seq: u64) -> String {
@@ -2531,4 +2559,105 @@ async fn kicked_device_rejoins_same_conversation_via_welcome_and_exchanges_messa
             .any(|m| m.plaintext_json.contains("bob is back")),
         "alice decrypts bob's post-rejoin message: {alice_history:?}"
     );
+}
+
+const DAY_MS: f64 = 86_400_000.0;
+
+/// Alice and Bob in `cid`, and Alice's sequenced Add of Carol, who accepted Alice's invitation on
+/// one of the KeyPackages her client enrolled: `(alice, bob, carol's leaf, the Add's seq)`.
+async fn group_with_added_member(
+    alice: &str,
+    bob: &str,
+    carol: &str,
+    cid: &str,
+) -> (Member, Member, String, u32) {
+    let (alice, bob) = group_with(alice, bob, cid).await;
+    let carol = Member::enrolled(carol, CAROL_DEVICE).await;
+    alice
+        .client
+        .add_group_members(
+            cid.into(),
+            serde_wasm_bindgen::to_value(&[&carol.did]).unwrap(),
+        )
+        .await
+        .expect("alice invites carol");
+    carol.sync().await.expect("carol accepts");
+    let earlier = fulfillments(ALICE_DEVICE).len();
+    alice
+        .sync()
+        .await
+        .expect("alice adds carol while her key package is valid");
+    assert_eq!(fulfillments(ALICE_DEVICE).len(), earlier + 1);
+    let entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    let add = entries.last().unwrap();
+    assert_eq!(
+        add["$type"],
+        "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+    );
+    let seq = add["seq"].as_u64().unwrap() as u32;
+    (alice, bob, format!("{}#{CAROL_DEVICE}", carol.did), seq)
+}
+
+/// Fleets Run 2, High: a peer's Add is sequenced while the added KeyPackage is valid, and Bob
+/// syncs only after that KeyPackage has run out. The Add must still apply: mls-ds keeps the
+/// entry, so a refusal repeats on every later sync and the conversation is stuck on this device.
+/// RFC 9420 Section 7.3 makes the receiver's lifetime check optional for exactly this case.
+///
+/// Fail-before (web `af27e261`): `apply_synced_commit` (`wasm_client_sync.rs`) held the added
+/// KeyPackage to this device's clock at sync time, and Bob's sync failed with
+/// `Commit entry: process: ... LifetimeError(Expired ...)`.
+#[wasm_bindgen_test]
+async fn peer_add_applies_when_synced_after_the_added_key_package_expired() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0a1";
+    let (mut alice, mut bob, added, _) = group_with_added_member(
+        &did("lateaddalice"),
+        &did("lateaddbob"),
+        &did("lateaddcarol"),
+        cid,
+    )
+    .await;
+    let alice_leaves = alice.read(|db| leaves(db, cid)).await;
+    assert!(identities(&alice_leaves).contains(&added));
+
+    let _clock = ShiftedClock::ahead_by(45.0 * DAY_MS);
+    bob.sync()
+        .await
+        .expect("a late sync applies an Add sequenced while the key package was valid");
+    assert_eq!(bob.read(|db| leaves(db, cid)).await, alice_leaves);
+}
+
+/// The check moved, it was not removed: an Add whose signed receipt says mls-ds sequenced it
+/// after the KeyPackage ran out is refused, although Bob's own clock still reads a time at
+/// which that KeyPackage is valid.
+///
+/// Fail-before (web `af27e261`): the Add applied, because only Bob's clock was consulted.
+#[wasm_bindgen_test]
+async fn peer_add_sequenced_after_the_key_package_expired_is_refused() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0a2";
+    let (_alice, mut bob, added, seq) = group_with_added_member(
+        &did("expiredaddalice"),
+        &did("expiredaddbob"),
+        &did("expiredaddcarol"),
+        cid,
+    )
+    .await;
+    {
+        let _clock = ShiftedClock::ahead_by(45.0 * DAY_MS);
+        reissueReceipt(cid, seq);
+    }
+    let before = bob.read(|db| leaves(db, cid)).await;
+
+    let error = bob
+        .sync()
+        .await
+        .expect_err("an Add sequenced after the key package expired stays refused");
+    assert!(
+        error.contains("Commit entry: process") && error.contains("Expired"),
+        "{error}"
+    );
+    let after = bob.read(|db| leaves(db, cid)).await;
+    assert_eq!(after, before);
+    assert!(!identities(&after).contains(&added));
 }

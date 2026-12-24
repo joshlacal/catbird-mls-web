@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 use catbird_mls::canonical_transport::derive_key_id;
 use catbird_mls::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, generate_otc_offer, normalize_account_did,
-    personal_mailbox_space_uri, CircleOwnerStateDto, EnrollmentReceipt, LabyrinthBackupStatus,
-    SpacesEligibilityInput, UploadedConversationAttachment,
+    personal_mailbox_space_uri, EnrollmentReceipt, LabyrinthBackupStatus, SpacesEligibilityInput,
+    UploadedConversationAttachment,
 };
 use catbird_mls::requests::c33::{
     validate_direct_request_key_package_lifetime, DIRECT_REQUEST_KP_MIN_LIFETIME_SECS,
@@ -1290,61 +1290,6 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = listReadStates)]
     pub async fn list_read_states(&self) -> Result<JsValue, JsValue> {
         let out = self.list_read_states_impl().await.map_err(mls_to_js_err)?;
-        to_js_val(&out)
-    }
-
-    #[wasm_bindgen(js_name = getCircleOwnerState)]
-    pub async fn get_circle_owner_state(&self, circle_id: String) -> Result<JsValue, JsValue> {
-        let out = self
-            .get_circle_owner_state_impl(&circle_id)
-            .await
-            .map_err(mls_to_js_err)?;
-        to_js_val(&out)
-    }
-
-    #[wasm_bindgen(js_name = putCircleOwnerState)]
-    pub async fn put_circle_owner_state(
-        &self,
-        state_js: JsValue,
-        swap_record_cid: Option<String>,
-    ) -> Result<String, JsValue> {
-        let state: CircleOwnerStateDto = serde_wasm_bindgen::from_value(state_js)
-            .map_err(|e| JsValue::from_str(&format!("invalid CircleOwnerStateDto: {e}")))?;
-        self.put_circle_owner_state_impl(state, swap_record_cid)
-            .await
-            .map_err(mls_to_js_err)
-    }
-
-    #[wasm_bindgen(js_name = mergeCircleOwnerState)]
-    pub async fn merge_circle_owner_state(&self, update_js: JsValue) -> Result<JsValue, JsValue> {
-        let update: CircleOwnerStateDto = serde_wasm_bindgen::from_value(update_js)
-            .map_err(|e| JsValue::from_str(&format!("invalid CircleOwnerStateDto: {e}")))?;
-        let out = self
-            .merge_circle_owner_state_impl(update)
-            .await
-            .map_err(mls_to_js_err)?;
-        to_js_val(&out)
-    }
-
-    #[wasm_bindgen(js_name = clearCircleAclTombstone)]
-    pub async fn clear_circle_acl_tombstone(
-        &self,
-        circle_id: String,
-        member_did: String,
-    ) -> Result<JsValue, JsValue> {
-        let out = self
-            .clear_circle_acl_tombstone_impl(&circle_id, &member_did)
-            .await
-            .map_err(mls_to_js_err)?;
-        to_js_val(&out)
-    }
-
-    #[wasm_bindgen(js_name = listCircleOwnerStates)]
-    pub async fn list_circle_owner_states(&self) -> Result<JsValue, JsValue> {
-        let out = self
-            .list_circle_owner_states_impl()
-            .await
-            .map_err(mls_to_js_err)?;
         to_js_val(&out)
     }
 

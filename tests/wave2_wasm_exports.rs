@@ -29,10 +29,10 @@ use catbird_mls::chat_v2::transcript::{
     decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
 };
 use catbird_mls::client::{
-    chat_wire, CircleOwnerStateDto, EnrollmentReceipt, LabyrinthBackupStatus,
-    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, RegisteredDeviceInfo,
-    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    chat_wire, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
+    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, RegisteredDeviceInfo, UploadedConversationAttachment,
+    REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::metadata::{
@@ -2957,15 +2957,15 @@ async fn otc_offer_requires_reconciled_persisted_directory_status() {
 }
 
 /// Live `D-4` 2-device CPace + ML-KEM-768 OTC pairing (`startOtcPairing`, `initiateOtcPairing`,
-/// `respondOtcPairing`, `completeLiveOtcPairing`) + monotonic `readState` (`MAX`) + `circleOwnerState`.
+/// `respondOtcPairing`, `completeLiveOtcPairing`) + monotonic `readState` (`MAX`).
 #[wasm_bindgen_test]
-async fn live_d4_otc_pairing_and_read_and_circle_owner_state() {
+async fn live_d4_otc_pairing_and_read_state() {
     let _fx = install_fixture();
     let did = make_did("wave2otccircles");
     let dev1_id = "00000000-0000-4000-8000-000000000301";
     let dev2_id = "00000000-0000-4000-8000-000000000302";
 
-    // 1. `dev1` enrolls, enables Labyrinth live, exercises `readState` (`MAX`) and `circleOwnerState`.
+    // 1. `dev1` enrolls, enables Labyrinth live, exercises `readState` (`MAX`).
     let dev1 = open_client(&did, dev1_id).await;
     let _ = enroll(&dev1).await;
     let _ = dev1.enable_labyrinth_live().await.unwrap();
@@ -2994,63 +2994,6 @@ async fn live_d4_otc_pairing_and_read_and_circle_owner_state() {
         serde_wasm_bindgen::from_value(dev1.list_read_states().await.unwrap()).unwrap();
     assert_eq!(all_rs.len(), 1);
     assert_eq!(all_rs[0].read_through_seq, 12);
-
-    let circle_space = format!("at:space/{did}/blue.catbird.circles.circle/friends");
-    let circle_dto = CircleOwnerStateDto {
-        circle_id: "friends".into(),
-        space_uri: circle_space.clone(),
-        current_key_version: 1,
-        joined_at_version_json: json!({ &did: 1 }).to_string(),
-        pending_ops_json:
-            json!({ "__acl__:did:plc:removedpeeraaaaaaaaaaaa": "aclRemovePending:rotated" })
-                .to_string(),
-        updated_at: "2026-11-14T00:01:00.000Z".into(),
-        record_cid: None,
-    };
-    let circle_cid = dev1
-        .put_circle_owner_state(serde_wasm_bindgen::to_value(&circle_dto).unwrap(), None)
-        .await
-        .unwrap();
-    assert!(!circle_cid.is_empty());
-
-    let fetched_circle: CircleOwnerStateDto = serde_wasm_bindgen::from_value(
-        dev1.get_circle_owner_state("friends".into()).await.unwrap(),
-    )
-    .unwrap();
-    assert_eq!(fetched_circle.current_key_version, 1);
-
-    let update_dto = CircleOwnerStateDto {
-        circle_id: "friends".into(),
-        space_uri: circle_space,
-        current_key_version: 3,
-        joined_at_version_json: json!({ "did:plc:bobcircleaaaaaaaaaaaaaa": 3 }).to_string(),
-        pending_ops_json: "{}".into(),
-        updated_at: "2026-11-14T00:02:00.000Z".into(),
-        record_cid: None,
-    };
-    let merged_circle: CircleOwnerStateDto = serde_wasm_bindgen::from_value(
-        dev1.merge_circle_owner_state(serde_wasm_bindgen::to_value(&update_dto).unwrap())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(merged_circle.current_key_version, 3);
-
-    let cleared_circle: CircleOwnerStateDto = serde_wasm_bindgen::from_value(
-        dev1.clear_circle_acl_tombstone("friends".into(), "did:plc:removedpeeraaaaaaaaaaaa".into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(!cleared_circle
-        .pending_ops_json
-        .contains("__acl__:did:plc:removedpeeraaaaaaaaaaaa"));
-    assert!(cleared_circle
-        .pending_ops_json
-        .contains("__acl_cleared__:did:plc:removedpeeraaaaaaaaaaaa"));
-    let all_circles: Vec<CircleOwnerStateDto> =
-        serde_wasm_bindgen::from_value(dev1.list_circle_owner_states().await.unwrap()).unwrap();
-    assert_eq!(all_circles.len(), 1);
 
     // 2. `dev1` reconciles its archive, then prepares an OTC offer via `initiateOtcPairing`.
     let offer: OtcPairingOffer =

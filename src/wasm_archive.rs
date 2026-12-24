@@ -1,5 +1,5 @@
 //! Labyrinth Space archival, live `SessionDeps` lifecycle, Space attachments, `D-3` account
-//! deletion, `D-4` OTC pairing, device management, `readState`, and `circleOwnerState` for
+//! deletion, `D-4` OTC pairing, device management, and `readState` for
 //! `WasmMlsClient`.
 
 use std::cell::RefCell;
@@ -28,11 +28,11 @@ use catbird_mls::client::deletion_authority::{
 };
 use catbird_mls::client::partridge_leaf_ext as floors;
 use catbird_mls::client::{
-    chat_wire, normalize_account_did, CircleOwnerStateDto, DeviceRevocationReport,
-    LabyrinthBackupStatus, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
-    QueuedLabyrinthArchivePayload, RegisteredDeviceInfo, UploadedConversationAttachment,
+    chat_wire, normalize_account_did, DeviceRevocationReport, LabyrinthBackupStatus,
+    LabyrinthRevocationOutcome, LabyrinthRotationExclusion, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingPollOutcome,
+    PeerRepinProposalInfo, PendingOtcSessionInfo, QueuedLabyrinthArchivePayload,
+    RegisteredDeviceInfo, UploadedConversationAttachment,
 };
 use catbird_mls::labyrinth::session::{AuthorityResult, OrchestratorError};
 use catbird_mls::labyrinth::session::{
@@ -4326,153 +4326,6 @@ impl WasmMlsClient {
             }
         }
         Ok(records)
-    }
-
-    fn circle_owner_state_to_dto(
-        state: labyrinth::client::CircleOwnerState,
-        record_cid: Option<String>,
-    ) -> Result<CircleOwnerStateDto, MLSError> {
-        Ok(CircleOwnerStateDto {
-            circle_id: state.circle_id,
-            space_uri: state.space_uri,
-            current_key_version: state.current_key_version,
-            joined_at_version_json: serde_json::to_string(&state.joined_at_version_by_did)
-                .map_err(|e| MLSError::Internal(e.to_string()))?,
-            pending_ops_json: serde_json::to_string(&state.pending_ops)
-                .map_err(|e| MLSError::Internal(e.to_string()))?,
-            updated_at: state.updated_at,
-            record_cid,
-        })
-    }
-
-    fn circle_owner_state_from_dto(
-        dto: &CircleOwnerStateDto,
-        default_now_rfc3339: &str,
-    ) -> Result<labyrinth::client::CircleOwnerState, MLSError> {
-        let joined_at_version_by_did: BTreeMap<String, u64> =
-            if dto.joined_at_version_json.trim().is_empty() {
-                BTreeMap::new()
-            } else {
-                serde_json::from_str(&dto.joined_at_version_json).map_err(|e| {
-                    MLSError::invalid_input(format!("invalid joined_at_version_json: {e}"))
-                })?
-            };
-        let pending_ops: BTreeMap<String, String> = if dto.pending_ops_json.trim().is_empty() {
-            BTreeMap::new()
-        } else {
-            serde_json::from_str(&dto.pending_ops_json)
-                .map_err(|e| MLSError::invalid_input(format!("invalid pending_ops_json: {e}")))?
-        };
-        let updated_at = if dto.updated_at.trim().is_empty() {
-            default_now_rfc3339.to_owned()
-        } else {
-            dto.updated_at.clone()
-        };
-        let state = labyrinth::client::CircleOwnerState {
-            circle_id: dto.circle_id.clone(),
-            space_uri: dto.space_uri.clone(),
-            current_key_version: dto.current_key_version,
-            joined_at_version_by_did,
-            pending_ops,
-            updated_at,
-        };
-        state
-            .validate()
-            .map_err(|e| MLSError::invalid_input(format!("circleOwnerState: {e}")))?;
-        Ok(state)
-    }
-
-    pub(crate) async fn get_circle_owner_state_impl(
-        &self,
-        circle_id: &str,
-    ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let found = session
-            .get_circle_owner_state(circle_id)
-            .await
-            .map_err(wasm_archive_error)?;
-        found
-            .map(|(state, cid)| Self::circle_owner_state_to_dto(state, cid))
-            .transpose()
-    }
-
-    pub(crate) async fn put_circle_owner_state_impl(
-        &self,
-        state: CircleOwnerStateDto,
-        swap_record_cid: Option<String>,
-    ) -> Result<String, MLSError> {
-        let now = datetime_from_ms(now_ms().max(0) as u64);
-        let parsed = Self::circle_owner_state_from_dto(&state, &now)?;
-        let expected_cid = swap_record_cid.or_else(|| state.record_cid.clone());
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        session
-            .put_circle_owner_state(&parsed, expected_cid.as_deref())
-            .await
-            .map_err(wasm_archive_error)
-    }
-
-    pub(crate) async fn merge_circle_owner_state_impl(
-        &self,
-        update: CircleOwnerStateDto,
-    ) -> Result<CircleOwnerStateDto, MLSError> {
-        let now = datetime_from_ms(now_ms().max(0) as u64);
-        let parsed = Self::circle_owner_state_from_dto(&update, &now)?;
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let (merged, cid) = session
-            .merge_circle_owner_state(&parsed)
-            .await
-            .map_err(wasm_archive_error)?;
-        Self::circle_owner_state_to_dto(merged, Some(cid))
-    }
-
-    pub(crate) async fn clear_circle_acl_tombstone_impl(
-        &self,
-        circle_id: &str,
-        member_did: &str,
-    ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let cleared = session
-            .clear_circle_acl_tombstone(circle_id, member_did)
-            .await
-            .map_err(wasm_archive_error)?;
-        cleared
-            .map(|(state, cid)| {
-                Self::circle_owner_state_to_dto(state, (!cid.is_empty()).then_some(cid))
-            })
-            .transpose()
-    }
-
-    pub(crate) async fn list_circle_owner_states_impl(
-        &self,
-    ) -> Result<Vec<CircleOwnerStateDto>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let list = session
-            .list_circle_owner_states()
-            .await
-            .map_err(wasm_archive_error)?;
-        list.into_iter()
-            .map(|state| Self::circle_owner_state_to_dto(state, None))
-            .collect()
     }
 
     /// Persist an admin `inviteSecret` record in `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`, `Spec §5.3`).

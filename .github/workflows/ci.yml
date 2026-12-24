@@ -5,6 +5,7 @@ name: CI
 #   2. Formatting and wasm32 Clippy lints.
 #   3. Native unit tests and sealed sibling provenance checks (using Git fallback
 #      when .jj is absent).
+#   4. Browser tests in headless Firefox.
 # Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
 # advisories tracked in `ae7480c7` are remediated.
 
@@ -95,32 +96,8 @@ jobs:
         run: |
           set -euo pipefail
           AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-            cargo clippy --target wasm32-unknown-unknown --lib --test provenance -- -D warnings
-
-      - name: Type-check the browser tests
-        working-directory: catbird-mls-web
-        # CI does not run these, so this is what notices when they stop compiling.
-        # leaf_recovery is left out until its own fix lands; then use --all-targets.
-        run: |
-          set -euo pipefail
-          AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-            cargo check --locked --target wasm32-unknown-unknown --features legacy-orchestrator \
-            --test browser_key_package_profile \
-            --test browser_transport \
-            --test c33_custody \
-            --test opfs_storage \
-            --test opfs_torn_sector_recovery \
-            --test opfs_worker_terminate \
-            --test perf_chat_hotpaths \
-            --test provenance \
-            --test provider \
-            --test recovery_generation \
-            --test request_custody \
-            --test send_order \
-            --test space_uri_rewrite \
-            --test wasm_client_enrollment \
-            --test wave2_wasm_exports \
-            --test web_archive
+            cargo clippy --locked --target wasm32-unknown-unknown --all-targets \
+            --features legacy-orchestrator -- -D warnings
 
       - name: Run native unit tests
         working-directory: catbird-mls-web
@@ -129,3 +106,88 @@ jobs:
       - name: Verify sealed sibling provenance
         working-directory: catbird-mls-web
         run: cargo test --test provenance
+
+  browser:
+    name: Browser tests (headless Firefox)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Must equal the `wasm-bindgen` version in Cargo.lock; the step below fails on a mismatch.
+      WASM_BINDGEN_VERSION: '0.2.130'
+      WASM_BINDGEN_SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+      # Each unoptimized test binary is about 500 MB with debug info.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      # Same sibling pins as `verify`.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: c1ad4fdecb96a7b7cc807538eb76a5f0504c6b24
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: 619743d72809d85a1a95cb99f984430582d9da20
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add llvm-tools
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls-web
+          shared-key: ci-browser
+
+      - name: Install the wasm-bindgen test runner
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          locked="$(grep -A1 -x 'name = "wasm-bindgen"' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
+          if [[ "$locked" != "$WASM_BINDGEN_VERSION" ]]; then
+            echo "Cargo.lock has wasm-bindgen $locked; update WASM_BINDGEN_VERSION and WASM_BINDGEN_SHA256" >&2
+            exit 1
+          fi
+          name="wasm-bindgen-$WASM_BINDGEN_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/wasm-bindgen.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/$name.tar.gz"
+          echo "$WASM_BINDGEN_SHA256  $RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP"
+          echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER_TEMP/$name/wasm-bindgen-test-runner" >> "$GITHUB_ENV"
+          echo "GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
+
+      - name: Run browser tests
+        working-directory: catbird-mls-web
+        run: ./test-wasm.sh --tests --no-fail-fast

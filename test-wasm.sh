@@ -3,6 +3,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# With CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER naming a `wasm-bindgen-test-runner` of the
+# locked wasm-bindgen version (and GECKODRIVER set), Cargo runs the tests directly, as CI does.
+# That also takes Cargo's filters. A panic poisons the later tests of its page, so rerun the
+# first failure alone:
+#   ./test-wasm.sh --test leaf_recovery -- --exact the_test_name
+if [[ -n "${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER:-}" ]]; then
+    run=(cargo test --locked --target wasm32-unknown-unknown)
+else
+    run=(wasm-pack test --headless --firefox)
+fi
+
 echo "Running browser WASM tests..."
 # One page load runs a whole test binary; OPFS-backed multi-client fixtures outlast the
 # runner's 20 s default.
@@ -17,5 +28,5 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
     NO_PROXY="127.0.0.1,localhost,::1" \
     no_proxy="127.0.0.1,localhost,::1" \
     AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-    WASM_BINDGEN_TEST_TIMEOUT="${WASM_BINDGEN_TEST_TIMEOUT:-120}" \
-    wasm-pack test --headless --firefox "$@"
+    WASM_BINDGEN_TEST_TIMEOUT="${WASM_BINDGEN_TEST_TIMEOUT:-900}" \
+    "${run[@]}" "$@"

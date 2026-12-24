@@ -116,6 +116,15 @@ function sequence(cid, signedRequest) {
       provenance: d.provenance, expiresAt: '2099-01-01T00:00:00.000Z'});
   return entry;
 }
+// mls-ds holds `deviceId` as `did`'s active, verified device: its first device, or one a sibling
+// approved.
+function holdDevice(did, deviceId, keyId, signaturePublicKey) {
+  const view = {deviceId, keyId, signaturePublicKey, authGeneration: 1, status: 'active',
+    verificationTier: 'verified', availablePackageCount: 2, reservedPackageCount: 0,
+    createdAt: '2026-11-07T00:00:00.000Z', updatedAt: '2026-11-07T00:00:00.000Z'};
+  ds.deviceViews[deviceId] = {did, view};
+  return view;
+}
 function handlePost(nsid, text) {
   const request = JSON.parse(text);
   const signedRequest = request.signedRequest;
@@ -132,9 +141,7 @@ function handlePost(nsid, text) {
     case 'blue.catbird.chat.enrollDevice':
       ds.devices[b.deviceId] = b.actorDid;
       ds.kps[b.deviceId] = b.keyPackages.slice();
-      return [200, {device: {deviceId: b.deviceId, keyId: b.keyId, signaturePublicKey: b.signaturePublicKey,
-        authGeneration: 1, status: 'active', availablePackageCount: 2, reservedPackageCount: 0,
-        createdAt: '2026-11-07T00:00:00.000Z', updatedAt: '2026-11-07T00:00:00.000Z'}}];
+      return [200, {device: holdDevice(b.actorDid, b.deviceId, b.keyId, b.signaturePublicKey)}];
     case 'blue.catbird.chat.publishDirectRequestKeys': return [200, {revision: b.revision, enabled: true}];
     case 'blue.catbird.chat.replenishKeyPackages':
       (ds.kps[b.actorDeviceId] ||= []).push(...b.keyPackages);
@@ -206,6 +213,10 @@ function handleGet(nsid, params) {
       return [200, {records: Object.entries(ds.records).filter(([uri]) => uri.startsWith(prefix))
         .map(([uri, value]) => ({uri, cid: pdsRepo('cid', JSON.stringify(value), '', '', ''), value}))}];
     }
+    // Every device mls-ds holds for the reading device's own account.
+    case 'blue.catbird.chat.getOwnDevices':
+      return [200, {items: Object.values(ds.deviceViews).filter(({did}) => did === ds.devices[device])
+        .map(({view}) => ({device: view})), hasMore: false, snapshotExpiresAt: '2099-01-01T00:00:00.000Z'}];
     case 'blue.catbird.chat.getConversations':
       return [200, {items: Object.keys(ds.convos).filter((id) => ds.convos[id].participants
         .some((p) => p.userDid === ds.devices[device])).map((id) => ({state: stateView(id)})), hasMore: false}];
@@ -230,7 +241,7 @@ export function installDs(receipt, repoOp, didDoc) {
   originalFetch = globalThis.fetch;
   receiptFor = receipt;
   pdsRepo = repoOp;
-  ds = {records: {}, devices: {}, kps: {}, seq: {}, entries: {}, convos: {}, recoveries: {}, welcomes: {},
+  ds = {records: {}, devices: {}, deviceViews: {}, kps: {}, seq: {}, entries: {}, convos: {}, recoveries: {}, welcomes: {},
     inbox: {}, until: {}, reads: {}, acked: {}, welcomeAcks: [], transitions: [], requests: [],
     creates: {}, createCalls: [], loseCreate: 0};
   globalThis.fetch = async (request) => {
@@ -301,6 +312,9 @@ export function serveRecoveries(cid, device, items) {
   ds.inbox[device] = JSON.parse(items);
 }
 export function recoveriesJson(cid) { return JSON.stringify(ds.recoveries[cid] || []); }
+export function registerDevice(did, device, keyId, publicKey) {
+  holdDevice(did, device, keyId, {$bytes: publicKey});
+}
 // The oldest of `device`'s enrolled KeyPackages, no longer reservable by mls-ds.
 export function takeKeyPackage(device) { return JSON.stringify(ds.kps[device].shift()); }
 export function addKeyPackages(device, items) { (ds.kps[device] ||= []).push(...JSON.parse(items)); }
@@ -345,6 +359,7 @@ extern "C" {
     fn recoveriesJson(cid: &str) -> String;
     fn takeKeyPackage(device: &str) -> String;
     fn addKeyPackages(device: &str, items: &str);
+    fn registerDevice(did: &str, device: &str, key_id: &str, public_key: &str);
     fn readableUntil(device: &str, seq: u32);
     fn readableAgain(device: &str);
     fn entryReads(cid: &str, device: &str) -> u32;
@@ -924,13 +939,15 @@ type Snapshot = (
     u32,
 );
 
-/// A device outside any client: its key registered on its account's PDS, the private keys of its
-/// KeyPackages and groups in its own `provider`.
+/// A device outside any client: its key registered on its account's PDS and with mls-ds, the
+/// private keys of its KeyPackages and groups in its own `provider`, and the admission proof its
+/// `add` requests carry once a sibling approved it.
 struct Device {
     did: String,
     id: &'static str,
     signer: SignatureKeyPair,
     provider: Provider,
+    admission_proof: Option<Value>,
 }
 
 impl Device {
@@ -942,12 +959,30 @@ impl Device {
             std::str::from_utf8(&record).unwrap(),
         );
         assert_eq!(status, 200);
+        registerDevice(
+            did,
+            id,
+            &derive_key_id(signer.public()),
+            &STANDARD.encode(signer.public()),
+        );
         Self {
             did: did.into(),
             id,
             signer,
             provider: Provider::new().unwrap(),
+            admission_proof: None,
         }
+    }
+
+    /// `sibling`, an enrolled client of the same account, approves this device: its signed
+    /// `siblingLeafApproval` is the admission proof of this device's later `add` requests.
+    fn approved_by(&mut self, sibling: &Member) {
+        assert_eq!(sibling.did, self.did);
+        let proof = sibling
+            .client
+            .sign_sibling_leaf_approval(self.id.into(), self.signer.public(), 1)
+            .expect("sibling approval");
+        self.admission_proof = Some(serde_json::from_str(&proof).unwrap());
     }
 
     fn leaf(&self) -> String {
@@ -987,7 +1022,7 @@ impl Device {
 
     /// This device's signed `requestLeafRecovery` body of `kind` in `cid`, bound to `prior`.
     fn request_body(&self, cid: &str, prior: &Value, kind: &str, request_id: &str) -> Value {
-        chat_wire::leaf_recovery_request_body(
+        chat_wire::leaf_recovery_request_body_with_admission_proof(
             request_id,
             &self.did,
             self.id,
@@ -996,6 +1031,7 @@ impl Device {
             &canonical(prior, cid),
             kind,
             &chat_wire::now_rfc3339_millis(),
+            self.admission_proof.as_ref().filter(|_| kind == "add"),
         )
         .unwrap()
     }
@@ -1414,8 +1450,8 @@ async fn group_creation_lost_response_replays_after_reopen() {
 /// A delivery service cannot make a member add a device. Alice creates a group whose only leaf
 /// is hers (Bob, invited, never accepts). mls-ds lists, one at a time, in her conversation state
 /// and her own recovery inbox alike: her second device's add request without its signature; a
-/// stranger's validly signed add; that device's request signed at another coordinate. None is
-/// work. Then the genuine signed request with a signature that no longer verifies, or presented
+/// stranger's validly signed add; that device's signed add without the approval of a sibling
+/// holding a leaf; its request signed at another coordinate. None is work. Then the genuine signed request with a signature that no longer verifies, or presented
 /// under another request ID, kind, device, key ID, auth generation or coordinate, or reserving
 /// another device's KeyPackage: each fails Alice's sync of that conversation. After every one
 /// Alice has submitted nothing and her leaves, epoch, coordinates, roster, cursor and
@@ -1441,7 +1477,9 @@ async fn malicious_ds_signed_recovery_views_never_add_a_device() {
         .sync()
         .await
         .expect("baseline sync retires genesis ack before rogue recovery views");
-    let alice2 = Device::new(&alice.did, ALICE2_DEVICE);
+    let mut alice2 = Device::new(&alice.did, ALICE2_DEVICE);
+    let unapproved_body = alice2.request_body(cid, &state(cid)["coordinates"], "add", &new_id());
+    alice2.approved_by(&alice);
     let stranger = Device::new(&carol, CAROL_DEVICE);
     let genuine = alice2.request_recovery(cid, "add");
     assert_eq!(genuine["status"], "open", "{genuine}");
@@ -1469,6 +1507,11 @@ async fn malicious_ds_signed_recovery_views_never_add_a_device() {
         alice2.request_body(cid, &other_coordinate, "add", request_id),
         &alice2.signer,
     );
+    let unapproved = signed(
+        CanonicalOperation::RequestLeafRecovery,
+        unapproved_body,
+        &alice2.signer,
+    );
     for (case, view) in [
         (
             "an unsigned request",
@@ -1477,6 +1520,10 @@ async fn malicious_ds_signed_recovery_views_never_add_a_device() {
             }),
         ),
         ("a stranger's signed add", strangers),
+        (
+            "her own device's signed add without a sibling's approval",
+            edited(&|view| view["signedRequest"] = unapproved.clone()),
+        ),
         (
             "a request signed at another coordinate",
             edited(&|view| view["signedRequest"] = elsewhere.clone()),
@@ -1644,7 +1691,8 @@ async fn existing_members_new_device_is_added_from_its_signed_request() {
         .unwrap();
     })
     .await;
-    let bob2 = Device::new(&bob.did, BOB2_DEVICE);
+    let mut bob2 = Device::new(&bob.did, BOB2_DEVICE);
+    bob2.approved_by(&bob);
     let request = bob2.request_recovery(cid, "add");
     assert_eq!(request["status"], "open", "{request}");
     let earlier = fulfillments(ALICE_DEVICE).len();
@@ -1773,6 +1821,7 @@ async fn signed_replace_readds_the_exact_leaf() {
     let cid = "00000000-0000-4000-8000-00000000f003";
     let (mut alice, mut bob) = group_with(&did("replacealice"), &did("replacebob"), cid).await;
     let mut bob2 = Device::new(&bob.did, BOB2_DEVICE);
+    bob2.approved_by(&bob);
     bob2.request_recovery(cid, "add");
     alice.sync().await.expect("alice adds bob's second device");
     bob.sync().await.expect("bob applies the add");
@@ -2369,7 +2418,7 @@ async fn reset_retired_device_requests_and_rejoins_from_its_verified_welcome() {
         panic!("expected an application message");
     };
     let envelope: PrivateMessagePlaintextEnvelope =
-        serde_json::from_slice(&plaintext.into_bytes()).unwrap();
+        PrivateMessagePlaintextEnvelope::from_padded_bytes(&plaintext.into_bytes()).unwrap();
     assert!(
         String::from_utf8(envelope.canonical_payload_bytes)
             .unwrap()

@@ -74,6 +74,14 @@ const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
 const MAILBOX_KEYS_RELAY: &str = "blue.catbird.partridge.getMailboxKeysRecord";
 const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str = "labyrinth_pending_device_activation_refresh";
 const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
+/// Removals that were started but whose backup key change is not known to be done, as device ID
+/// to hex chat public key.
+const UNFINISHED_DEVICE_REMOVALS: &str = "web.unfinished_device_removals";
+/// `(consecutive failures, time of the last pass)` of the background archive upkeep.
+const ARCHIVE_UPKEEP_STATE: &str = "archive_upkeep";
+const ARCHIVE_UPKEEP_INTERVAL_MS: i64 = 10 * 60 * 1000;
+const ARCHIVE_UPKEEP_BACKOFF_BASE_MS: i64 = 30 * 1000;
+const ARCHIVE_UPKEEP_BACKOFF_MAX_MS: i64 = 5 * 60 * 1000;
 /// `Number.MAX_SAFE_INTEGER`. Exports return integers as JavaScript numbers, and serialization
 /// fails above this.
 const MAX_JS_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -1834,6 +1842,7 @@ impl WasmMlsClient {
     }
 
     pub(crate) async fn create_recovery_code_live_impl(&self) -> Result<String, MLSError> {
+        let _recovery = self.recovery_changes.lock().await;
         self.ensure_recovery_share_home_service_pin().await?;
         let mut session = self
             .wasm_archive_deps()?
@@ -1841,6 +1850,10 @@ impl WasmMlsClient {
             .await
             .map_err(wasm_archive_error)?;
         self.set_recovery_needs_attention(true)?;
+        // Finishing the removal after this would replace the code returned here.
+        if !self.unfinished_device_removals()?.is_empty() {
+            self.finish_pending_removals(&mut session).await?;
+        }
         let code = session
             .create_recovery_code()
             .await
@@ -1882,12 +1895,15 @@ impl WasmMlsClient {
             ));
         }
         let prf_zeroizing = Zeroizing::new(prf_output_32.to_vec());
+        let _recovery = self.recovery_changes.lock().await;
         self.ensure_recovery_share_home_service_pin().await?;
         let mut session = self
             .wasm_archive_deps()?
             .enable()
             .await
             .map_err(wasm_archive_error)?;
+        // Finishing the removal after this would replace the passkey registered here.
+        self.finish_pending_removals(&mut session).await?;
         session
             .create_passkey_recovery_with_rp_id(&prf_zeroizing, credential_id, rp_id)
             .await
@@ -3690,6 +3706,309 @@ impl WasmMlsClient {
         Ok(out)
     }
 
+    fn unfinished_device_removals(&self) -> Result<BTreeMap<String, String>, MLSError> {
+        self.require_db_mls()?
+            .backend()
+            .get_account_meta(UNFINISHED_DEVICE_REMOVALS)?
+            .map(|raw| serde_json::from_str(&raw).map_err(|e| MLSError::Internal(e.to_string())))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Whether `epoch` is the backup epoch this device last verified as its own, attested by a
+    /// device whose removal is saved but unfinished. Its revocation is public, so the epoch no
+    /// longer passes as a peer's would, but it stays this account's epoch until the key change:
+    /// the native client archives under it too. Peers' epochs never get this exception.
+    fn is_own_epoch_awaiting_removal(&self, epoch: &EpochPublic) -> Result<bool, MLSError> {
+        let attester = hex::encode(epoch.attestation.transport_public_key);
+        if !self
+            .unfinished_device_removals()?
+            .values()
+            .any(|key| *key == attester)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .require_db_mls()?
+            .backend()
+            .get_account_meta(&chat_wire::partridge_epoch_anchor_key(&self.account_did))?
+            .and_then(|raw| chat_wire::decode_partridge_epoch_anchor(&raw))
+            .is_some_and(|(seq, head)| seq == epoch.seq && head == epoch.head))
+    }
+
+    /// Record the epoch a removal starts from, so archiving can go on under it if the key change
+    /// fails (`is_own_epoch_awaiting_removal`).
+    async fn record_epoch_before_removal(&self, session: &LabyrinthSession) {
+        if let Err(error) = self.save_wasm_archive_status(session, false, false).await {
+            tracing::warn!(%error, "could not record the backup epoch before a device removal");
+        }
+    }
+
+    fn update_unfinished_device_removals(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<(), MLSError> {
+        self.require_db_mls()?.write_tx(|tx| {
+            let mut removals: BTreeMap<String, String> = tx
+                .get_account_meta(UNFINISHED_DEVICE_REMOVALS)?
+                .map(|raw| {
+                    serde_json::from_str(&raw).map_err(|e| MLSError::Internal(e.to_string()))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            edit(&mut removals);
+            if removals.is_empty() {
+                return tx.delete_account_meta(UNFINISHED_DEVICE_REMOVALS);
+            }
+            tx.put_account_meta(
+                UNFINISHED_DEVICE_REMOVALS,
+                &serde_json::to_string(&removals).map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms(),
+            )
+        })
+    }
+
+    /// Finish device removals whose backup key change was interrupted or never started. The
+    /// caller holds `recovery_changes`. A replacement code is not shown here, so the reminder to
+    /// create one stays set; it is written before the key change so that no crash can lose it.
+    async fn finish_pending_removals(
+        &self,
+        session: &mut LabyrinthSession,
+    ) -> Result<(), MLSError> {
+        let unfinished = self.unfinished_device_removals()?;
+        if unfinished.is_empty() && !session.has_pending_removals() {
+            return Ok(());
+        }
+        self.ensure_recovery_share_home_service_pin().await?;
+        self.record_epoch_before_removal(session).await;
+        let (prior_needs_attention, _) = self.begin_recovery_generation()?;
+        let mut reports: Vec<_> = session
+            .finish_pending_removals()
+            .await
+            .map_err(wasm_archive_error)?
+            .into_iter()
+            .collect();
+        for key in unfinished.values() {
+            let key = hex::decode(key)
+                .ok()
+                .and_then(|key| <[u8; 32]>::try_from(key).ok())
+                .ok_or_else(|| MLSError::Internal("unfinished device removal key".into()))?;
+            // Returns nothing for a device that is already out.
+            reports.extend(
+                session
+                    .revoke_chat_device(key)
+                    .await
+                    .map_err(wasm_archive_error)?,
+            );
+        }
+        let code_replaced = reports
+            .iter()
+            .any(|report| report.rekeyed_recovery_code.is_some());
+        let passkeys_replaced = reports
+            .iter()
+            .any(|report| !report.rekeyed_passkeys.is_empty());
+        self.save_wasm_archive_status(session, code_replaced, false)
+            .await?;
+        self.update_unfinished_device_removals(|removals| {
+            removals.retain(|device, _| !unfinished.contains_key(device));
+        })?;
+        let exclusions: Vec<_> = reports
+            .into_iter()
+            .flat_map(|report| report.exclusions)
+            .map(|excluded| LabyrinthRotationExclusion {
+                device_key_hex: excluded.device_key.map(hex::encode),
+                reason: excluded.reason,
+                recovery_method: excluded
+                    .recovery_method
+                    .map(|method| method.as_str().to_owned()),
+            })
+            .collect();
+        self.require_db_mls()?.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            status.recovery_needs_attention = prior_needs_attention || code_replaced;
+            status.has_passkey_prf &= !passkeys_replaced;
+            if !exclusions.is_empty() {
+                status.rotation_exclusions = exclusions;
+            }
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms(),
+            )
+        })
+    }
+
+    /// Whether the background upkeep may open the archive now: 30 s after a first failure,
+    /// doubling to at most 5 min, and 10 min after a success unless a removal is waiting.
+    /// Anything unreadable, and a time ahead of the clock, counts as due.
+    fn archive_upkeep_due(&self, removal_waiting: bool) -> Result<bool, MLSError> {
+        let last = self
+            .require_db_mls()?
+            .backend()
+            .get_labyrinth_state(ARCHIVE_UPKEEP_STATE)?
+            .and_then(|raw| serde_json::from_slice::<(u32, i64)>(&raw).ok());
+        let Some((failures, at_ms)) = last else {
+            return Ok(true);
+        };
+        let wait_ms = match failures {
+            0 if removal_waiting => 0,
+            0 => ARCHIVE_UPKEEP_INTERVAL_MS,
+            _ => ARCHIVE_UPKEEP_BACKOFF_BASE_MS
+                .saturating_mul(1_i64 << (failures - 1).min(16))
+                .min(ARCHIVE_UPKEEP_BACKOFF_MAX_MS),
+        };
+        Ok(!(0..wait_ms).contains(&now_ms().saturating_sub(at_ms)))
+    }
+
+    fn record_archive_upkeep(&self, succeeded: bool) {
+        let recorded = self.require_db_mls().and_then(|db| {
+            db.write_tx(|tx| {
+                let failures = match succeeded {
+                    true => 0,
+                    false => tx
+                        .get_labyrinth_state(ARCHIVE_UPKEEP_STATE)?
+                        .and_then(|raw| serde_json::from_slice::<(u32, i64)>(&raw).ok())
+                        .map_or(0, |(failures, _)| failures)
+                        .saturating_add(1),
+                };
+                let ts = now_ms();
+                tx.put_labyrinth_state(
+                    ARCHIVE_UPKEEP_STATE,
+                    &serde_json::to_vec(&(failures, ts))
+                        .map_err(|e| MLSError::Internal(e.to_string()))?,
+                    ts,
+                )
+            })
+        });
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "could not record the archive upkeep outcome");
+        }
+    }
+
+    /// Background upkeep of an established archive: finish an interrupted device removal and
+    /// delete recovery shares that outlived one. The caller holds `archive_flush`. Fails only
+    /// when a removal is still unfinished.
+    async fn run_archive_upkeep(&self) -> Result<(), MLSError> {
+        if self.live_session().is_none() {
+            return Ok(());
+        }
+        let removal_waiting = !self.unfinished_device_removals()?.is_empty();
+        let status = self
+            .require_db_mls()?
+            .backend()
+            .get_labyrinth_state("status_json")?
+            .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok());
+        if !status.is_some_and(|status| {
+            status.backup_enabled && (status.archive_established || removal_waiting)
+        }) || !self.archive_upkeep_due(removal_waiting)?
+            || self.is_device_pending_approval_impl()?
+        {
+            return Ok(());
+        }
+        // A recovery action in progress finishes the removal itself and shows its code.
+        let Some(_recovery) = self.recovery_changes.try_lock() else {
+            return Ok(());
+        };
+        let deps = self.wasm_archive_deps()?;
+        let opened = if removal_waiting {
+            deps.enable().await.map(Some)
+        } else {
+            deps.open().await
+        };
+        let result = match opened {
+            Ok(Some(mut session)) => {
+                let finished = self.finish_pending_removals(&mut session).await;
+                if let Err(error) = session.finish_revoked_recovery_deletions().await {
+                    tracing::warn!(%error, "could not delete a replaced recovery share");
+                }
+                finished
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.record_archive_upkeep(false);
+                if removal_waiting {
+                    return Err(wasm_archive_error(error));
+                }
+                tracing::warn!(%error, "could not open the archive for upkeep");
+                return Ok(());
+            }
+        };
+        self.record_archive_upkeep(result.is_ok());
+        result
+    }
+
+    /// Sync has nothing to upload, so no flush will run the upkeep.
+    pub(crate) async fn run_archive_upkeep_on_sync(&self) -> Result<(), MLSError> {
+        let _guard = self.archive_flush.lock().await;
+        self.run_archive_upkeep().await
+    }
+
+    /// Publish the PDS record that makes peers stop trusting `target_device_id`. A record that
+    /// already exists counts only if it is a valid revocation signed by one of `own_devices`.
+    async fn publish_pds_device_revocation(
+        &self,
+        session_token: &str,
+        own_device_id: &str,
+        target_device_id: &str,
+        own_devices: &Value,
+        signer: &SignatureKeyPair,
+    ) -> Result<(), MLSError> {
+        let body = chat_wire::build_pds_device_revocation_create_record_body_at(
+            &self.account_did,
+            own_device_id,
+            target_device_id,
+            &chat_wire::now_rfc3339_millis(),
+            signer,
+            Some("revoked_by_sibling"),
+        )?;
+        let (status, _) = self
+            .pds_post_json(session_token, "/xrpc/com.atproto.repo.createRecord", body)
+            .await?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        // A PDS answers a duplicate `createRecord` with 400, 409 or 500.
+        if matches!(status, 400 | 409 | 500) {
+            let path = format!(
+                "/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey={}",
+                chat_wire::urlencode_form_component(&self.account_did),
+                "blue.catbird.chat.deviceRevocation",
+                chat_wire::urlencode_form_component(target_device_id),
+            );
+            let (get_status, _, bytes) = self.pds_get(session_token, &path).await?;
+            if get_status == 200 {
+                let existing: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| MLSError::Internal(e.to_string()))?;
+                let mut enrolled: BTreeMap<String, Vec<u8>> =
+                    Self::extract_own_device_views(own_devices)
+                        .into_iter()
+                        .filter_map(|device| {
+                            Some((
+                                device["deviceId"].as_str()?.to_owned(),
+                                Self::decode_device_pubkey_field(&device["signaturePublicKey"]),
+                            ))
+                        })
+                        .filter(|(_, key)| key.len() == 32)
+                        .collect();
+                enrolled.insert(own_device_id.to_owned(), signer.public().to_vec());
+                return chat_wire::verify_pds_device_revocation_record(
+                    &self.account_did,
+                    target_device_id,
+                    &existing["value"],
+                    &enrolled,
+                )
+                .map(|_| ());
+            }
+        }
+        Err(MLSError::Internal(format!(
+            "createRecord blue.catbird.chat.deviceRevocation HTTP {status}"
+        )))
+    }
+
     pub(crate) async fn revoke_device_impl(
         &self,
         target_device_id: &str,
@@ -3716,18 +4035,30 @@ impl WasmMlsClient {
                 &actor_signer,
             )
             .await?;
-        let target_entry = Self::extract_own_device_views(&own_devices)
-            .into_iter()
-            .find(|d| d["deviceId"].as_str() == Some(target_trimmed))
-            .ok_or_else(|| {
-                MLSError::invalid_input("target_device_id not found in getOwnDevices")
-            })?;
-        let target_auth_gen = target_entry["authGeneration"].as_i64().unwrap_or(1).max(1);
-        let target_pubkey_opt: Option<[u8; 32]> = <[u8; 32]>::try_from(
-            Self::decode_device_pubkey_field(&target_entry["signaturePublicKey"]).as_slice(),
-        )
-        .ok();
-        let already_revoked = target_entry["status"].as_str() == Some("revoked");
+        // Held to the end: a background flush must not finish this removal and swallow the
+        // replacement code that belongs in the report.
+        let _recovery = self.recovery_changes.lock().await;
+        let (target_auth_gen, target_pubkey, already_revoked) =
+            match Self::extract_own_device_views(&own_devices)
+                .into_iter()
+                .find(|d| d["deviceId"].as_str() == Some(target_trimmed))
+            {
+                Some(entry) => (
+                    entry["authGeneration"].as_i64().unwrap_or(1).max(1),
+                    Self::decode_device_pubkey_field(&entry["signaturePublicKey"]),
+                    entry["status"].as_str() == Some("revoked"),
+                ),
+                // An earlier attempt revoked the device but did not finish.
+                None => self
+                    .unfinished_device_removals()?
+                    .get(target_trimmed)
+                    .and_then(|key| hex::decode(key).ok())
+                    .map(|key| (1, key, true))
+                    .ok_or_else(|| {
+                        MLSError::invalid_input("target_device_id not found in getOwnDevices")
+                    })?,
+            };
+        let target_pubkey_opt = <[u8; 32]>::try_from(target_pubkey.as_slice()).ok();
         let (prior_needs_attention, recovery_generation) = if target_pubkey_opt.is_some() {
             // No server or live-group mutation may start until v3 removal can reach the
             // independently proven home service and the replacement-code reminder is durable.
@@ -3769,10 +4100,35 @@ impl WasmMlsClient {
                 .await?;
         }
         let ds_revoked = true;
+        // Saved before anything else can fail, so the background upkeep can finish it.
+        if let Some(key) = target_pubkey_opt {
+            self.update_unfinished_device_removals(|removals| {
+                removals.insert(target_trimmed.to_owned(), hex::encode(key));
+            })?;
+        }
         let groups_updated = self
             .remove_specific_device_from_active_groups_impl(target_trimmed)
             .await
             .unwrap_or(0);
+
+        // Before the backup key change: that can fail partway, and peers must stop trusting the
+        // removed device either way.
+        let pds_record_deleted = match self
+            .publish_pds_device_revocation(
+                &session_token,
+                &own_device_id,
+                target_trimmed,
+                &own_devices,
+                &actor_signer,
+            )
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not publish the device revocation record");
+                false
+            }
+        };
 
         let mut labyrinth_rotated = false;
         let mut new_epoch_seq = None;
@@ -3781,26 +4137,38 @@ impl WasmMlsClient {
         let mut collected_exclusions = Vec::new();
 
         if let Some(chat_pubkey) = target_pubkey_opt {
-            let mut session = self
-                .wasm_archive_deps()?
-                .enable()
-                .await
-                .map_err(wasm_archive_error)?;
-            let reports = session
-                .revoke_chat_device(chat_pubkey)
-                .await
-                .map_err(wasm_archive_error)?;
-            if let Err(error) = self
-                .save_wasm_archive_status(
-                    &session,
-                    reports
-                        .iter()
-                        .any(|report| report.rekeyed_recovery_code.is_some()),
-                    false,
-                )
-                .await
-            {
-                tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
+            let reports = async {
+                let mut session = self
+                    .wasm_archive_deps()?
+                    .enable()
+                    .await
+                    .map_err(wasm_archive_error)?;
+                self.record_epoch_before_removal(&session).await;
+                let reports = session
+                    .revoke_chat_device(chat_pubkey)
+                    .await
+                    .map_err(wasm_archive_error)?;
+                if let Err(error) = self
+                    .save_wasm_archive_status(
+                        &session,
+                        reports
+                            .iter()
+                            .any(|report| report.rekeyed_recovery_code.is_some()),
+                        false,
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
+                }
+                Ok::<_, MLSError>(reports)
+            }
+            .await
+            // Start the retry schedule for the background upkeep.
+            .inspect_err(|_| self.record_archive_upkeep(false))?;
+            if let Err(error) = self.update_unfinished_device_removals(|removals| {
+                removals.remove(target_trimmed);
+            }) {
+                tracing::warn!(%error, "finished device removal stays queued for a harmless recheck");
             }
             for report in reports {
                 labyrinth_rotated = true;
@@ -3823,24 +4191,6 @@ impl WasmMlsClient {
                             .map(|method| method.as_str().to_owned()),
                     }
                 }));
-            }
-        }
-
-        let mut pds_record_deleted = false;
-        let created_at = chat_wire::now_rfc3339_millis();
-        if let Ok(bytes) = chat_wire::build_pds_device_revocation_create_record_body_at(
-            &self.account_did,
-            &own_device_id,
-            target_trimmed,
-            &created_at,
-            &actor_signer,
-            Some("revoked_by_sibling"),
-        ) {
-            if let Ok((st, _)) = self
-                .pds_post_json(&session_token, "/xrpc/com.atproto.repo.createRecord", bytes)
-                .await
-            {
-                pds_record_deleted = (200..300).contains(&st) || matches!(st, 400 | 409);
             }
         }
 
@@ -3915,6 +4265,7 @@ impl WasmMlsClient {
             .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
         let prior_status: LabyrinthBackupStatus =
             serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+        let _recovery = self.recovery_changes.lock().await;
         self.ensure_recovery_share_home_service_pin().await?;
         let (prior_needs_attention, recovery_generation) = self.begin_recovery_generation()?;
 
@@ -3926,7 +4277,9 @@ impl WasmMlsClient {
         let report = session
             .revoke_device(target)
             .await
-            .map_err(wasm_archive_error)?;
+            .map_err(wasm_archive_error)
+            // The session saved the removal as pending; start its retry schedule.
+            .inspect_err(|_| self.record_archive_upkeep(false))?;
         if let Err(error) = self
             .save_wasm_archive_status(&session, report.rekeyed_recovery_code.is_some(), false)
             .await
@@ -4406,11 +4759,16 @@ impl WasmMlsClient {
                 }
             }
         }
+        // Finish an interrupted removal before writing more, but never hold the archive up for it.
+        let mut first_error = self.run_archive_upkeep().await.err();
+        if let Some(error) = &first_error {
+            tracing::warn!(%error, "could not finish an interrupted device removal");
+        }
         // Page `labyrinth_queue` per conversation (`LIMIT 100` in `seq ASC` order) instead of
         // loading `usize::MAX` rows into WASM memory at once (`acf_a07ca74f`, `acf_bb2c3500`).
         let queued_convos = db.backend().list_labyrinth_queue_conversations()?;
         if queued_convos.is_empty() {
-            return Ok(0);
+            return first_error.map_or(Ok(0), Err);
         }
         let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
         let public: [u8; 32] = keys
@@ -4441,7 +4799,6 @@ impl WasmMlsClient {
         );
 
         let page_limit = crate::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT;
-        let mut first_error = None;
         let mut groups: BTreeMap<_, Vec<(String, QueuedLabyrinthArchivePayload)>> = BTreeMap::new();
         let mut selected: Vec<(String, QueuedLabyrinthArchivePayload)> = Vec::new();
         for cid in queued_convos {
@@ -4631,6 +4988,7 @@ impl WasmMlsClient {
             if !devices
                 .iter()
                 .any(|(_, key)| *key == epoch.attestation.transport_public_key)
+                && !(*did == self.account_did && self.is_own_epoch_awaiting_removal(&epoch)?)
             {
                 return Err(MLSError::Cryptography(format!(
                     "[CB-18] epoch of {did} is not attested by one of its chat devices"
@@ -4952,6 +5310,7 @@ impl WasmMlsClient {
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: self.room_sync.clone(),
             archive_flush: Rc::clone(&self.archive_flush),
+            recovery_changes: Rc::clone(&self.recovery_changes),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
             last_read_states: RefCell::new(std::collections::HashMap::new()),
             warm_send_auth: Rc::clone(&self.warm_send_auth),

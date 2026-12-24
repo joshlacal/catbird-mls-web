@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: caeec031e0468a9b1d76c49320fa84e1c8843a88
+          ref: 061810ff8a32c7aff06b36250c1564902f7296f7
           path: catbird-mls
           persist-credentials: false
 
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 7ad95a9377639fdf16d98b5523077114d1b0b8d3
+          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
           path: labyrinth
           persist-credentials: false
 
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: caeec031e0468a9b1d76c49320fa84e1c8843a88
+          ref: 061810ff8a32c7aff06b36250c1564902f7296f7
           path: catbird-mls
           persist-credentials: false
 
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 7ad95a9377639fdf16d98b5523077114d1b0b8d3
+          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
           path: labyrinth
           persist-credentials: false
 

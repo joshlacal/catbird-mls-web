@@ -1471,7 +1471,7 @@ fn dispatch_fetch_inner(
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 let found = match wanted {
-                    Some(n) => chain.iter().position(|e| e.epoch_number as u64 == n),
+                    Some(n) => chain.iter().position(|e| e.epoch_number == n),
                     None => chain.len().checked_sub(1),
                 };
                 match found.map(|i| (&chain[i], &chain[..=i])) {
@@ -2303,7 +2303,7 @@ fn seed_fake_v3_bundle(did: &str, code: &RecoveryCode) {
                 repo == did && collection == labyrinth::records::nsid::VIRTUAL_DEVICE
             })
             .map(|(key, record)| (key.clone(), record.clone()))
-            .expect("existing v2 virtual-device bundle");
+            .expect("existing virtual-device bundle");
         let mut value = existing.value;
         value["vdeviceId"] = json!({"$bytes": STANDARD.encode(vdevice_id)});
         value
@@ -2361,7 +2361,6 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     let lab_st: LabyrinthBackupStatus =
         serde_wasm_bindgen::from_value(dev1.enable_labyrinth_live().await.unwrap()).unwrap();
     assert_eq!(lab_st.epoch_seq, 0);
-    let bootstrap_recovery_code = dev1.create_recovery_code_live().await.unwrap();
 
     // 2. Second browser device enrolls -> `mls-ds` returns `status: "pending_approval"`.
     let mut dev2 = open_client(&did, dev2_id).await;
@@ -2370,6 +2369,31 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         dev2.is_device_pending_approval().unwrap(),
         "2nd device must enter pending_approval"
     );
+
+    // 2b. Until a recovery custodian is pinned, an unproven home-service route fails the revoke
+    //     before the DS mutation.
+    let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
+    set_declared_home(&did, "did:web:other.catbird.test");
+    let pin_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("unproven recovery-share home must fail before DS revocation")
+        .as_string()
+        .unwrap();
+    assert!(pin_err.contains("configured service"), "{pin_err}");
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    assert!(WORLD.with(|cell| {
+        cell.borrow().ds_devices[&did]
+            .iter()
+            .any(|device| device.device_id == dev2_id && device.status == "pending_approval")
+    }));
+    set_declared_home(&did, SEQUENCER);
+    // Minting a code pins the proven custodian (`CB-48`).
+    let bootstrap_recovery_code = dev1.create_recovery_code_live().await.unwrap();
+
     let calls_before_delete = WORLD.with(|c| c.borrow().calls.clone());
     let error = dev2.delete_account_data().await.unwrap_err();
     assert!(error.as_string().unwrap().contains("DevicePendingApproval"));
@@ -2522,33 +2546,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     );
     drop(dev2);
 
-    // 5. A replacement recovery code must survive the unified revoke return. An unproven
-    // home-service route fails before the DS mutation, and the durable reminder is explicit.
+    // 5. Self-revoke fails closed, and an archive rotation failure is never reported as success.
     let _old_recovery_code = dev1.create_recovery_code_live().await.unwrap();
     let acknowledged: LabyrinthBackupStatus =
         serde_wasm_bindgen::from_value(dev1.acknowledge_recovery_attention().unwrap()).unwrap();
     assert!(!acknowledged.recovery_needs_attention);
 
-    let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
-    set_declared_home(&did, "did:web:other.catbird.test");
-    let pin_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("unproven recovery-share home must fail before DS revocation")
-        .as_string()
-        .unwrap();
-    assert!(pin_err.contains("configured service"), "{pin_err}");
-    assert_eq!(
-        call_count("blue.catbird.chat.revokeDevice"),
-        revoke_calls_before
-    );
-    assert!(WORLD.with(|cell| {
-        cell.borrow().ds_devices[&did]
-            .iter()
-            .any(|device| device.device_id == dev2_id && device.status == "active")
-    }));
-
-    set_declared_home(&did, SEQUENCER);
     let self_revoke_err = dev1
         .revoke_device(dev1_id.into())
         .await
@@ -2559,6 +2562,10 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         self_revoke_err.contains("retireCurrentDevice"),
         "{self_revoke_err}"
     );
+    // Once pinned, a changed `#mls_ds` home no longer affects the custodian (`CB-48`): the revoke
+    // gets past the pin and fails only at the injected archive fault.
+    set_declared_home(&did, "did:web:other.catbird.test");
+    let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
     WORLD.with(|cell| cell.borrow_mut().space_apply_fault = true);
     let archive_err = dev1
         .revoke_device(dev2_id.into())
@@ -2619,6 +2626,7 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     assert!(prf_status.has_recovery_code);
     let share_capabilities_before =
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
+    let share_reads_before = call_count("blue.catbird.partridge.getRecoveryShare");
 
     // 2. `dev2` restores while epoch publication is held. A later ordinary sync publishes the
     //    held head despite an empty archive queue, but its first authoritative mls-ds activation
@@ -2744,10 +2752,17 @@ async fn recovery_code_and_passkey_prf_live_restore_promote_pending_approval_dev
     );
     drop(dev1);
     drop(dev2);
+    // New codes are version 3, so each of the two successful restores reads its server share
+    // once. The retried syncs, the reopen and the wrong PRF output must not reach the service.
     assert_eq!(
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
-        share_capabilities_before,
-        "ordinary v2 code and passkey restores must not require a share service"
+        share_capabilities_before + 2,
+        "only the code restore and the passkey restore may contact the share service"
+    );
+    assert_eq!(
+        call_count("blue.catbird.partridge.getRecoveryShare"),
+        share_reads_before + 2,
+        "only the code restore and the passkey restore may read a share"
     );
     drop(dev3);
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
@@ -2767,7 +2782,7 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     let dev1 = open_client(&did, dev1_id).await;
     let _ = enroll(&dev1).await;
     let _ = dev1.enable_labyrinth_live().await.unwrap();
-    let _v2_code = dev1.create_recovery_code_live().await.unwrap();
+    let _existing_code = dev1.create_recovery_code_live().await.unwrap();
     let v3_code = RecoveryCode::from_entropy_symbols_v3(&[7u8; 34]);
     seed_fake_v3_bundle(&did, &v3_code);
 

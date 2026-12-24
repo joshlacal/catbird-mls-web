@@ -29,10 +29,10 @@ use catbird_mls::chat_v2::transcript::{
     decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
 };
 use catbird_mls::client::{
-    chat_wire, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, RegisteredDeviceInfo, UploadedConversationAttachment,
-    REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    chat_wire, DeviceRevocationReport, EnrollmentReceipt, LabyrinthBackupStatus,
+    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, RegisteredDeviceInfo,
+    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::metadata::{
@@ -161,6 +161,8 @@ struct Wave2World {
     repo_proof_fault: Option<(String, String, &'static str)>,
     did_doc_fault: Option<(String, &'static str)>,
     space_apply_fault: bool,
+    /// Refuse only writes that would commit a new backup key epoch.
+    epoch_write_fault: bool,
     acknowledgements: BTreeMap<String, i64>,
     epoch_publish_not_authorized_once: bool,
     get_own_devices_fault_once: bool,
@@ -1345,6 +1347,17 @@ fn dispatch_fetch_inner(
                 );
             }
             let b: Value = serde_json::from_slice(body).unwrap();
+            let writes_epoch = b["writes"].as_array().is_some_and(|writes| {
+                writes
+                    .iter()
+                    .any(|w| w["collection"].as_str() == Some(labyrinth::records::nsid::EPOCH))
+            });
+            if writes_epoch && WORLD.with(|cell| cell.borrow().epoch_write_fault) {
+                return WireResponse::json(
+                    500,
+                    json!({"error": "InternalServerError", "message": "injected epoch failure"}),
+                );
+            }
             handle_space_apply(&account, &b)
         }
         "com.atproto.space.deleteRecord" => {
@@ -2885,6 +2898,238 @@ async fn labyrinth_only_revoke_returns_replacement_code_and_durable_attention() 
 
     drop(dev1);
     drop(dev2);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
+fn account_db(did: &str, device_id: &str) -> WasmAccountDb<Rc<SqliteConn>> {
+    WasmAccountDb::new(Rc::new(
+        SqliteConn::open(&db_path_for(did, device_id), &"ab".repeat(32)).unwrap(),
+    ))
+}
+
+/// Move the last background attempt far into the past, as if its retry delay had run out.
+/// Returns the consecutive failures recorded so far. No client may hold the database.
+fn expire_upkeep_delay(did: &str, device_id: &str) -> u32 {
+    account_db(did, device_id)
+        .write_tx(|tx| {
+            let raw = tx.get_labyrinth_state("archive_upkeep")?.unwrap();
+            let (failures, _): (u32, i64) = serde_json::from_slice(&raw).unwrap();
+            tx.put_labyrinth_state(
+                "archive_upkeep",
+                &serde_json::to_vec(&(failures, 0_i64)).unwrap(),
+                1,
+            )?;
+            Ok(failures)
+        })
+        .unwrap()
+}
+
+fn unfinished_removals(did: &str, device_id: &str) -> Option<String> {
+    account_db(did, device_id)
+        .backend()
+        .get_account_meta("web.unfinished_device_removals")
+        .unwrap()
+}
+
+fn archive_status(client: &WasmMlsClient) -> LabyrinthBackupStatus {
+    serde_wasm_bindgen::from_value(client.labyrinth_status().unwrap()).unwrap()
+}
+
+fn batch_count() -> usize {
+    WORLD.with(|c| {
+        c.borrow()
+            .space_records
+            .keys()
+            .filter(|(_, _, col, _)| col == "blue.catbird.partridge.batch")
+            .count()
+    })
+}
+
+/// Approve `dev2` and restore the archive on it, so removing it needs a backup key change.
+/// The primary has not seen the epoch that the restore created.
+async fn add_archive_sibling(dev1: &WasmMlsClient, did: &str, dev2_id: &str) {
+    let bootstrap = dev1.create_recovery_code_live().await.unwrap();
+    let dev2 = open_client(did, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    dev1.approve_device(dev2_id.into()).await.unwrap();
+    let _ = enroll(&dev2).await;
+    dev2.restore_with_recovery_code_live(bootstrap)
+        .await
+        .unwrap();
+    drop(dev2);
+    dev1.acknowledge_recovery_attention().unwrap();
+    assert!(!archive_status(dev1).recovery_needs_attention);
+}
+
+/// A removal whose backup key change fails has already told peers to stop trusting the device.
+/// Later flushes finish it on a backoff, archive messages meanwhile, and leave the reminder set.
+#[wasm_bindgen_test]
+async fn flush_finishes_a_device_removal_whose_key_change_failed() {
+    let _fx = install_fixture();
+    let did = make_did("wave2finishremoval");
+    let bob = make_did("wave2finishbob");
+    let dev1_id = "00000000-0000-4000-8000-000000000231";
+    let dev2_id = "00000000-0000-4000-8000-000000000232";
+    let bob_dev = "00000000-0000-4000-8000-000000000233";
+    let cid = "00000000-0000-4000-8000-0000000c0231";
+
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    dev1.create_group(
+        cid.into(),
+        SEQUENCER.into(),
+        serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap(),
+        Some("Removal".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    add_archive_sibling(&dev1, &did, dev2_id).await;
+
+    // One message waits in the archive queue.
+    WORLD.with(|cell| cell.borrow_mut().space_apply_fault = true);
+    dev1.send_message(
+        cid.into(),
+        "00000000-0000-4000-8000-0000000d0231".into(),
+        "queued".into(),
+    )
+    .await
+    .unwrap();
+    WORLD.with(|cell| {
+        let mut world = cell.borrow_mut();
+        world.space_apply_fault = false;
+        world.epoch_write_fault = true;
+    });
+    let batches_before = batch_count();
+
+    let error = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("a failed key change must not be reported as success")
+        .as_string()
+        .unwrap();
+    assert!(error.contains("injected epoch failure"), "{error}");
+    let revocation_key = (did.clone(), dev2_id.to_owned());
+    assert!(
+        WORLD.with(|c| c
+            .borrow()
+            .chat_device_revocations
+            .contains_key(&revocation_key)),
+        "the revocation must be published before the key change"
+    );
+    let epoch_before = archive_status(&dev1).epoch_seq;
+    assert!(archive_status(&dev1).recovery_needs_attention);
+    dev1.acknowledge_recovery_attention().unwrap();
+    drop(dev1);
+    assert!(unfinished_removals(&did, dev1_id)
+        .unwrap()
+        .contains(dev2_id));
+
+    // The retry fails again, but the queued message is archived.
+    assert_eq!(expire_upkeep_delay(&did, dev1_id), 1);
+    let dev1 = open_client(&did, dev1_id).await;
+    let error = dev1
+        .flush_labyrinth_queue()
+        .await
+        .expect_err("an unfinished removal is reported")
+        .as_string()
+        .unwrap();
+    assert!(error.contains("injected epoch failure"), "{error}");
+    assert_eq!(batch_count(), batches_before + 1);
+
+    // The service recovers, but the next attempt waits for the backoff.
+    WORLD.with(|cell| cell.borrow_mut().epoch_write_fault = false);
+    assert_eq!(dev1.flush_labyrinth_queue().await.unwrap(), 0);
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+    dev1.acknowledge_recovery_attention().unwrap();
+    drop(dev1);
+    assert_eq!(expire_upkeep_delay(&did, dev1_id), 2);
+
+    let dev1 = open_client(&did, dev1_id).await;
+    assert_eq!(dev1.flush_labyrinth_queue().await.unwrap(), 0);
+    let finished = archive_status(&dev1);
+    assert!(finished.epoch_seq > epoch_before);
+    assert!(
+        finished.recovery_needs_attention,
+        "nobody has seen the replacement code"
+    );
+    dev1.acknowledge_recovery_attention().unwrap();
+    drop(dev1);
+    assert!(unfinished_removals(&did, dev1_id).is_none());
+
+    // Nothing is left to finish, so a later pass changes nothing.
+    assert_eq!(expire_upkeep_delay(&did, dev1_id), 0);
+    let dev1 = open_client(&did, dev1_id).await;
+    assert_eq!(dev1.flush_labyrinth_queue().await.unwrap(), 0);
+    let idle = archive_status(&dev1);
+    assert_eq!(idle.epoch_seq, finished.epoch_seq);
+    assert!(!idle.recovery_needs_attention);
+
+    drop(dev1);
+    for (did, device) in [(&did, dev1_id), (&did, dev2_id), (&bob, bob_dev)] {
+        let _ = SqliteConn::delete_opfs_database(&db_path_for(did, device));
+    }
+}
+
+/// The app can stop after the removal is saved and before the key change starts. The archive
+/// session then knows nothing of it, and with an empty queue only sync is left to finish it.
+#[wasm_bindgen_test]
+async fn sync_finishes_a_saved_device_removal_with_an_empty_queue() {
+    let _fx = install_fixture();
+    let did = make_did("wave2savedremoval");
+    let dev1_id = "00000000-0000-4000-8000-000000000241";
+    let dev2_id = "00000000-0000-4000-8000-000000000242";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    add_archive_sibling(&dev1, &did, dev2_id).await;
+    let epoch_before = archive_status(&dev1).epoch_seq;
+    drop(dev1);
+
+    let key = WORLD.with(|c| {
+        c.borrow().ds_devices[&did]
+            .iter()
+            .find(|device| device.device_id == dev2_id)
+            .map(|device| hex::encode(&device.signature_public_key))
+            .unwrap()
+    });
+    account_db(&did, dev1_id)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                "web.unfinished_device_removals",
+                &json!({ dev2_id: key }).to_string(),
+                1,
+            )
+        })
+        .unwrap();
+
+    let dev1 = open_client(&did, dev1_id).await;
+    dev1.sync().await.unwrap();
+    let finished = archive_status(&dev1);
+    assert!(finished.epoch_seq > epoch_before);
+    assert!(finished.recovery_needs_attention);
+    drop(dev1);
+    assert!(unfinished_removals(&did, dev1_id).is_none());
+
+    // Removing it by hand as well still works and publishes the revocation.
+    let dev1 = open_client(&did, dev1_id).await;
+    let report: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(report.pds_record_deleted);
+    // The record exists now, and this device's own signature on it is accepted.
+    let again: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(again.pds_record_deleted);
+
+    drop(dev1);
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
 }

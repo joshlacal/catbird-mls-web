@@ -3516,6 +3516,9 @@ impl WasmMlsClient {
             .map(|row| row.conversation_id)
             .collect();
         if rooms.is_empty() {
+            if let Err(error) = self.run_archive_upkeep_on_sync().await {
+                tracing::warn!(%error, "archive upkeep deferred");
+            }
             return Ok(());
         }
         if let Err(error) = self.flush_labyrinth_queue_impl().await {

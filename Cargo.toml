@@ -206,6 +206,8 @@ opt-level = 3
 default = []
 legacy-orchestrator = ["catbird_mls/legacy-orchestrator"]
 inventory-worker-tests = []
+# Tests that read recorded transcripts from an unpublished ../catbird-sim checkout.
+catbird-sim-fixtures = []
 
 [[test]]
 name = "browser_key_package_profile"

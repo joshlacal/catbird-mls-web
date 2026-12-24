@@ -2867,14 +2867,20 @@ async fn labyrinth_only_revoke_returns_replacement_code_and_durable_attention() 
         .find(|device| device.device_id == dev2_id)
         .and_then(|device| device.labyrinth_device_key_hex.clone())
         .expect("active sibling Labyrinth device key");
-    let _old_code = dev1.create_recovery_code_live().await.unwrap();
+    let old_code = dev1.create_recovery_code_live().await.unwrap();
     let _: LabyrinthBackupStatus =
         serde_wasm_bindgen::from_value(dev1.acknowledge_recovery_attention().unwrap()).unwrap();
 
     let outcome: LabyrinthRevocationOutcome =
         serde_wasm_bindgen::from_value(dev1.revoke_labyrinth_device(target).await.unwrap())
             .unwrap();
-    assert!(outcome.rekeyed_recovery_code.is_some());
+    let replacement = outcome
+        .rekeyed_recovery_code
+        .expect("replacement recovery code reaches the caller");
+    // `assert!` rather than `assert_ne!`, so a failure never prints a code.
+    assert!(RecoveryCode::parse(&replacement).is_ok());
+    assert!(replacement != old_code);
+    assert!((1..1 << 53).contains(&outcome.status.recovery_generation));
     assert!(outcome.status.recovery_needs_attention);
 
     drop(dev1);

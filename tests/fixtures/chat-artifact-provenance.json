@@ -32,9 +32,9 @@
     "files": {
       "catbird_mls_web.d.ts": "77582919dc9f700b07e8b1d8e12a5f2349186db906d20ce142cc21983b225ce1",
       "catbird_mls_web.js": "909ad32f8a8d53c7949ca3b43e3ed09f735bb9a02b63ad8a340fb0199a44c489",
-      "catbird_mls_web_bg.wasm": "defaec1fb5dc7616a6280db832a01f68e63f2d0a5375e3e6941d8604f652a9a4",
+      "catbird_mls_web_bg.wasm": "d22532d5c0a5ef5000955d6492743fe6e09583f8dad2ef0136715cb45bacac31",
       "catbird_mls_web_bg.wasm.d.ts": "d1e02bf6a482fcfee14daf82c22e8e077412002319ae7fa2bc1a7fa380c24864",
-      "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
+      "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
     }
   }
 }

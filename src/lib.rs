@@ -87,7 +87,6 @@ use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
 use js_sys::Array;
-#[cfg(target_arch = "wasm32")]
 use serde::{Deserialize, Serialize};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -189,11 +188,12 @@ macro_rules! js_err {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct PublicApiState {
     base_url: String,
     proxy_did: String,
     auth_token: Option<String>,
+    petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -202,7 +202,21 @@ thread_local! {
         base_url: String::new(),
         proxy_did: DEFAULT_PUBLIC_PROXY_DID.to_string(),
         auth_token: None,
+        petrel_auth: None,
     });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn normalize_public_proxy_did(proxy_did: &str) -> Option<String> {
+    let trimmed = proxy_did.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('#') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed}#atproto_mls"))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -222,6 +236,50 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
     });
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn sync_public_api_petrel_auth(
+    base_url: &str,
+    home_ds_did: &str,
+    petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
+) {
+    PUBLIC_API_STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if !base_url.trim().is_empty() {
+            s.base_url = base_url.trim().trim_end_matches('/').to_string();
+        }
+        if !home_ds_did.trim().is_empty() {
+            let bare = home_ds_did.trim().split('#').next().unwrap_or("");
+            if !bare.is_empty() {
+                s.proxy_did = format!("{bare}#atproto_mls");
+            }
+        }
+        s.petrel_auth = petrel_auth;
+    });
+}
+
+/// Configure the MLS delivery service base URL and optional `atproto-proxy` DID
+/// used by standalone public helpers such as `catbird_mls_check_opt_in_status`.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn catbird_mls_configure_public_api(
+    base_url: String,
+    proxy_did: Option<String>,
+) -> Result<(), JsValue> {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return Err(js_err!("MLS base URL must not be empty"));
+    }
+    let normalized_proxy = proxy_did.as_deref().and_then(normalize_public_proxy_did);
+    PUBLIC_API_STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.base_url = trimmed_base.to_string();
+        if let Some(proxy) = normalized_proxy {
+            s.proxy_did = proxy;
+        }
+    });
+    Ok(())
+}
+
 #[cfg(all(target_arch = "wasm32", not(feature = "legacy-orchestrator")))]
 #[wasm_bindgen]
 pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> {
@@ -237,7 +295,9 @@ pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> 
 pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
     crate::browser_session::advance();
     PUBLIC_API_STATE.with(|cell| {
-        cell.borrow_mut().auth_token = None;
+        let mut s = cell.borrow_mut();
+        s.auth_token = None;
+        s.petrel_auth = None;
     });
     Ok(())
 }
@@ -262,12 +322,49 @@ pub struct SearchResult {
     pub avatar: Option<String>,
 }
 
-#[cfg(target_arch = "wasm32")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptInStatusResult {
     pub did: String,
     pub opted_in: bool,
+}
+
+/// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
+pub(crate) fn build_get_devices_url(
+    base_url: &str,
+    dids: &[String],
+) -> Result<reqwest::Url, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("MLS base URL is not configured".to_string());
+    }
+    let endpoint = format!("{trimmed}/xrpc/blue.catbird.chat.getDevices");
+    let dids_param = dids.join(",");
+    reqwest::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
+        .map_err(|e| format!("URL parse error: {e}"))
+}
+
+/// Parse a `blue.catbird.chat.getDevices` JSON payload (`{"devices": [...]}`) into per-DID
+/// opt-in flags preserving the caller's requested DID order.
+pub(crate) fn parse_opt_in_statuses_from_devices(
+    requested_dids: &[String],
+    output: &serde_json::Value,
+) -> Vec<OptInStatusResult> {
+    let mut enrolled_dids = std::collections::HashSet::new();
+    if let Some(devices) = output.get("devices").and_then(|v| v.as_array()) {
+        for dev in devices {
+            if let Some(dev_did) = dev.get("did").and_then(|v| v.as_str()) {
+                enrolled_dids.insert(dev_did);
+            }
+        }
+    }
+    requested_dids
+        .iter()
+        .map(|target| OptInStatusResult {
+            did: target.clone(),
+            opted_in: enrolled_dids.contains(target.as_str()),
+        })
+        .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2622,20 +2719,46 @@ pub fn catbird_mls_check_opt_in_status(
             return to_js(&Vec::<OptInStatusResult>::new());
         }
 
-        let (base_url, auth_token, proxy_did) = public_api_credentials()?;
-        if base_url.is_empty() {
-            return Err(js_err!("MLS base URL is not configured"));
-        }
+        let petrel_snapshot = PUBLIC_API_STATE.with(|cell| {
+            let s = cell.borrow();
+            s.petrel_auth.as_ref().map(|(did, inner)| {
+                (
+                    s.base_url.clone(),
+                    s.proxy_did.clone(),
+                    did.clone(),
+                    std::rc::Rc::clone(inner),
+                )
+            })
+        });
 
-        let dids_param = dids.join(",");
-        let url = format!(
-            "{}/xrpc/blue.catbird.chat.getDevices?dids={}",
-            base_url, dids_param
-        );
+        let (base_url, auth_token, proxy_did) =
+            if let Some((base_url, proxy_did, account_did, inner)) = petrel_snapshot {
+                if base_url.is_empty() {
+                    return Err(js_err!("MLS base URL is not configured"));
+                }
+                let audience = if proxy_did.is_empty() {
+                    DEFAULT_PUBLIC_PROXY_DID.to_string()
+                } else {
+                    proxy_did
+                };
+                let jwt = inner
+                    .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
+                    .await
+                    .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
+                (base_url, jwt, audience)
+            } else {
+                let (base_url, auth_token, proxy_did) = public_api_credentials()?;
+                if base_url.is_empty() {
+                    return Err(js_err!("MLS base URL is not configured"));
+                }
+                (base_url, auth_token, proxy_did)
+            };
+
+        let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
 
         let client = proxy_client(&proxy_did);
         let out = crate::wasm_client_sync::send_bounded_http(
-            client.get(&url).bearer_auth(&auth_token),
+            client.get(url).bearer_auth(&auth_token),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
@@ -2655,18 +2778,7 @@ pub fn catbird_mls_check_opt_in_status(
         let output: serde_json::Value = serde_json::from_slice(&out.body)
             .map_err(|e| js_err!("check_opt_in_status parse failed: {}", e))?;
 
-        let statuses: Vec<OptInStatusResult> = output["statuses"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|s| OptInStatusResult {
-                        did: s["did"].as_str().unwrap_or("").to_string(),
-                        opted_in: s["optedIn"].as_bool().unwrap_or(false),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
+        let statuses = parse_opt_in_statuses_from_devices(&dids, &output);
         to_js(&statuses)
     })
 }
@@ -3452,3 +3564,91 @@ mod legacy_background_and_field_crypto {
 
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use legacy_background_and_field_crypto::*;
+
+#[cfg(test)]
+mod opt_in_tests {
+    use super::*;
+
+    #[test]
+    fn build_get_devices_url_encodes_dids_and_trims_trailing_slash() {
+        let dids = vec![
+            "did:plc:alice123".to_string(),
+            "did:web:example.com:user&x=1".to_string(),
+        ];
+        let url = build_get_devices_url("https://chat.catbird.blue/", &dids).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("chat.catbird.blue"));
+        assert_eq!(url.path(), "/xrpc/blue.catbird.chat.getDevices");
+        let raw_query = url.query().expect("query string present");
+        assert!(
+            raw_query.contains("%3A") && raw_query.contains("%2C") && raw_query.contains("%26"),
+            "expected URL-encoded query parameters, got: {raw_query}"
+        );
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(
+                "dids".to_string(),
+                "did:plc:alice123,did:web:example.com:user&x=1".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn build_get_devices_url_rejects_empty_base_url() {
+        let err = build_get_devices_url("   ", &["did:plc:alice".to_string()]).unwrap_err();
+        assert!(err.contains("MLS base URL is not configured"));
+    }
+
+    #[test]
+    fn parse_opt_in_statuses_from_devices_marks_present_and_absent_dids() {
+        let requested = vec![
+            "did:plc:alice".to_string(),
+            "did:plc:bob".to_string(),
+            "did:web:carol.example".to_string(),
+        ];
+        let payload = serde_json::json!({
+            "devices": [
+                { "did": "did:plc:alice", "deviceId": "dev-1" },
+                { "did": "did:plc:alice", "deviceId": "dev-2" },
+                { "did": "did:web:carol.example", "deviceId": "dev-3" }
+            ]
+        });
+
+        let statuses = parse_opt_in_statuses_from_devices(&requested, &payload);
+        assert_eq!(
+            statuses,
+            vec![
+                OptInStatusResult {
+                    did: "did:plc:alice".to_string(),
+                    opted_in: true,
+                },
+                OptInStatusResult {
+                    did: "did:plc:bob".to_string(),
+                    opted_in: false,
+                },
+                OptInStatusResult {
+                    did: "did:web:carol.example".to_string(),
+                    opted_in: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_opt_in_statuses_from_devices_handles_missing_devices_array() {
+        let requested = vec!["did:plc:alice".to_string()];
+        let payload = serde_json::json!({});
+        let statuses = parse_opt_in_statuses_from_devices(&requested, &payload);
+        assert_eq!(
+            statuses,
+            vec![OptInStatusResult {
+                did: "did:plc:alice".to_string(),
+                opted_in: false,
+            }]
+        );
+    }
+}

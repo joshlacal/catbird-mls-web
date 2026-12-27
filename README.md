@@ -75,5 +75,3 @@ if (eligibility.eligible) {
 ```
 
 For subsequent updates, call `syncForPoll()` for account inventory, `syncJoinedConversations()` for entry updates across joined rooms, or `syncConversation(conversationId)` for an active room. Forward page visibility events to the worker if the host schedules foreground catch-up.
-
-The flat `catbird_mls_start_background_tasks` timer and `catbird_mls_run_deferred_recovery` entry points belong to the optional `legacy-orchestrator` feature; default builds use `WasmMlsClient`.

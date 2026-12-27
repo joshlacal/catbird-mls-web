@@ -197,28 +197,102 @@ fn wasm_package_provenance_names_the_vendored_core_revision() {
             "{key} must be a full commit id"
         );
     }
-    // Both workflow checkouts must compile against the same five siblings
-    // as the release package. A green build using an older checkout is stale.
-    for workflow in ["ci.yml", "rustdoc-pages.yml"] {
+    // Every sibling checkout block across both workflows must load its ref from
+    // scripts/sibling-refs.sh rather than duplicating hardcoded 40-char SHAs.
+    for (workflow, expected_jobs) in [("ci.yml", 2usize), ("rustdoc-pages.yml", 1usize)] {
         let yaml =
             std::fs::read_to_string(vendored(&format!(".github/workflows/{workflow}"))).unwrap();
-        for (repo, field) in [
-            ("catbird-mls", "coreRevision"),
-            ("catbird-atproto", "catbirdAtprotoRevision"),
-            ("labyrinth", "labyrinthRevision"),
-            ("Petrel", "petrelRevision"),
-            ("PetrelCatbird", "petrelCatbirdRevision"),
+        let loader_invocations = yaml
+            .lines()
+            .filter(|line| line.contains("scripts/sibling-refs.sh"))
+            .count();
+        assert_eq!(
+            loader_invocations, expected_jobs,
+            "{workflow} must invoke scripts/sibling-refs.sh in all {expected_jobs} job(s)"
+        );
+        let trimmed_lines: Vec<&str> = yaml.lines().map(str::trim).collect();
+        for (repo, env_var) in [
+            ("catbird-mls", "CATBIRD_MLS_REF"),
+            ("catbird-atproto", "CATBIRD_ATPROTO_REF"),
+            ("labyrinth", "LABYRINTH_REF"),
+            ("Petrel", "PETREL_REF"),
+            ("PetrelCatbird", "PETREL_CATBIRD_REF"),
         ] {
-            let mut lines = yaml.lines().map(str::trim);
-            let key = format!("repository: joshlacal/{repo}");
-            assert!(lines.any(|line| line == key), "{workflow} missing {repo}");
-            let expected = format!("ref: {}", package[field].as_str().unwrap());
+            let repo_line = format!("repository: joshlacal/{repo}");
+            let expected_ref = format!("ref: ${{{{ env.{env_var} }}}}");
+            let mut matches = 0usize;
+            for (idx, line) in trimmed_lines.iter().enumerate() {
+                if *line == repo_line {
+                    matches += 1;
+                    let next_ref = trimmed_lines.get(idx + 1).copied();
+                    assert_eq!(
+                        next_ref,
+                        Some(expected_ref.as_str()),
+                        "{workflow} checkout #{matches} for {repo} must use {expected_ref} instead of a hardcoded SHA"
+                    );
+                }
+            }
             assert_eq!(
-                lines.next(),
-                Some(expected.as_str()),
-                "{workflow} has stale {repo} revision"
+                matches, expected_jobs,
+                "{workflow} must check out {repo} in all {expected_jobs} job(s)"
             );
         }
+        // Reject any hardcoded 40-char commit SHA on a `ref:` line anywhere in the workflow.
+        for (idx, line) in trimmed_lines.iter().enumerate() {
+            if let Some(value) = line.strip_prefix("ref:") {
+                let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+                assert!(
+                    !(value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "{workflow} line {} has a hardcoded 40-character ref SHA: {value}",
+                    idx + 1
+                );
+            }
+        }
+    }
+    let rustdoc_yaml =
+        std::fs::read_to_string(vendored(".github/workflows/rustdoc-pages.yml")).unwrap();
+    assert!(
+        !rustdoc_yaml.contains("agy/catbird-mls-web-labyrinth-20261120"),
+        "rustdoc-pages.yml must not reference the stale feature branch"
+    );
+    assert!(
+        rustdoc_yaml.contains("branches: [main]"),
+        "rustdoc-pages.yml must trigger push builds only on main"
+    );
+    assert!(
+        rustdoc_yaml.contains("github.ref == 'refs/heads/main'"),
+        "rustdoc-pages.yml deploy job must be restricted to refs/heads/main"
+    );
+    // Verify the loader script itself resolves the exact five sibling commits offline.
+    let loader_output = std::process::Command::new("bash")
+        .current_dir(crate_root())
+        .env("SIBLING_REFS_OFFLINE", "1")
+        .env("GITHUB_STEP_SUMMARY", "/dev/null")
+        .args(["scripts/sibling-refs.sh", "pinned"])
+        .output()
+        .expect("run scripts/sibling-refs.sh pinned offline");
+    assert!(
+        loader_output.status.success(),
+        "scripts/sibling-refs.sh failed offline: {}",
+        String::from_utf8_lossy(&loader_output.stderr)
+    );
+    let stdout = String::from_utf8(loader_output.stdout).expect("utf-8 loader output");
+    let emitted: std::collections::BTreeMap<&str, &str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (env_var, field) in [
+        ("CATBIRD_MLS_REF", "coreRevision"),
+        ("CATBIRD_ATPROTO_REF", "catbirdAtprotoRevision"),
+        ("LABYRINTH_REF", "labyrinthRevision"),
+        ("PETREL_REF", "petrelRevision"),
+        ("PETREL_CATBIRD_REF", "petrelCatbirdRevision"),
+    ] {
+        assert_eq!(
+            emitted.get(env_var).copied(),
+            package[field].as_str(),
+            "scripts/sibling-refs.sh emitted unexpected {env_var}"
+        );
     }
     let wasm = package["files"]["catbird_mls_web_bg.wasm"]
         .as_str()

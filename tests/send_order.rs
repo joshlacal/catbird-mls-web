@@ -4324,3 +4324,266 @@ async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer
     );
     assert_eq!(conversation_row(&alice_client, cid).last_seq, 1);
 }
+
+/// Force `apply_fetched_entries` to bypass the batched application fast path and execute the
+/// single-entry fallback path. Storing a coordinate with `epoch = 2` and no `generation`,
+/// `groupContextHash`, or `confirmationTag` makes `parsed_local_coords` `None` (so
+/// `coords_unparseable` skips `app_batch`) while `verify_application_prior_or_flag_fork` accepts
+/// epoch-1 entries (`prior_epoch < local_epoch`) and the MLS group stays at epoch 1.
+fn force_single_entry_application_path(account: &str, cid: &str) {
+    let db = account_db(account);
+    db.write_tx(|tx| {
+        tx.put_account_meta(
+            &format!("conversation_coords:{cid}"),
+            &json!({ "epoch": 2 }).to_string(),
+            0,
+        )
+    })
+    .unwrap();
+}
+
+/// Craft a valid MLS application entry from Bob whose `originalSenderAttestation` signs a
+/// mismatched `senderDeviceId` while still passing outer signature, decryption, AAD equality,
+/// and `extract_plaintext_body_and_verify_aad`.
+fn craft_mismatched_attestation_entry(
+    bob: &str,
+    cid: &str,
+    template_entry: &Value,
+    msg_n: u32,
+) -> Value {
+    use catbird_mls::canonical_transport::canonical_application_aad_bytes;
+    use catbird_mls::messaging::receive::{
+        OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
+        PrivateMessagePlaintextEnvelope,
+    };
+    use catbird_mls::storage::{OpenMlsKvProvider, OpenMlsKvStorage};
+    use openmls_traits::signatures::Signer as _;
+    use openmls_traits::OpenMlsProvider as _;
+
+    let bob_db = account_db(bob);
+    let bob_signer = device_signer(&bob_db);
+    let msg_id = message_id(msg_n);
+    let convo_uuid = uuid::Uuid::parse_str(cid).unwrap();
+    let msg_uuid = uuid::Uuid::parse_str(&msg_id).unwrap();
+
+    let payload = MLSMessagePayload::text("spoofed attestation");
+    let frame_json = serde_json::to_string(&payload).unwrap();
+    let frame_nonce = [0x42u8; 32];
+    let archive_commitment =
+        PrivateMessageAadEnvelope::for_payload(&frame_nonce, frame_json.as_bytes())
+            .archive_commitment;
+    let sender_pk: [u8; 32] = bob_signer.public().try_into().unwrap();
+    let wrong_device_id = "00000000-0000-4000-8000-000000000bad";
+    let attestation_transcript =
+        labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            bob,
+            wrong_device_id,
+            &sender_pk,
+            cid,
+            &msg_id,
+            &archive_commitment,
+        );
+    let mismatched_attestation = OriginalSenderArchiveAttestationEnvelope {
+        sender_did: bob.to_string(),
+        sender_device_id: wrong_device_id.to_string(),
+        sender_transport_public_key: bob_signer.public().to_vec(),
+        signature: bob_signer.sign(&attestation_transcript).unwrap(),
+    };
+    let inner_plaintext = PrivateMessagePlaintextEnvelope {
+        frame_nonce,
+        canonical_payload_bytes: frame_json.as_bytes().to_vec(),
+        original_sender_attestation: Some(mismatched_attestation.clone()),
+    }
+    .to_padded_bytes()
+    .unwrap();
+
+    let mut aad_val = template_entry["signedRequest"]["body"]["aad"].clone();
+    aad_val["messageId"] = json!(STANDARD.encode(msg_uuid.as_bytes()));
+    aad_val["conversationId"] = json!(STANDARD.encode(convo_uuid.as_bytes()));
+    aad_val["archiveCommitment"] = json!({ "$bytes": STANDARD.encode(archive_commitment) });
+    aad_val["originalSenderAttestation"] = mismatched_attestation.to_aad_json();
+    let aad_bytes = canonical_application_aad_bytes(&aad_val).unwrap();
+
+    let ciphertext = bob_db
+        .write_tx(|tx| {
+            let convo = tx.get_conversation(cid)?.unwrap();
+            let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+            let mut group =
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                    .unwrap()
+                    .unwrap();
+            group.set_aad(aad_bytes.clone());
+            let mls_out = group
+                .create_message(&provider, &bob_signer, &inner_plaintext)
+                .unwrap();
+            group.set_aad(Vec::new());
+            Ok(mls_out.tls_serialize_detached().unwrap())
+        })
+        .unwrap();
+
+    resigned(
+        template_entry,
+        CanonicalOperation::SendMessage,
+        &bob_signer,
+        |body| {
+            body["messageId"] = json!(msg_id);
+            body["aad"] = aad_val;
+            body["applicationMessage"]["bytes"] = json!({ "$bytes": STANDARD.encode(&ciphertext) });
+        },
+    )
+}
+
+#[wasm_bindgen_test]
+async fn batched_and_single_entry_paths_reject_invalid_aad_receipt_and_attestation_identically() {
+    #[derive(Clone, Copy)]
+    enum TamperCase {
+        InvalidAad,
+        InvalidReceipt,
+        MismatchedAttestation,
+    }
+
+    let cases = [
+        (
+            TamperCase::InvalidAad,
+            "decrypted MLS AAD differs from signed outer application AAD",
+        ),
+        (TamperCase::InvalidReceipt, "I13"),
+        (
+            TamperCase::MismatchedAttestation,
+            "original sender attestation differs from decrypted MLS sender leaf",
+        ),
+    ];
+
+    for (case_idx, (case, expected_err)) in cases.into_iter().enumerate() {
+        let case_tag = ["aad", "rcpt", "att"][case_idx];
+        for (mode_idx, single_entry) in [false, true].into_iter().enumerate() {
+            let mode_tag = if single_entry { "s" } else { "b" };
+            let _restore = install_ds();
+            let (alice, bob) = (
+                did(&format!("veralice{case_tag}{mode_tag}")),
+                did(&format!("verbob{case_tag}{mode_tag}")),
+            );
+            let cid = format!("00000000-0000-4000-8000-0000000d0{case_idx:01}{mode_idx:01}1");
+            let (alice_client, bob_client) = conversation(&alice, &bob, &cid).await;
+            send(&bob_client, &cid, 1, "good prefix").await.unwrap();
+            send(&bob_client, &cid, 2, "target message").await.unwrap();
+            drop(bob_client);
+
+            match case {
+                TamperCase::InvalidAad => {
+                    let bob_signer = device_signer(&account_db(&bob));
+                    let tampered = resigned(
+                        &entry_at(&cid, 3),
+                        CanonicalOperation::SendMessage,
+                        &bob_signer,
+                        |body| {
+                            body["aad"]["archiveCommitment"] =
+                                json!({ "$bytes": STANDARD.encode([0x55u8; 32]) });
+                        },
+                    );
+                    setEntry(&cid, &tampered.to_string());
+                }
+                TamperCase::InvalidReceipt => {
+                    tamperReceipt(&cid, 3);
+                }
+                TamperCase::MismatchedAttestation => {
+                    let template = entry_at(&cid, 3);
+                    let mut tampered = craft_mismatched_attestation_entry(&bob, &cid, &template, 2);
+                    tampered["entryId"] = json!(message_id(2));
+                    setEntry(&cid, &tampered.to_string());
+                }
+            }
+
+            drop(alice_client);
+            if single_entry {
+                force_single_entry_application_path(&alice, &cid);
+            }
+            let alice_client = open(&alice, ALICE_DEVICE).await;
+            let err_val = alice_client
+                .sync()
+                .await
+                .expect_err("tampered entry must fail");
+            let err = err_val
+                .as_string()
+                .unwrap_or_else(|| format!("{err_val:?}"));
+            assert!(
+                err.contains(expected_err),
+                "single_entry={single_entry}: expected error containing {expected_err:?}, got: {err}"
+            );
+            assert_eq!(
+                timeline(&alice_client, &cid),
+                timeline_of(&[(2, "good prefix")]),
+                "single_entry={single_entry}: valid prefix committed, tampered entry rolled back"
+            );
+            assert_eq!(
+                conversation_row(&alice_client, &cid).last_seq,
+                2,
+                "single_entry={single_entry}: cursor stopped below tampered entry"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+async fn single_entry_path_tombstones_undecryptable_current_epoch_entry() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("singlegapalice"), did("singlegapbob"));
+    let cid = "00000000-0000-4000-8000-0000000d0901";
+    let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
+    enforceSendOrder(false);
+    holdNextSend();
+    send(&bob_client, cid, 1, "late").await.unwrap_err();
+    for n in 2..=11 {
+        send(&bob_client, cid, n, &format!("newer {n}"))
+            .await
+            .unwrap();
+    }
+    deliverHeld();
+    drop(bob_client);
+    let bob_signer = device_signer(&account_db(&bob));
+    let late = resigned(
+        &entry_at(cid, 12),
+        CanonicalOperation::SendMessage,
+        &bob_signer,
+        |body| body["sendCounter"] = json!(11),
+    );
+    setEntry(cid, &late.to_string());
+    drop(alice_client);
+    force_single_entry_application_path(&alice, cid);
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+
+    // `apply_fetched_entries` succeeds on the single-entry path and tombstones seq 12; only
+    // the post-pass ACK step sees our synthetic `{"epoch": 2}` coordinate.
+    let sync_err = alice_client
+        .sync()
+        .await
+        .expect_err("synthetic single-entry coordinate fails only at post-pass ACK")
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        sync_err.contains("coordinate missing groupContextHash"),
+        "expected only post-pass ACK coordinate error, got: {sync_err}"
+    );
+    let mut expected: Vec<(i64, String)> = (2..=11).map(|n| (n, format!("newer {n}"))).collect();
+    expected.push((12, chat_wire::UNDECRYPTABLE_MESSAGE_NOTICE.into()));
+    assert_eq!(timeline(&alice_client, cid), expected);
+    assert_eq!(conversation_row(&alice_client, cid).last_seq, 12);
+    drop(alice_client);
+    let evidence = account_db(&alice)
+        .backend()
+        .get_labyrinth_state(&chat_wire::undecryptable_evidence_key(cid, &message_id(1)))
+        .unwrap()
+        .expect("undecryptable evidence");
+    let evidence: chat_wire::UndecryptableEntryEvidence =
+        serde_json::from_slice(&evidence).unwrap();
+    assert_eq!(
+        (
+            evidence.seq,
+            evidence.epoch,
+            evidence.reason.as_str(),
+            evidence.sender_did.as_str(),
+            evidence.sender_device_id.as_str(),
+        ),
+        (12, 1, "TooDistantInThePast", bob.as_str(), BOB_DEVICE)
+    );
+}

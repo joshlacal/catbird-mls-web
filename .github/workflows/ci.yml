@@ -6,27 +6,45 @@ name: CI
 #   3. Native unit tests and sealed sibling provenance checks (using Git fallback
 #      when .jj is absent).
 #   4. Browser tests in headless Firefox.
-# Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
-# advisories tracked in `ae7480c7` are remediated.
+#   5. RustSec dependency vulnerability audit (`cargo audit`).
 
 'on':
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
+  audit:
+    name: RustSec dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against RustSec advisories
+        run: cargo-audit audit
+
   verify:
+    if: github.event_name != 'schedule'
     name: Format, wasm32 Clippy, native tests, and provenance
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -108,6 +126,7 @@ jobs:
         run: cargo test --test provenance
 
   browser:
+    if: github.event_name != 'schedule'
     name: Browser tests (headless Firefox)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

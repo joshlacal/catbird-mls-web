@@ -1285,15 +1285,7 @@ fn make_event_js<T: Serialize>(event_type: &str, data: &T) -> Result<JsValue, St
 // WsSubscription — public WASM handle
 // ---------------------------------------------------------------------------
 
-/// A live browser WebSocket subscription.
-///
-/// The four `Closure` fields keep the handler allocations alive for the
-/// lifetime of this struct. Without them the JS garbage collector would collect
-/// the closures and the WebSocket handlers would silently stop firing.
-///
-/// Call [`WsSubscription::close`] to disconnect cleanly.
-#[wasm_bindgen]
-pub struct WsSubscription {
+struct ActiveWs {
     ws: WebSocket,
     // These hold the Closure<...> allocations alive. Never read after init.
     _on_open: Closure<dyn FnMut(web_sys::Event)>,
@@ -1302,17 +1294,389 @@ pub struct WsSubscription {
     _on_close: Closure<dyn FnMut(CloseEvent)>,
 }
 
+struct WsSubscriptionInner {
+    convo_id: String,
+    base_url: String,
+    auth_token: String,
+    session_epoch: u64,
+    on_message: Function,
+    on_event: Function,
+    on_status: Function,
+    active: std::cell::RefCell<Option<ActiveWs>>,
+    socket_gen: std::cell::Cell<u64>,
+    reconnecting: std::cell::Cell<bool>,
+    reconnect_state: std::cell::RefCell<crate::ws_reconnect::ReconnectState>,
+}
+
+impl WsSubscriptionInner {
+    fn detach_socket(&self) {
+        self.socket_gen.set(self.socket_gen.get().wrapping_add(1));
+        if let Some(active) = self.active.borrow_mut().take() {
+            active.ws.set_onopen(None);
+            active.ws.set_onmessage(None);
+            active.ws.set_onerror(None);
+            active.ws.set_onclose(None);
+            let _ = active.ws.close();
+        }
+    }
+
+    fn emit_status(&self, payload: &crate::ws_reconnect::WsStatusPayload) {
+        if self.session_epoch != crate::browser_session::generation() {
+            return;
+        }
+        if let Ok(value) = serde_wasm_bindgen::to_value(payload) {
+            let _ = self.on_status.call1(&JsValue::NULL, &value);
+        }
+    }
+
+    fn stop_explicit(&self) {
+        let should_emit = self.reconnect_state.borrow_mut().mark_explicit_close();
+        self.reconnecting.set(false);
+        self.detach_socket();
+        if should_emit {
+            self.emit_status(&crate::ws_reconnect::WsStatusPayload::simple("closed"));
+        }
+    }
+
+    fn handle_disconnect(
+        self: &std::rc::Rc<Self>,
+        kind: &str,
+        code: Option<u16>,
+        reason: Option<String>,
+        was_clean: Option<bool>,
+    ) {
+        self.detach_socket();
+
+        if self.session_epoch != crate::browser_session::generation() {
+            return;
+        }
+
+        let action = self
+            .reconnect_state
+            .borrow_mut()
+            .on_disconnect(kind, code, reason, was_clean);
+
+        match action {
+            crate::ws_reconnect::DisconnectAction::Ignore => {}
+            crate::ws_reconnect::DisconnectAction::StopPermanent { status } => {
+                self.reconnecting.set(false);
+                self.emit_status(&status);
+            }
+            crate::ws_reconnect::DisconnectAction::Exhausted {
+                diagnostic,
+                terminal,
+            } => {
+                self.reconnecting.set(false);
+                self.emit_status(&diagnostic);
+                self.emit_status(&terminal);
+            }
+            crate::ws_reconnect::DisconnectAction::ScheduleRetry {
+                diagnostic,
+                reconnecting,
+                delay_ms,
+            } => {
+                self.emit_status(&diagnostic);
+                if !self.reconnecting.replace(true) {
+                    self.emit_status(&reconnecting);
+                    self.spawn_reconnect(delay_ms);
+                }
+            }
+        }
+    }
+
+    fn attach_socket(self: &std::rc::Rc<Self>, ws: WebSocket) {
+        self.detach_socket();
+        let gen = self.socket_gen.get();
+
+        // Receive binary frames as ArrayBuffer so we can cheaply convert them to
+        // a Rust Vec<u8> via js_sys::Uint8Array::new(&data).to_vec().
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+        // onopen — notify the caller that the connection is established.
+        let inner_open = self.clone();
+        let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            if inner_open.socket_gen.get() != gen
+                || inner_open.reconnect_state.borrow().is_explicitly_closed()
+            {
+                return;
+            }
+            inner_open.reconnect_state.borrow_mut().on_open();
+            inner_open.emit_status(&crate::ws_reconnect::WsStatusPayload::simple("connected"));
+        });
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+
+        // onerror — surface structured error status and schedule backoff if retryable.
+        let inner_err = self.clone();
+        let on_error = Closure::<dyn FnMut(ErrorEvent)>::new(move |event: ErrorEvent| {
+            if inner_err.socket_gen.get() != gen {
+                return;
+            }
+            let msg = event.message();
+            let reason = if msg.is_empty() {
+                "WebSocket connection error".to_string()
+            } else {
+                msg
+            };
+            inner_err.handle_disconnect("error", None, Some(reason), None);
+        });
+        ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+        // onclose — surface close code/reason and schedule backoff if retryable.
+        let inner_close = self.clone();
+        let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+            if inner_close.socket_gen.get() != gen {
+                return;
+            }
+            let code = event.code();
+            let raw_reason = event.reason();
+            let reason = if raw_reason.is_empty() {
+                None
+            } else {
+                Some(raw_reason)
+            };
+            inner_close.handle_disconnect(
+                "disconnected",
+                Some(code),
+                reason,
+                Some(event.was_clean()),
+            );
+        });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+
+        // onmessage — decode the DAG-CBOR frame and dispatch to the right callback.
+        let inner_msg = self.clone();
+        let on_message_handler =
+            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                if inner_msg.socket_gen.get() != gen {
+                    return;
+                }
+                let data = event.data();
+                let bytes = js_sys::Uint8Array::new(&data).to_vec();
+
+                match handle_frame(&bytes, &inner_msg.convo_id) {
+                    Ok(Some(FrameOutput::Message(msg))) => match serde_wasm_bindgen::to_value(&msg)
+                    {
+                        Ok(js_msg) => {
+                            let _ = inner_msg.on_message.call1(&JsValue::NULL, &js_msg);
+                        }
+                        Err(e) => {
+                            web_sys::console::warn_1(&JsValue::from_str(&format!(
+                                "[catmos-ws] Failed to serialize UiMessage: {}",
+                                e
+                            )));
+                        }
+                    },
+                    Ok(Some(FrameOutput::Event(_kind, js_val))) => {
+                        let _ = inner_msg.on_event.call1(&JsValue::NULL, &js_val);
+                    }
+                    Ok(None) => {
+                        // Intentionally ignored frame type (typing, readdition, etc.)
+                    }
+                    Err(e) => {
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "[catmos-ws] Frame decode error: {}",
+                            e
+                        )));
+                    }
+                }
+            });
+        ws.set_onmessage(Some(on_message_handler.as_ref().unchecked_ref()));
+
+        *self.active.borrow_mut() = Some(ActiveWs {
+            ws,
+            _on_open: on_open,
+            _on_message: on_message_handler,
+            _on_error: on_error,
+            _on_close: on_close,
+        });
+    }
+
+    fn spawn_reconnect(self: &std::rc::Rc<Self>, initial_delay_ms: u32) {
+        let inner = self.clone();
+        crate::browser_session::spawn(async move {
+            let mut delay_ms = initial_delay_ms;
+            loop {
+                crate::ws_reconnect::sleep_ms(delay_ms).await;
+
+                if inner.reconnect_state.borrow().is_permanently_stopped()
+                    || inner.session_epoch != crate::browser_session::generation()
+                {
+                    inner.reconnecting.set(false);
+                    return;
+                }
+
+                match fetch_subscription_ticket(&inner.base_url, &inner.auth_token, &inner.convo_id)
+                    .await
+                {
+                    Ok((ws_endpoint, ticket)) => {
+                        if inner.reconnect_state.borrow().is_permanently_stopped()
+                            || inner.session_epoch != crate::browser_session::generation()
+                        {
+                            inner.reconnecting.set(false);
+                            return;
+                        }
+                        let ws_url = format!(
+                            "{}?convoId={}&ticket={}",
+                            ws_endpoint, inner.convo_id, ticket
+                        );
+                        match WebSocket::new(&ws_url) {
+                            Ok(ws) => {
+                                inner.attach_socket(ws);
+                                inner.reconnecting.set(false);
+                                return;
+                            }
+                            Err(e) => {
+                                let action = inner.reconnect_state.borrow_mut().on_disconnect(
+                                    "error",
+                                    None,
+                                    Some(format!("WebSocket construction failed: {e:?}")),
+                                    None,
+                                );
+                                match action {
+                                    crate::ws_reconnect::DisconnectAction::ScheduleRetry {
+                                        diagnostic,
+                                        reconnecting,
+                                        delay_ms: next_delay,
+                                    } => {
+                                        inner.emit_status(&diagnostic);
+                                        inner.emit_status(&reconnecting);
+                                        delay_ms = next_delay;
+                                    }
+                                    crate::ws_reconnect::DisconnectAction::StopPermanent {
+                                        status,
+                                    } => {
+                                        inner.reconnecting.set(false);
+                                        inner.emit_status(&status);
+                                        return;
+                                    }
+                                    crate::ws_reconnect::DisconnectAction::Exhausted {
+                                        diagnostic,
+                                        terminal,
+                                    } => {
+                                        inner.reconnecting.set(false);
+                                        inner.emit_status(&diagnostic);
+                                        inner.emit_status(&terminal);
+                                        return;
+                                    }
+                                    crate::ws_reconnect::DisconnectAction::Ignore => {
+                                        inner.reconnecting.set(false);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        let action = inner.reconnect_state.borrow_mut().on_disconnect(
+                            "error",
+                            None,
+                            Some(err_msg),
+                            None,
+                        );
+                        match action {
+                            crate::ws_reconnect::DisconnectAction::ScheduleRetry {
+                                diagnostic,
+                                reconnecting,
+                                delay_ms: next_delay,
+                            } => {
+                                inner.emit_status(&diagnostic);
+                                inner.emit_status(&reconnecting);
+                                delay_ms = next_delay;
+                            }
+                            crate::ws_reconnect::DisconnectAction::StopPermanent { status } => {
+                                inner.reconnecting.set(false);
+                                inner.emit_status(&status);
+                                return;
+                            }
+                            crate::ws_reconnect::DisconnectAction::Exhausted {
+                                diagnostic,
+                                terminal,
+                            } => {
+                                inner.reconnecting.set(false);
+                                inner.emit_status(&diagnostic);
+                                inner.emit_status(&terminal);
+                                return;
+                            }
+                            crate::ws_reconnect::DisconnectAction::Ignore => {
+                                inner.reconnecting.set(false);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn fetch_subscription_ticket(
+    base_url: &str,
+    auth_token: &str,
+    convo_id: &str,
+) -> Result<(String, String), String> {
+    let client = reqwest::Client::new();
+    let ticket_resp = client
+        .post(format!(
+            "{}/xrpc/blue.catbird.chat.getSubscriptionTicket",
+            base_url
+        ))
+        .bearer_auth(auth_token)
+        .json(&serde_json::json!({ "convoId": convo_id }))
+        .send()
+        .await
+        .map_err(|e| format!("Ticket request failed: {}", e))?;
+
+    if !ticket_resp.status().is_success() {
+        let status = ticket_resp.status();
+        let body = ticket_resp.text().await.unwrap_or_default();
+        return Err(format!("Ticket request returned {}: {}", status, body));
+    }
+
+    let ticket_data: serde_json::Value = ticket_resp
+        .json()
+        .await
+        .map_err(|e| format!("Ticket JSON parse failed: {}", e))?;
+
+    let ticket = ticket_data["ticket"]
+        .as_str()
+        .ok_or_else(|| "No 'ticket' field in ticket response".to_string())?
+        .to_string();
+    let ws_endpoint = ticket_data["endpoint"]
+        .as_str()
+        .ok_or_else(|| "No 'endpoint' field in ticket response".to_string())?
+        .to_string();
+    Ok((ws_endpoint, ticket))
+}
+
+/// A live browser WebSocket subscription with structured close/error diagnostics
+/// and bounded exponential backoff reconnection.
+///
+/// Call [`WsSubscription::close`] to disconnect cleanly and cancel retries.
+#[wasm_bindgen]
+pub struct WsSubscription {
+    inner: std::rc::Rc<WsSubscriptionInner>,
+}
+
 #[wasm_bindgen]
 impl WsSubscription {
-    /// Close the underlying WebSocket connection.
+    /// Close the underlying WebSocket connection and stop any pending reconnects.
     pub fn close(&self) {
-        // Ignore the result — the socket may already be closing.
-        let _ = self.ws.close();
+        self.inner.stop_explicit();
     }
 
     /// Returns `true` if the WebSocket is in the `OPEN` (1) state.
     pub fn is_open(&self) -> bool {
-        self.ws.ready_state() == WebSocket::OPEN
+        self.inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.ws.ready_state() == WebSocket::OPEN)
+    }
+}
+
+impl Drop for WsSubscription {
+    fn drop(&mut self) {
+        self.inner.stop_explicit();
     }
 }
 
@@ -1330,8 +1694,9 @@ impl WsSubscription {
 ///   on every text, system, or encrypted-placeholder frame.
 /// - `on_event` — JS callback invoked with `{type: string, data: any}` for
 ///   reaction, read-receipt, and group-refresh events.
-/// - `on_status` — JS callback invoked with a plain string:
-///   `"connected"`, `"disconnected"`, or `"error"`.
+/// - `on_status` — JS callback invoked with a structured status object containing
+///   `type` (`"connected"`, `"disconnected"`, `"reconnecting"`, `"error"`, `"closed"`),
+///   plus close `code`, `reason`, `wasClean`, `category`, and `retryable` diagnostics.
 ///
 /// # Errors
 /// Returns `Err(JsValue)` when the ticket HTTP request fails, the ticket
@@ -1345,128 +1710,29 @@ async fn connect(
     on_event: Function,
     on_status: Function,
 ) -> Result<WsSubscription, JsValue> {
-    // ------------------------------------------------------------------
-    // 1. Request a subscription ticket from the MLS delivery service.
-    // ------------------------------------------------------------------
-    let client = reqwest::Client::new();
-    let ticket_resp = client
-        .post(format!(
-            "{}/xrpc/blue.catbird.chat.getSubscriptionTicket",
-            base_url
-        ))
-        .bearer_auth(&auth_token)
-        .json(&serde_json::json!({ "convoId": convo_id }))
-        .send()
+    let (ws_endpoint, ticket) = fetch_subscription_ticket(&base_url, &auth_token, &convo_id)
         .await
-        .map_err(|e| JsValue::from_str(&format!("Ticket request failed: {}", e)))?;
+        .map_err(|e| JsValue::from_str(&e))?;
 
-    if !ticket_resp.status().is_success() {
-        let status = ticket_resp.status();
-        let body = ticket_resp.text().await.unwrap_or_default();
-        return Err(JsValue::from_str(&format!(
-            "Ticket request returned {}: {}",
-            status, body
-        )));
-    }
-
-    let ticket_data: serde_json::Value = ticket_resp
-        .json()
-        .await
-        .map_err(|e| JsValue::from_str(&format!("Ticket JSON parse failed: {}", e)))?;
-
-    let ticket = ticket_data["ticket"]
-        .as_str()
-        .ok_or_else(|| JsValue::from_str("No 'ticket' field in ticket response"))?;
-    let ws_endpoint = ticket_data["endpoint"]
-        .as_str()
-        .ok_or_else(|| JsValue::from_str("No 'endpoint' field in ticket response"))?;
-
-    // ------------------------------------------------------------------
-    // 2. Build the WebSocket URL.
-    // ------------------------------------------------------------------
     let ws_url = format!("{}?convoId={}&ticket={}", ws_endpoint, convo_id, ticket);
-
-    // ------------------------------------------------------------------
-    // 3. Create the browser WebSocket.
-    // ------------------------------------------------------------------
     let ws = WebSocket::new(&ws_url)
         .map_err(|e| JsValue::from_str(&format!("WebSocket construction failed: {:?}", e)))?;
 
-    // Receive binary frames as ArrayBuffer so we can cheaply convert them to
-    // a Rust Vec<u8> via js_sys::Uint8Array::new(&data).to_vec().
-    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-
-    // ------------------------------------------------------------------
-    // 4. Wire event handlers.
-    // ------------------------------------------------------------------
-
-    // onopen — notify the caller that the connection is established.
-    let on_status_open = on_status.clone();
-    let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
-        let _ = on_status_open.call1(&JsValue::NULL, &JsValue::from_str("connected"));
+    let inner = std::rc::Rc::new(WsSubscriptionInner {
+        convo_id,
+        base_url,
+        auth_token,
+        session_epoch: crate::browser_session::generation(),
+        on_message,
+        on_event,
+        on_status,
+        active: std::cell::RefCell::new(None),
+        socket_gen: std::cell::Cell::new(0),
+        reconnecting: std::cell::Cell::new(false),
+        reconnect_state: std::cell::RefCell::new(crate::ws_reconnect::ReconnectState::default()),
     });
-    ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
-    // onerror — surface as status "error".
-    let on_status_err = on_status.clone();
-    let on_error = Closure::<dyn FnMut(ErrorEvent)>::new(move |_: ErrorEvent| {
-        let _ = on_status_err.call1(&JsValue::NULL, &JsValue::from_str("error"));
-    });
-    ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    inner.attach_socket(ws);
 
-    // onclose — surface as status "disconnected".
-    let on_status_close = on_status.clone();
-    let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_: CloseEvent| {
-        let _ = on_status_close.call1(&JsValue::NULL, &JsValue::from_str("disconnected"));
-    });
-    ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-
-    // onmessage — decode the DAG-CBOR frame and dispatch to the right callback.
-    let convo_id_for_handler = convo_id.clone();
-    let on_message_cb = on_message.clone();
-    let on_event_cb = on_event.clone();
-    let on_message_handler = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-        // event.data() is a JsValue wrapping an ArrayBuffer (because we set
-        // binary_type = Arraybuffer above).
-        let data = event.data();
-        let bytes = js_sys::Uint8Array::new(&data).to_vec();
-
-        match handle_frame(&bytes, &convo_id_for_handler) {
-            Ok(Some(FrameOutput::Message(msg))) => match serde_wasm_bindgen::to_value(&msg) {
-                Ok(js_msg) => {
-                    let _ = on_message_cb.call1(&JsValue::NULL, &js_msg);
-                }
-                Err(e) => {
-                    web_sys::console::warn_1(&JsValue::from_str(&format!(
-                        "[catmos-ws] Failed to serialize UiMessage: {}",
-                        e
-                    )));
-                }
-            },
-            Ok(Some(FrameOutput::Event(_kind, js_val))) => {
-                let _ = on_event_cb.call1(&JsValue::NULL, &js_val);
-            }
-            Ok(None) => {
-                // Intentionally ignored frame type (typing, readdition, etc.)
-            }
-            Err(e) => {
-                web_sys::console::warn_1(&JsValue::from_str(&format!(
-                    "[catmos-ws] Frame decode error: {}",
-                    e
-                )));
-            }
-        }
-    });
-    ws.set_onmessage(Some(on_message_handler.as_ref().unchecked_ref()));
-
-    // ------------------------------------------------------------------
-    // 5. Return the subscription handle, keeping all closures alive.
-    // ------------------------------------------------------------------
-    Ok(WsSubscription {
-        ws,
-        _on_open: on_open,
-        _on_message: on_message_handler,
-        _on_error: on_error,
-        _on_close: on_close,
-    })
+    Ok(WsSubscription { inner })
 }

@@ -8,7 +8,7 @@ name: Publish rustdoc
 
 'on':
   push:
-    branches: [main, agy/catbird-mls-web-labyrinth-20261120]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -30,37 +30,42 @@ jobs:
         with:
           path: catbird-mls-web
           persist-credentials: false
+      - name: Load pinned sibling commits
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catbird-mls-web/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 061810ff8a32c7aff06b36250c1564902f7296f7
+          ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
+          ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+          ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: 619743d72809d85a1a95cb99f984430582d9da20
+          ref: ${{ env.PETREL_CATBIRD_REF }}
           path: PetrelCatbird
           persist-credentials: false
       - name: Install Rust toolchain
@@ -93,7 +98,7 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build-site
     runs-on: ubuntu-24.04
     permissions:

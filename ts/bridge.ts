@@ -1,389 +1,777 @@
 /**
- * catbird-mls-web TypeScript bridge — typed async wrappers over WASM exports.
+ * catbird-mls-web TypeScript bridge — typed async wrappers over default WASM exports.
+ *
+ * Safe in both main-thread and Dedicated Worker scopes (never assumes `window`
+ * or `localStorage`).
  *
  * Usage:
- *   import { initMls, setAuth, listConversations } from 'catbird-mls-web/ts/bridge'
+ *   import { openMlsClient, checkOptInStatus } from 'catbird-mls-web/ts/bridge'
  *
- *   await initMls({ baseUrl: 'https://api.catbird.blue' })
- *   setAuth(did, token)
- *   const convos = await listConversations()
+ *   const client = await openMlsClient({
+ *     accountDid: 'did:plc:...',
+ *     deviceId: '...',
+ *     homeDsDid: 'did:web:chat.catbird.blue',
+ *     homeDsEndpoint: 'https://chat.catbird.blue',
+ *     pdsEndpoint: 'https://bsky.social',
+ *     dbKeyHex: '...',
+ *   })
+ *   client.setAuthToken(token)
+ *   const convos = client.listConversationsDetailed()
  */
 
+import type { WasmAuthClient, WasmMlsClient } from 'catbird-mls-web'
 import type {
-  InitConfig,
-  Conversation,
-  Message,
+  AuthClientConfig,
+  ConversationRow,
+  CreateGroupParams,
+  DetailedConversationView,
+  EnrollmentReceipt,
+  GatewayResponse,
   GroupMember,
-  ProfileView,
-  SearchResult,
+  GroupMetadataRow,
+  LabyrinthBackupStatus,
+  MessageRow,
+  MlsClientConfig,
   OptInStatus,
+  PdsExchangeParams,
+  PdsExchangeResponse,
+  PreparedCleanChatRequest,
+  ProfileView,
+  PublicApiConfig,
+  RequestRow,
+  SearchResult,
+  SignedInAccount,
+  SpacesEligibilityStatus,
 } from './types'
 
 export type {
-  InitConfig,
-  Conversation,
-  Message,
+  AuthClientConfig,
+  ConversationRow,
+  CreateGroupParams,
+  DetailedConversationView,
+  EnrollmentReceipt,
+  GatewayResponse,
   GroupMember,
-  ProfileView,
-  SearchResult,
+  GroupMetadataRow,
+  LabyrinthBackupStatus,
+  MessageRow,
+  MlsClientConfig,
   OptInStatus,
+  PdsExchangeParams,
+  PdsExchangeResponse,
+  PreparedCleanChatRequest,
+  ProfileView,
+  PublicApiConfig,
+  RequestRow,
+  SearchResult,
+  SignedInAccount,
+  SpacesEligibilityStatus,
 }
+
+export type WasmModule = typeof import('catbird-mls-web')
+
+/** Matches `DEFAULT_PUBLIC_PROXY_DID` in `src/lib.rs`. */
+export const DEFAULT_PROXY_DID = 'did:web:chat.catbird.blue#atproto_mls'
 
 // ---------------------------------------------------------------------------
 // Lazy WASM loader
 // ---------------------------------------------------------------------------
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type WasmModuleLoader = () => Promise<any>
-
-const defaultWasmLoader: WasmModuleLoader = () => import('catbird-mls-web')
-
-let _wasmLoader: WasmModuleLoader = defaultWasmLoader
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let _wasmReady: Promise<any> | null = null
+let _wasmReady: Promise<WasmModule> | null = null
+let _wasmImporter: () => Promise<WasmModule> = () => import('catbird-mls-web')
 
 /**
- * Lazily load the catbird-mls-web WASM binary and return the module exports.
- * Safe to call multiple times — only loads once, while transient load
- * failures reset the cached promise so a later call can retry cleanly.
+ * Lazily load the catbird-mls-web WASM binary and return the typed module exports.
+ * Safe to call multiple times — only loads once. If loading or initialization
+ * fails, the cached promise is cleared so the next call retries cleanly.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function getWasm(): Promise<any> {
+export async function getWasm(): Promise<WasmModule> {
   if (!_wasmReady) {
-    _wasmReady = _wasmLoader()
+    const pending = _wasmImporter()
       .then(async (mod) => {
         await mod.default()
         return mod
       })
-      .catch((err) => {
-        _wasmReady = null
+      .catch((err: unknown) => {
+        if (_wasmReady === pending) {
+          _wasmReady = null
+        }
         throw err
       })
+    _wasmReady = pending
   }
   return _wasmReady
 }
 
 /**
- * Override or reset the lazy WASM module loader for isolated unit tests.
+ * Clear the cached WASM module promise. Intended for tests or explicit recovery.
  */
-export function setWasmLoaderForTests(loader?: WasmModuleLoader | null): void {
+export function resetWasmModule(): void {
   _wasmReady = null
-  _wasmLoader = loader ?? defaultWasmLoader
 }
 
-// ---------------------------------------------------------------------------
-// Init
-// ---------------------------------------------------------------------------
-
 /**
- * Initialize the MLS WASM module. Must be called once at app startup.
- *
- * Loads the WASM binary, then calls `catbird_mls_init(config)`.
+ * Override the dynamic importer used by `getWasm()` (or pass `undefined` to
+ * restore the default `import('catbird-mls-web')`). Resets cached load state.
  */
-export async function initMls(config: InitConfig): Promise<void> {
-  const wasm = await getWasm()
-  await wasm.catbird_mls_init(config)
+export function setWasmImporter(
+  importer?: () => Promise<WasmModule>,
+): void {
+  _wasmImporter = importer ?? (() => import('catbird-mls-web'))
+  _wasmReady = null
 }
 
 /**
- * Smoke test — returns "catbird-mls-web ready" if WASM loaded successfully.
+ * Back-compatible alias for `setWasmImporter` accepting `null` to reset the
+ * lazy WASM module loader in isolated unit tests.
+ */
+export function setWasmLoaderForTests(
+  loader?: (() => Promise<unknown>) | null,
+): void {
+  setWasmImporter(
+    loader ? () => loader() as Promise<WasmModule> : undefined,
+  )
+}
+// ---------------------------------------------------------------------------
+// Module diagnostics & public API helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Smoke test — returns `"catbird-mls-web ready"` if WASM loaded successfully.
  */
 export async function ping(): Promise<string> {
   const wasm = await getWasm()
   return wasm.catbird_mls_ping()
 }
 
-// ---------------------------------------------------------------------------
-// Auth injection
-// ---------------------------------------------------------------------------
+/**
+ * Active Catbird Chat local storage data generation stamp.
+ */
+export async function getChatDataGeneration(): Promise<string> {
+  const wasm = await getWasm()
+  return wasm.catbird_mls_chat_data_generation()
+}
 
 /**
- * Set auth credentials. The host app calls this after its own login flow.
- * Persists the session to localStorage for future restores.
+ * Active Catbird Chat MLS cipher suite name.
  */
-export async function setAuth(did: string, token: string): Promise<void> {
+export async function getCiphersuiteName(): Promise<string> {
   const wasm = await getWasm()
+  return wasm.catbird_mls_ciphersuite_name()
+}
+
+/**
+ * Configure the delivery service base URL and optional `atproto-proxy` DID for
+ * standalone public API helpers such as `checkOptInStatus`.
+ */
+export async function configurePublicApi(
+  config: PublicApiConfig,
+): Promise<void> {
+  const wasm = await getWasm()
+  wasm.catbird_mls_configure_public_api(
+    config.baseUrl,
+    config.proxyDid ?? null,
+  )
+}
+
+/**
+ * Set bearer auth credentials for standalone public API helpers. Optionally
+ * configures `baseUrl` and `proxyDid` in the same call.
+ */
+export async function setAuth(
+  did: string,
+  token: string,
+  config?: PublicApiConfig,
+): Promise<void> {
+  const wasm = await getWasm()
+  if (config) {
+    wasm.catbird_mls_configure_public_api(
+      config.baseUrl,
+      config.proxyDid ?? null,
+    )
+  }
   wasm.catbird_mls_set_auth(did, token)
 }
 
 /**
- * Clear auth credentials and session storage.
+ * Clear standalone public API auth credentials (both bearer and Petrel OAuth).
  */
 export async function clearAuth(): Promise<void> {
   const wasm = await getWasm()
   wasm.catbird_mls_clear_auth()
 }
 
-/**
- * Try to restore a previously saved session from localStorage.
- * Returns true if a session was restored, false otherwise.
- */
-export async function tryRestoreSession(): Promise<boolean> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_try_restore_session()
-}
-
-// ---------------------------------------------------------------------------
-// Conversations
-// ---------------------------------------------------------------------------
-
-export async function listConversations(): Promise<Conversation[]> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_list_conversations()
-}
-
-export async function createConversation(
-  name: string,
-  memberDids: string[],
-): Promise<Conversation> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_create_conversation(name, memberDids)
-}
-
-export async function subscribe(
-  convoId: string,
-  onMessage: (msg: string) => void,
-  onEvent: (evt: string) => void,
-  onStatus: (status: string) => void,
-): Promise<{ close(): void }> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_subscribe(convoId, onMessage, onEvent, onStatus)
-}
-
-export async function unsubscribe(
-  convoId: string,
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_unsubscribe(convoId)
-}
-
-// ---------------------------------------------------------------------------
-// Messages
-// ---------------------------------------------------------------------------
-
-export async function sendMessage(
-  convoId: string,
-  content: string,
-): Promise<Message> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_send_message(convoId, content)
-}
-
-export async function messages(
-  convoId: string,
-  before?: string,
-): Promise<Message[]> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_messages(convoId, before)
-}
-
-export async function fetchNewMessages(
-  convoId: string,
-): Promise<Message[]> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_fetch_new_messages(convoId)
-}
-
-export async function sendReaction(
-  conversationId: string,
-  messageId: string,
-  emoji: string,
-  action: 'add' | 'remove',
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_send_reaction(conversationId, messageId, emoji, action)
-}
-
-export async function updateCursor(
-  conversationId: string,
-  cursor: string,
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_update_cursor(conversationId, cursor)
-}
-
-// ---------------------------------------------------------------------------
-// Members
-// ---------------------------------------------------------------------------
-
-export async function getMembers(
-  conversationId: string,
-): Promise<GroupMember[]> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_get_members(conversationId)
-}
-
-export async function addParticipants(
-  conversationId: string,
-  targetDid: string,
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_add_participants(conversationId, targetDid)
-}
-
-export async function demoteMember(
-  conversationId: string,
-  targetDid: string,
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_demote_member(conversationId, targetDid)
-}
-
-export async function removeParticipants(
-  conversationId: string,
-  targetDid: string,
-): Promise<void> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_remove_participants(conversationId, targetDid)
-}
-
-// ---------------------------------------------------------------------------
-// Profiles & Search
-// ---------------------------------------------------------------------------
-
 export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
   const wasm = await getWasm()
-  return wasm.catbird_mls_get_profiles(dids)
+  return (await wasm.catbird_mls_get_profiles(dids)) as ProfileView[]
 }
 
 export async function searchUsers(query: string): Promise<SearchResult[]> {
   const wasm = await getWasm()
-  return wasm.catbird_mls_search_users(query)
+  return (await wasm.catbird_mls_search_users(query)) as SearchResult[]
 }
 
 export async function checkOptInStatus(
   dids: string[],
 ): Promise<OptInStatus[]> {
   const wasm = await getWasm()
-  return wasm.catbird_mls_check_opt_in_status(dids)
+  return (await wasm.catbird_mls_check_opt_in_status(dids)) as OptInStatus[]
+}
+
+export async function parseInviteLinkUrl(
+  rawUrlOrFragment: string,
+): Promise<unknown> {
+  const wasm = await getWasm()
+  return wasm.parseInviteLinkUrl(rawUrlOrFragment)
+}
+
+export async function parseQrRendezvousPayload(
+  qrJson: string,
+): Promise<unknown> {
+  const wasm = await getWasm()
+  return wasm.parseQrRendezvousPayload(qrJson)
 }
 
 // ---------------------------------------------------------------------------
-// Group metadata (encrypted-only path; MLS metadata cutover)
+// WasmAuthClient typed wrapper
 // ---------------------------------------------------------------------------
 
 /**
- * Decrypted group metadata payload returned by `bootstrapGroupMetadata`
- * and `getGroupMetadata`. Mirrors `GroupMetadataV1` in the Rust core.
- *
- * `avatarBytesBase64` is the raw decoded avatar image bytes encoded as
- * base64 — render via `Blob`/`URL.createObjectURL`. See
- * `avatarBytesToObjectUrl` below.
+ * Compute the full scoped OAuth permission string for the given delivery service DID.
  */
-export interface GroupMetadata {
-  title: string
-  description: string
-  avatarBlobLocator?: string | null
-  avatarContentType?: string | null
-  avatarBytesBase64?: string | null
-  metadataVersion?: number
-  epoch?: number
+export async function getOAuthScope(
+  deliveryServiceDid: string,
+): Promise<string> {
+  const wasm = await getWasm()
+  return wasm.WasmAuthClient.oauthScope(deliveryServiceDid)
 }
 
-export interface UpdateMetadataResult {
-  commitBytes: string
-  ciphertext: string
-  reference: {
-    schema: string
-    metadata_version: number
-    blob_locator: string
-    ciphertext_hash: number[]
+/**
+ * Typed wrapper around `WasmAuthClient` (Petrel direct DPoP-bound OAuth).
+ */
+export class AuthClientBridge {
+  readonly raw: WasmAuthClient
+
+  constructor(raw: WasmAuthClient) {
+    this.raw = raw
   }
-  metadataVersion: number
-  epoch: number
+
+  startLogin(identifier: string): Promise<string> {
+    return this.raw.startLogin(identifier)
+  }
+
+  async completeLogin(callbackUrl: string): Promise<SignedInAccount> {
+    return (await this.raw.completeLogin(callbackUrl)) as SignedInAccount
+  }
+
+  async restoreSession(): Promise<SignedInAccount | null> {
+    const result = (await this.raw.restoreSession()) as SignedInAccount | null
+    return result ?? null
+  }
+
+  logout(did: string): Promise<void> {
+    return this.raw.logout(did)
+  }
+
+  serviceToken(
+    did: string,
+    audience: string,
+    method: string,
+  ): Promise<string> {
+    return this.raw.serviceToken(did, audience, method)
+  }
+
+  async pdsExchange(params: PdsExchangeParams): Promise<PdsExchangeResponse> {
+    return (await this.raw.pdsExchange(
+      params.did,
+      params.method,
+      params.path,
+      params.headers ?? null,
+      params.body ?? null,
+      params.contentType ?? null,
+    )) as PdsExchangeResponse
+  }
+
+  async checkOptInStatus(
+    did: string,
+    homeDsDid: string,
+    homeDsEndpoint: string,
+    dids: string[],
+  ): Promise<OptInStatus[]> {
+    return (await this.raw.checkOptInStatus(
+      did,
+      homeDsDid,
+      homeDsEndpoint,
+      dids,
+    )) as OptInStatus[]
+  }
+
+  free(): void {
+    this.raw.free()
+  }
 }
 
 /**
- * Bootstrap group metadata after a Welcome / external join / commit-merge.
- *
- * Hosts MUST call this:
- *   - After `process_welcome` returns successfully (new group joined).
- *   - After `merge_incoming_commit` for any incoming commit (an
- *     `updateMetadata` commit from a peer is otherwise invisible in JS).
- *   - After `create_external_commit` + merge during rejoin / first-responder
- *     reset bootstrap.
- *
- * Returns `null` if the group has no `MetadataReference` set (typical for
- * groups that haven't yet had an `updateMetadata` commit).
- *
- * The decrypted result is also persisted to the local OPFS-SQLite cache
- * so subsequent `listConversations` / `getGroupMetadata` calls return
- * the title / description / avatar without re-fetching.
+ * Create a new `AuthClientBridge` backed by `WasmAuthClient`.
  */
-export async function bootstrapGroupMetadata(
-  groupIdHex: string,
-): Promise<GroupMetadata | null> {
+export async function createAuthClient(
+  config: AuthClientConfig,
+): Promise<AuthClientBridge> {
   const wasm = await getWasm()
-  const result = await wasm.wasm_bootstrap_group_metadata(groupIdHex)
-  return result ?? null
-}
-
-/**
- * Update a group's title / description / avatar via the encrypted-blob
- * path. Stages a `GroupContextExtensions` commit, sends `updateMetadata`
- * to the server, merges locally, then encrypts and uploads the new blob.
- *
- * `avatarBytes` is raw image bytes (e.g. the contents of a File). If you
- * pass `avatarBytes`, also pass `avatarBlobLocator` (a fresh UUIDv4 lower-
- * case string) and `avatarContentType` (e.g. `"image/jpeg"`).
- */
-export async function updateGroupMetadata(args: {
-  conversationId: string
-  title?: string
-  description?: string
-  avatarBlobLocator?: string
-  avatarContentType?: string
-  avatarBytes?: Uint8Array
-}): Promise<UpdateMetadataResult> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_update_group_metadata(
-    args.conversationId,
-    args.title,
-    args.description,
-    args.avatarBlobLocator,
-    args.avatarContentType,
-    args.avatarBytes,
+  const raw = new wasm.WasmAuthClient(
+    config.clientId ?? null,
+    config.redirectUri ?? null,
+    config.cabUrl ?? null,
+    config.deliveryServiceDid ?? null,
+    config.secretDispatch,
+    config.dpopKeyDispatch,
   )
+  return new AuthClientBridge(raw)
+}
+
+// ---------------------------------------------------------------------------
+// WasmMlsClient typed wrapper
+// ---------------------------------------------------------------------------
+
+function toOptionalBigInt(value?: number | bigint | null): bigint | null {
+  if (value === null || value === undefined) {
+    return null
+  }
+  return typeof value === 'bigint' ? value : BigInt(value)
+}
+
+function unwrapAuthClient(
+  auth: WasmAuthClient | AuthClientBridge,
+): WasmAuthClient {
+  return auth instanceof AuthClientBridge ? auth.raw : auth
 }
 
 /**
- * Read locally cached decrypted metadata for a group. Returns `null` if no
- * bootstrap has run yet for this group.
+ * Typed wrapper around `WasmMlsClient` (the default OPFS-backed MLS client).
  */
-export async function getGroupMetadata(
-  conversationId: string,
-): Promise<GroupMetadata | null> {
-  const wasm = await getWasm()
-  const result = wasm.catbird_mls_get_group_metadata(conversationId)
-  return result ?? null
+export class MlsClientBridge {
+  readonly raw: WasmMlsClient
+
+  constructor(raw: WasmMlsClient) {
+    this.raw = raw
+  }
+
+  accountDid(): string {
+    return this.raw.accountDid()
+  }
+
+  accountDidHash(): string {
+    return this.raw.accountDidHash()
+  }
+
+  deviceId(): string {
+    return this.raw.deviceId()
+  }
+
+  homeDsDid(): string {
+    return this.raw.homeDsDid()
+  }
+
+  homeDsEndpoint(): string {
+    return this.raw.homeDsEndpoint()
+  }
+
+  pdsEndpoint(): string {
+    return this.raw.pdsEndpoint()
+  }
+
+  localStateWasReset(): boolean {
+    return this.raw.localStateWasReset()
+  }
+
+  // Auth attachment
+
+  setAuthToken(token?: string | null): void {
+    this.raw.setAuthToken(token ?? null)
+  }
+
+  setPetrelAuth(auth?: WasmAuthClient | AuthClientBridge | null): void {
+    this.raw.setPetrelAuth(auth ? unwrapAuthClient(auth) : null)
+  }
+
+  bindPetrelAuth(auth: WasmAuthClient | AuthClientBridge): void {
+    this.raw.bindPetrelAuth(unwrapAuthClient(auth))
+  }
+
+  clearPetrelAuth(): void {
+    this.raw.clearPetrelAuth()
+  }
+
+  // Enrollment & devices
+
+  evaluateSpacesEligibility(
+    pdsSupportsSpaces: boolean,
+    grantedScopes: string[],
+  ): SpacesEligibilityStatus {
+    return this.raw.evaluateSpacesEligibility(
+      pdsSupportsSpaces,
+      grantedScopes,
+    ) as SpacesEligibilityStatus
+  }
+
+  async enrollDevice(
+    pdsSupportsSpaces: boolean,
+    grantedScopes: string[],
+  ): Promise<EnrollmentReceipt> {
+    return (await this.raw.enrollDevice(
+      pdsSupportsSpaces,
+      grantedScopes,
+    )) as EnrollmentReceipt
+  }
+
+  isDevicePendingApproval(): boolean {
+    return this.raw.isDevicePendingApproval()
+  }
+
+  isDeviceRecordPending(): boolean {
+    return this.raw.isDeviceRecordPending()
+  }
+
+  approveDevice(targetDeviceId: string): Promise<void> {
+    return this.raw.approveDevice(targetDeviceId)
+  }
+
+  listDevices(): Promise<unknown> {
+    return this.raw.listDevices()
+  }
+
+  revokeDevice(targetDeviceId: string): Promise<unknown> {
+    return this.raw.revokeDevice(targetDeviceId)
+  }
+
+  retireCurrentDevice(): Promise<void> {
+    return this.raw.retireCurrentDevice()
+  }
+
+  deleteAccountData(): Promise<void> {
+    return this.raw.deleteAccountData()
+  }
+
+  replenishKeyPackages(count: number): Promise<number> {
+    return this.raw.replenishKeyPackages(count)
+  }
+
+  // Conversations, messages, members & metadata
+
+  listConversations(
+    beforeUpdatedMs?: number | bigint | null,
+    limit: number = 100,
+  ): ConversationRow[] {
+    return this.raw.listConversations(
+      toOptionalBigInt(beforeUpdatedMs),
+      limit,
+    ) as ConversationRow[]
+  }
+
+  listConversationsDetailed(
+    beforeUpdatedMs?: number | bigint | null,
+    limit: number = 100,
+  ): DetailedConversationView[] {
+    return this.raw.listConversationsDetailed(
+      toOptionalBigInt(beforeUpdatedMs),
+      limit,
+    ) as DetailedConversationView[]
+  }
+
+  listMessages(
+    conversationId: string,
+    beforeSeq?: number | bigint | null,
+    limit: number = 50,
+  ): MessageRow[] {
+    return this.raw.listMessages(
+      conversationId,
+      toOptionalBigInt(beforeSeq),
+      limit,
+    ) as MessageRow[]
+  }
+
+  listRequests(consentFilter?: string | null): RequestRow[] {
+    return this.raw.listRequests(consentFilter ?? null) as RequestRow[]
+  }
+
+  listMembers(conversationId: string): GroupMember[] {
+    return this.raw.listMembers(conversationId) as GroupMember[]
+  }
+
+  getGroupMetadata(conversationId: string): GroupMetadataRow | null {
+    const result = this.raw.getGroupMetadata(
+      conversationId,
+    ) as GroupMetadataRow | null
+    return result ?? null
+  }
+
+  async createGroup(params: CreateGroupParams): Promise<ConversationRow> {
+    return (await this.raw.createGroup(
+      params.conversationId,
+      params.sequencerDid,
+      params.memberDids ?? [],
+      params.title ?? null,
+      params.description ?? null,
+    )) as ConversationRow
+  }
+
+  async addGroupMembers(
+    conversationId: string,
+    memberDids: string[],
+  ): Promise<ConversationRow> {
+    return (await this.raw.addGroupMembers(
+      conversationId,
+      memberDids,
+    )) as ConversationRow
+  }
+
+  async sendMessage(
+    conversationId: string,
+    messageId: string,
+    text: string,
+  ): Promise<MessageRow> {
+    return (await this.raw.sendMessage(
+      conversationId,
+      messageId,
+      text,
+    )) as MessageRow
+  }
+
+  leaveConversation(conversationId: string): Promise<unknown> {
+    return this.raw.leaveConversation(conversationId)
+  }
+
+  removeGroupMember(
+    conversationId: string,
+    targetDid: string,
+  ): Promise<void> {
+    return this.raw.removeGroupMember(false, conversationId, targetDid)
+  }
+
+  async updateGroupMetadata(
+    conversationId: string,
+    title: string,
+    description: string,
+  ): Promise<GroupMetadataRow> {
+    return (await this.raw.updateGroupMetadata(
+      conversationId,
+      title,
+      description,
+    )) as GroupMetadataRow
+  }
+
+  acceptDirectRequest(requestId: string): Promise<void> {
+    return this.raw.acceptDirectRequest(requestId)
+  }
+
+  declineDirectRequest(requestId: string): Promise<void> {
+    return this.raw.declineDirectRequest(requestId)
+  }
+
+  // Sync, live events & read state
+
+  sync(): Promise<number> {
+    return this.raw.sync()
+  }
+
+  syncForPoll(): Promise<number> {
+    return this.raw.syncForPoll()
+  }
+
+  syncJoinedConversations(): Promise<number> {
+    return this.raw.syncJoinedConversations()
+  }
+
+  syncConversation(conversationId: string): Promise<number> {
+    return this.raw.syncConversation(conversationId)
+  }
+
+  warmSendServiceAuth(): Promise<boolean> {
+    return this.raw.warmSendServiceAuth()
+  }
+
+  ingestLiveEvent(eventJson: string): Promise<unknown> {
+    return this.raw.ingestLiveEvent(eventJson)
+  }
+
+  prepareSubscriptionTicket(): Promise<unknown> {
+    return this.raw.prepareSubscriptionTicket()
+  }
+
+  acknowledgeEntriesUpTo(
+    conversationId: string,
+    upToSeq: number | bigint,
+  ): Promise<void> {
+    const seq = typeof upToSeq === 'bigint' ? upToSeq : BigInt(upToSeq)
+    return this.raw.acknowledgeEntriesUpTo(conversationId, seq)
+  }
+
+  getReadState(conversationId: string): Promise<unknown> {
+    return this.raw.getReadState(conversationId)
+  }
+
+  advanceReadState(
+    conversationId: string,
+    candidateSeq: number | bigint,
+  ): Promise<unknown> {
+    const seq =
+      typeof candidateSeq === 'bigint' ? candidateSeq : BigInt(candidateSeq)
+    return this.raw.advanceReadState(conversationId, seq)
+  }
+
+  listReadStates(): Promise<unknown> {
+    return this.raw.listReadStates()
+  }
+
+  // Archive / Labyrinth
+
+  labyrinthStatus(): LabyrinthBackupStatus | null {
+    const result = this.raw.labyrinthStatus() as LabyrinthBackupStatus | null
+    return result ?? null
+  }
+
+  flushLabyrinthQueue(): Promise<number> {
+    return this.raw.flushLabyrinthQueue()
+  }
+
+  enableLabyrinthLive(): Promise<unknown> {
+    return this.raw.enableLabyrinthLive()
+  }
+
+  createRecoveryCodeLive(): Promise<string> {
+    return this.raw.createRecoveryCodeLive()
+  }
+
+  restoreWithRecoveryCodeLive(code: string): Promise<unknown> {
+    return this.raw.restoreWithRecoveryCodeLive(code)
+  }
+
+  setHistoryBackupEnabled(
+    conversationId: string,
+    enabled: boolean,
+  ): Promise<MessageRow> {
+    return this.raw.setHistoryBackupEnabled(
+      conversationId,
+      enabled,
+    ) as Promise<MessageRow>
+  }
+
+  // Attachments
+
+  uploadConversationAttachment(
+    conversationId: string,
+    plaintext: Uint8Array,
+    mimeType: string,
+  ): Promise<unknown> {
+    return this.raw.uploadConversationAttachment(
+      conversationId,
+      plaintext,
+      mimeType,
+    )
+  }
+
+  downloadConversationAttachment(
+    locator: string,
+    symmetricKey: Uint8Array,
+    iv: Uint8Array,
+    expectedSha256?: Uint8Array | null,
+  ): Promise<Uint8Array> {
+    return this.raw.downloadConversationAttachment(
+      locator,
+      symmetricKey,
+      iv,
+      expectedSha256 ?? null,
+    )
+  }
+
+  // Invite links
+
+  createInviteLink(input: unknown): Promise<unknown> {
+    return this.raw.createInviteLink(input)
+  }
+
+  listInviteLinks(
+    conversationId: string,
+    includeRevoked: boolean = false,
+  ): Promise<unknown> {
+    return this.raw.listInviteLinks(conversationId, includeRevoked)
+  }
+
+  revokeInviteLink(
+    conversationId: string,
+    inviteLinkId: string,
+  ): Promise<void> {
+    return this.raw.revokeInviteLink(conversationId, inviteLinkId)
+  }
+
+  previewInviteLink(rawUrlOrFragment: string): Promise<unknown> {
+    return this.raw.previewInviteLink(rawUrlOrFragment)
+  }
+
+  redeemInviteLink(rawUrlOrFragment: string): Promise<unknown> {
+    return this.raw.redeemInviteLink(rawUrlOrFragment)
+  }
+
+  // Lifecycle
+
+  close(): void {
+    this.raw.close()
+  }
+
+  free(): void {
+    this.raw.free()
+  }
 }
 
 /**
- * Re-publish encrypted metadata after a server-initiated group reset.
- *
- * Call this from the reset-handling flow once the new group is joined and
- * the local epoch is stable. Re-encrypts the previously cached title /
- * description / avatar under the new group's epoch exporter and uploads
- * the blobs to the server.
- *
- * Returns `null` if there's nothing to republish (e.g. the conversation
- * never had any metadata).
+ * Open a per-account encrypted OPFS `WasmMlsClient` via `WasmMlsClient.openAsync`
+ * and return a typed `MlsClientBridge`. Must be called inside a Dedicated Worker.
  */
-export async function republishMetadataAfterReset(
-  newGroupIdHex: string,
-  resetGeneration?: number | bigint,
-): Promise<GroupMetadata | null> {
+export async function openMlsClient(
+  config: MlsClientConfig,
+): Promise<MlsClientBridge> {
   const wasm = await getWasm()
-  const arg =
-    typeof resetGeneration === 'number'
-      ? BigInt(resetGeneration)
-      : resetGeneration
-  const result = await wasm.wasm_republish_metadata_after_reset(
-    newGroupIdHex,
-    arg,
+  const raw = await wasm.WasmMlsClient.openAsync(
+    config.accountDid,
+    config.deviceId,
+    config.homeDsDid,
+    config.homeDsEndpoint,
+    config.pdsEndpoint,
+    config.dbKeyHex,
   )
-  return result ?? null
+  return new MlsClientBridge(raw)
 }
+
+/**
+ * Delete the closed per-account OPFS database (`catbird-mls/<did_hash>.db`).
+ */
+export async function resetLocalDatabase(accountDid: string): Promise<void> {
+  const wasm = await getWasm()
+  return wasm.WasmMlsClient.resetLocalDatabase(accountDid)
+}
+
+/**
+ * Pause the OPFS SAH pool and release the origin-wide Web Lock after closing
+ * all databases in this Worker (for clean multi-tab hand-off before termination).
+ */
+export async function releaseOpfsLock(): Promise<void> {
+  const wasm = await getWasm()
+  wasm.WasmMlsClient.releaseOpfsLock()
+}
+
+/**
+ * Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores.
+ */
+export async function purgeLegacyCredentialDatabases(
+  prefix?: string | null,
+): Promise<void> {
+  const wasm = await getWasm()
+  return wasm.WasmMlsClient.purgeLegacyCredentialDatabases(prefix ?? null)
+}
+
+// ---------------------------------------------------------------------------
+// Avatar MIME validation & Blob URL helper
+// ---------------------------------------------------------------------------
 
 const ALLOWED_RASTER_IMAGE_MIMES = new Set([
   'image/png',
@@ -410,9 +798,8 @@ function validateRasterImageMime(contentType: string): string {
 }
 
 /**
- * Convert base64-encoded avatar bytes (as returned by `bootstrapGroupMetadata`
- * / `getGroupMetadata`) into a Blob URL suitable for `<img src>`. Caller is
- * responsible for `URL.revokeObjectURL` when the avatar is no longer
+ * Convert base64-encoded avatar bytes into a Blob URL suitable for `<img src>`.
+ * Caller is responsible for `URL.revokeObjectURL` when the avatar is no longer
  * displayed (e.g. on conversation header unmount).
  */
 export function avatarBytesToObjectUrl(
@@ -431,62 +818,9 @@ export function avatarBytesToObjectUrl(
   const blob = new Blob([bytes], { type: safeType })
   return URL.createObjectURL(blob)
 }
-
 // ---------------------------------------------------------------------------
-// Clean-chat signer bridge (Task 11)
+// Clean-chat request helpers
 // ---------------------------------------------------------------------------
-
-/**
- * A prepared clean-chat request. `body` is present for POSTs (signed or
- * unsigned) and absent for GETs; `authorization`/`dpop` are intentionally not
- * exposed — the host attaches its own transport credentials.
- */
-export interface PreparedCleanChatRequest {
-  operation: string
-  method: 'GET' | 'POST'
-  path: string
-  body?: string
-}
-
-/**
- * Install the browser-owned non-exporting Ed25519 signer for canonical
- * clean-chat preparation.
- *
- * The `CryptoKey` must be a **non-extractable, sign-only Ed25519 private key**
- * (e.g. generated with `crypto.subtle.generateKey({ name: 'Ed25519' }, false,
- * ['sign'])`). Extractable or raw-imported keys are rejected before any WASM
- * bridge state is installed. Only the public key and a signing callback cross
- * into WASM — no private key bytes, access token, DPoP proof, or JKT is ever
- * exported.
- */
-export async function installCleanChatSigner(params: {
-  actorDid: string
-  deviceId: string
-  dpopJkt: string
-  publicKey: Uint8Array
-  key: CryptoKey
-  authGeneration?: bigint
-}): Promise<void> {
-  assertSignerKeyCustody(params.key)
-  const wasm = await getWasm()
-  const sign = (transcript: Uint8Array): Promise<Uint8Array> => {
-    // Copy into an ArrayBuffer-backed view so WebCrypto's BufferSource
-    // requirement is satisfied regardless of the caller's buffer type.
-    const buffer = new Uint8Array(transcript)
-    return crypto.subtle
-      .sign({ name: 'Ed25519' }, params.key, buffer)
-      .then((signature) => new Uint8Array(signature))
-  }
-  wasm.catbird_mls_set_signer_bridge(
-    sign,
-    params.key,
-    params.actorDid,
-    params.deviceId,
-    params.dpopJkt,
-    params.publicKey,
-    params.authGeneration ?? null,
-  )
-}
 
 /**
  * Throw unless `key` satisfies the clean-chat signer custody contract: a
@@ -512,66 +846,27 @@ export function assertSignerKeyCustody(key: CryptoKey): void {
   }
 }
 
-/** Clear the installed clean-chat signer bridge (if any). */
-export async function clearCleanChatSigner(): Promise<void> {
-  const wasm = await getWasm()
-  wasm.catbird_mls_clear_signer_bridge()
-}
-
-/** Whether a clean-chat signer bridge is currently installed. */
-export async function hasCleanChatSigner(): Promise<boolean> {
-  const wasm = await getWasm()
-  return Boolean(wasm.catbird_mls_has_signer_bridge())
-}
-
 /**
- * Prepare an unsigned generated clean-chat request (reads and
- * `getSubscriptionTicket`). Unknown raw query keys are rejected.
- */
-export async function prepareUnsignedCleanChatRequest(
-  operation: string,
-  requestJson: string,
-): Promise<PreparedCleanChatRequest> {
-  const wasm = await getWasm()
-  return wasm.catbird_mls_prepare_unsigned_request(operation, requestJson) as PreparedCleanChatRequest
-}
-
-/**
- * Prepare a signed clean-chat mutation through the approved Rust strict
- * projector. Validation structurally precedes signing; the signer bridge must
- * already be installed via `installCleanChatSigner`.
- */
-export async function prepareSignedCleanChatRequest(
-  operation: string,
-  requestJson: string,
-): Promise<PreparedCleanChatRequest> {
-  const wasm = await getWasm()
-  return (await wasm.catbird_mls_prepare_signed_request(
-    operation,
-    requestJson,
-  )) as PreparedCleanChatRequest
-}
-
-export interface GatewayResponse {
-  status: number
-  contentType?: string | null
-  body: string
-}
-
-/**
- * Submit an exact WASM-prepared request over the opaque session transport.
+ * Submit an exact prepared clean-chat request over the opaque session transport.
  */
 export async function submitPreparedCleanChatRequest(
   prepared: PreparedCleanChatRequest,
   token: string,
-  proxyDid: string = 'did:web:chat.catbird.blue#atproto_mls',
+  proxyDid: string = DEFAULT_PROXY_DID,
   baseUrl: string = 'https://api.catbird.blue',
 ): Promise<GatewayResponse> {
   // Keep the request origin-relative even with an empty base URL. Browsers
   // strip tabs and line breaks and can interpret backslashes as separators.
   const path = prepared.path
-  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(path)) {
-    throw new Error('Prepared clean-chat request must use an origin-relative path')
+  if (
+    typeof path !== 'string' ||
+    !path.startsWith('/') ||
+    path.startsWith('//') ||
+    /[\\\x00-\x1f\x7f]/.test(path)
+  ) {
+    throw new Error(
+      'Prepared clean-chat request must use an origin-relative path',
+    )
   }
   const normalizedBase = baseUrl.replace(/\/+$/, '')
   const url = `${normalizedBase}${path}`

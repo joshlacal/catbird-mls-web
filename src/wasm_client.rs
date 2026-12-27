@@ -238,6 +238,7 @@ impl WasmMlsClient {
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
+        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
@@ -305,6 +306,13 @@ impl WasmMlsClient {
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
+        crate::sync_public_api_petrel_auth(
+            &self.home_ds_endpoint,
+            &self.home_ds_did,
+            inner
+                .as_ref()
+                .map(|a| (self.account_did.clone(), Rc::clone(a))),
+        );
         *self.petrel_auth.borrow_mut() = inner;
     }
 
@@ -316,6 +324,11 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        crate::sync_public_api_petrel_auth(
+            &self.home_ds_endpoint,
+            &self.home_ds_did,
+            Some((self.account_did.clone(), Rc::clone(&auth.inner))),
+        );
         if same {
             return;
         }
@@ -330,6 +343,7 @@ impl WasmMlsClient {
         *self.warm_send_auth.borrow_mut() = None;
         self.space_credential_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
+        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
     }
 
     #[wasm_bindgen(js_name = accountDid)]
@@ -1446,6 +1460,13 @@ impl WasmMlsClient {
         self.epoch_roster_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
         self.db = None;
+    }
+
+    /// Pause the OPFS SAH pool and release the origin-wide Web Lock after all
+    /// `WasmMlsClient` handles in this Worker have been closed.
+    #[wasm_bindgen(js_name = releaseOpfsLock)]
+    pub fn release_opfs_lock() -> Result<(), JsValue> {
+        SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
     }
 }
 

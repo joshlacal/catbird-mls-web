@@ -498,3 +498,123 @@ async fn wasm_mls_client_open_resets_legacy_0x004d_opfs_db_and_reports_local_sta
     reopened.close();
     SqliteConn::delete_opfs_database(&db_path).unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn opfs_lock_fails_fast_when_held_and_releases_on_error_and_handoff() {
+    use catbird_mls_web::sqlite_conn::{
+        arm_opfs_init_failure_for_test, clear_opfs_init_failure_for_test, opfs_owner_held_for_test,
+    };
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+
+    // Start from a clean released state in case an earlier test in this worker acquired OPFS.
+    SqliteConn::release_opfs_owner().unwrap();
+    assert!(!opfs_owner_held_for_test());
+
+    // 1. Hold the origin-wide Web Lock externally to simulate another active Worker.
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).unwrap();
+    let locks = js_sys::Reflect::get(&navigator, &"locks".into()).unwrap();
+    let request: js_sys::Function = js_sys::Reflect::get(&locks, &"request".into())
+        .unwrap()
+        .dyn_into()
+        .unwrap();
+
+    let mut acquired_resolve = None;
+    let acquired = js_sys::Promise::new(&mut |resolve, _| acquired_resolve = Some(resolve));
+    let acquired_resolve = acquired_resolve.unwrap();
+    let mut release_external_lock = None;
+    let hold_external = js_sys::Promise::new(&mut |resolve, _| {
+        release_external_lock = Some(resolve);
+    });
+    let external_cb = Closure::once_into_js(move |_lock: JsValue| -> JsValue {
+        let _ = acquired_resolve.call0(&JsValue::UNDEFINED);
+        hold_external.into()
+    });
+    request
+        .call2(
+            &locks,
+            &"catbird-mls-web:opfs-sahpool-owner".into(),
+            &external_cb,
+        )
+        .unwrap();
+    wasm_bindgen_futures::JsFuture::from(acquired)
+        .await
+        .unwrap();
+
+    // Calling initialize_opfs while another Worker holds the lock must fail fast with SQLITE_BUSY (5).
+    let busy_err = SqliteConn::initialize_opfs().await.unwrap_err();
+    assert!(
+        matches!(busy_err, WasmSqliteError::Sqlite { code: 5, .. }),
+        "expected SQLITE_BUSY (5) when OPFS lock is held, got: {busy_err:?}"
+    );
+    assert!(!opfs_owner_held_for_test());
+
+    // Release the simulated external Worker lock.
+    let _ = release_external_lock.unwrap().call0(&JsValue::UNDEFINED);
+
+    // 2. Inject failure in sahpool::install and verify Web Lock + OPFS_OWNER are released.
+    arm_opfs_init_failure_for_test("install");
+    let install_err = SqliteConn::initialize_opfs().await;
+    clear_opfs_init_failure_for_test();
+    assert!(install_err.is_err());
+    assert!(
+        !opfs_owner_held_for_test(),
+        "OPFS_OWNER must reset to false after sahpool::install failure"
+    );
+
+    // 3. Inject failure in pool.ensure_capacity and verify Web Lock + OPFS_OWNER are released.
+    arm_opfs_init_failure_for_test("ensure_capacity");
+    let cap_err = SqliteConn::initialize_opfs().await;
+    clear_opfs_init_failure_for_test();
+    assert!(cap_err.is_err());
+    assert!(
+        !opfs_owner_held_for_test(),
+        "OPFS_OWNER must reset to false after ensure_capacity failure"
+    );
+
+    // 4. Subsequent initialize_opfs acquires the lock cleanly and opens a DB.
+    SqliteConn::initialize_opfs().await.unwrap();
+    assert!(opfs_owner_held_for_test());
+    let path = format!("handoff-{}.db", uuid::Uuid::new_v4());
+    let key = "12".repeat(32);
+    {
+        let _conn = SqliteConn::open(&path, &key).unwrap();
+        // Cannot release while a database is still open.
+        assert!(matches!(
+            SqliteConn::release_opfs_owner(),
+            Err(WasmSqliteError::Sqlite { code: 5, .. })
+        ));
+    }
+
+    // 5. After closing the DB, release_opfs_owner frees the Web Lock cleanly.
+    SqliteConn::release_opfs_owner().unwrap();
+    assert!(!opfs_owner_held_for_test());
+
+    // Probe with ifAvailable: true to verify the Web Lock is actually free.
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"mode".into(), &"exclusive".into()).unwrap();
+    js_sys::Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE).unwrap();
+    let probe_cb =
+        Closure::once_into_js(|lock: JsValue| -> JsValue { JsValue::from_bool(!lock.is_null()) });
+    let probe_promise: js_sys::Promise = request
+        .call3(
+            &locks,
+            &"catbird-mls-web:opfs-sahpool-owner".into(),
+            &options,
+            &probe_cb,
+        )
+        .unwrap()
+        .dyn_into()
+        .unwrap();
+    let probe_granted = wasm_bindgen_futures::JsFuture::from(probe_promise)
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_granted.as_bool(),
+        Some(true),
+        "OPFS Web Lock must be immediately available after release_opfs_owner"
+    );
+
+    // Re-initialize and clean up the test DB.
+    SqliteConn::initialize_opfs().await.unwrap();
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}

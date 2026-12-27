@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [[ -z "$STAGED_FILES" ]]; then
+    exit 0
+fi
+
+if printf '%s\n' "$STAGED_FILES" | grep -Eq '(^|/)(Cargo\.toml|.*\.rs)$'; then
+    echo "[pre-commit] Checking Rust formatting..."
+    if ! cargo fmt --check; then
+        echo "[pre-commit] Rust formatting check failed." >&2
+        echo "[pre-commit] Remediation: run 'cargo fmt' and restage your changes." >&2
+        exit 1
+    fi
+
+    echo "[pre-commit] Running wasm32 Clippy lints..."
+    if ! AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
+        cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings; then
+        echo "[pre-commit] Clippy check failed." >&2
+        echo "[pre-commit] Remediation: fix the Clippy warnings above (rerun with AR_wasm32_unknown_unknown=\"\$PWD/build-tools/wasm-ar\" cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings)." >&2
+        exit 1
+    fi
+fi

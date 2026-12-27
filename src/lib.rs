@@ -177,6 +177,14 @@ pub fn catbird_mls_ciphersuite_name() -> String {
     CIPHERSUITE_NAME.to_string()
 }
 
+/// Pause the OPFS SAH pool and release the origin-wide Web Lock after closing
+/// all databases in this Worker (for clean multi-tab hand-off before termination).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn catbird_mls_release_opfs_lock() -> Result<(), JsValue> {
+    sqlite_conn::SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // Error helper macro + Public ATProto helper state
 // ---------------------------------------------------------------------------

@@ -1447,6 +1447,13 @@ impl WasmMlsClient {
         self.last_read_states.borrow_mut().clear();
         self.db = None;
     }
+
+    /// Pause the OPFS SAH pool and release the origin-wide Web Lock after all
+    /// `WasmMlsClient` handles in this Worker have been closed.
+    #[wasm_bindgen(js_name = releaseOpfsLock)]
+    pub fn release_opfs_lock() -> Result<(), JsValue> {
+        SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
+    }
 }
 
 impl WasmMlsClient {

@@ -220,3 +220,20 @@ required-features = ["legacy-orchestrator"]
 [[test]]
 name = "request_custody"
 required-features = ["legacy-orchestrator"]
+
+[lints.rust]
+# Transitional: crate contains wasm-only and legacy-orchestrator helpers
+# that may be unused depending on target or feature combination.
+dead_code = "allow"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+# A `RefCell` guard held across `.await` panics ("already borrowed") when another
+# worker call re-enters while the future is suspended, which poisons the wasm instance.
+await_holding_refcell_ref = "deny"
+# Intentional: wasm32 is single-threaded; Arc<T> is used to satisfy shared
+# trait bounds from catbird-mls even when T is !Send/!Sync in WASM.
+arc_with_non_send_sync = "allow"
+# Intentional: complex async/callback signatures at the JS/WASM boundary.
+type_complexity = "allow"

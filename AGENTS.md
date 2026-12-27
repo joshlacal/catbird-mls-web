@@ -134,7 +134,8 @@ When using the legacy orchestrator, call `catbird_mls_start_background_tasks(30_
 
 ## Coding Style
 
-- `cargo fmt --check` + `AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings` before committing.
+- Enable tracked pre-commit hooks once per clone: `git config core.hooksPath .githooks`. The hook runs `cargo fmt --check` and wasm32 Clippy whenever `.rs` or `Cargo.toml` files are staged.
+- Manual check command: `cargo fmt --check` + `AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features legacy-orchestrator -- -D warnings` before committing.
 - WASM is single-threaded: prefer `Rc`/`RefCell`/`thread_local!` over `Arc`/`Mutex`; never block the JS event loop.
 - Keep this crate a thin adapter — push shared logic into `catbird-mls`.
 - Errors cross the boundary as `JsValue` (string); use the `js_err!` macro in `lib.rs`.

@@ -14,11 +14,6 @@
 //! The optional `legacy-orchestrator` feature adds the earlier flat
 //! setup API and its background recovery timer.
 
-#![allow(dead_code, clippy::arc_with_non_send_sync, clippy::type_complexity)]
-// A `RefCell` guard held across `.await` panics ("already borrowed") when another
-// worker call re-enters while the future is suspended, which poisons the wasm instance.
-#![deny(clippy::await_holding_refcell_ref)]
-
 // Target-independent protocol constants (`0x0010`), clean-leaf capabilities,
 // and local storage generation-stamp validation compile on both native host
 // (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and

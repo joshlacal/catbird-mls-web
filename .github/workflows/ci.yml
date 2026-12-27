@@ -300,4 +300,7 @@ jobs:
 
       - name: Verify WASM package provenance
         working-directory: catbird-mls-web
-        run: python3 scripts/check-pkg-provenance.py
+        # Cross-host builds (Linux CI vs macOS release host) differ in rustc crate
+        # metadata hashes embedded in wasm-bindgen exports and sqlite-wasm-rs C
+        # objects, so verify sibling pins and non-empty artifact emission here.
+        run: python3 scripts/check-pkg-provenance.py --no-hashes

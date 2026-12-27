@@ -171,6 +171,31 @@ fn service_auth_audience_and_inventory_schema_match_partridge_contract() {
     );
 }
 
+fn workflow_top_level_env(yaml: &str) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    let mut in_env = false;
+    for line in yaml.lines() {
+        if line == "env:" {
+            in_env = true;
+            continue;
+        }
+        if !in_env {
+            continue;
+        }
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            break;
+        }
+        if let Some((key, value)) = line.trim().split_once(':') {
+            let value = value.trim().trim_matches('\'').trim_matches('"');
+            env.insert(key.trim().to_string(), value.to_string());
+        }
+    }
+    env
+}
+
 #[test]
 fn wasm_package_provenance_names_the_vendored_core_revision() {
     let manifest: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
@@ -202,6 +227,7 @@ fn wasm_package_provenance_names_the_vendored_core_revision() {
     for workflow in ["ci.yml", "rustdoc-pages.yml"] {
         let yaml =
             std::fs::read_to_string(vendored(&format!(".github/workflows/{workflow}"))).unwrap();
+        let env_vars = workflow_top_level_env(&yaml);
         for (repo, field) in [
             ("catbird-mls", "coreRevision"),
             ("catbird-atproto", "catbirdAtprotoRevision"),
@@ -209,15 +235,40 @@ fn wasm_package_provenance_names_the_vendored_core_revision() {
             ("Petrel", "petrelRevision"),
             ("PetrelCatbird", "petrelCatbirdRevision"),
         ] {
-            let mut lines = yaml.lines().map(str::trim);
+            let expected = package[field].as_str().unwrap();
             let key = format!("repository: joshlacal/{repo}");
-            assert!(lines.any(|line| line == key), "{workflow} missing {repo}");
-            let expected = format!("ref: {}", package[field].as_str().unwrap());
-            assert_eq!(
-                lines.next(),
-                Some(expected.as_str()),
-                "{workflow} has stale {repo} revision"
-            );
+            let mut lines = yaml.lines().map(str::trim);
+            let mut occurrences = 0usize;
+            while let Some(line) = lines.next() {
+                if line != key {
+                    continue;
+                }
+                occurrences += 1;
+                let ref_line = lines
+                    .next()
+                    .unwrap_or_else(|| panic!("{workflow} missing ref line after {key}"));
+                let raw_ref = ref_line
+                    .strip_prefix("ref:")
+                    .map(str::trim)
+                    .unwrap_or_else(|| {
+                        panic!("{workflow} expected ref after {key}, found {ref_line:?}")
+                    });
+                let resolved = raw_ref
+                    .strip_prefix("${{")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .and_then(|expr| expr.trim().strip_prefix("env."))
+                    .map(|var| {
+                        env_vars
+                            .get(var)
+                            .unwrap_or_else(|| {
+                                panic!("{workflow} references undefined env.{var} for {repo}")
+                            })
+                            .as_str()
+                    })
+                    .unwrap_or(raw_ref);
+                assert_eq!(resolved, expected, "{workflow} has stale {repo} revision");
+            }
+            assert!(occurrences > 0, "{workflow} missing {repo}");
         }
     }
     let wasm = package["files"]["catbird_mls_web_bg.wasm"]

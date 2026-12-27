@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createECDH, createHash, randomUUID } from 'node:crypto';
-import { chromium } from '../../catmos/node_modules/@playwright/test/index.mjs';
+import { chromium } from '@playwright/test';
 
 const startedAt = new Date().toISOString();
 const pkgDir = process.env.PKG_DIR ? (process.env.PKG_DIR.startsWith('/') ? new URL(`file://${process.env.PKG_DIR}/`) : new URL(process.env.PKG_DIR, import.meta.url)) : new URL('../pkg/', import.meta.url);

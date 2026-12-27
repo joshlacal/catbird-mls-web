@@ -1,0 +1,18 @@
+{
+  "name": "catbird-mls-web",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test:browser": "node tests/package-runtime.mjs && node tests/c29-browser-transport.mjs && node tests/f60-reload-list-conversations.mjs && node tests/f63-sender-acceptance-sync.mjs && node tests/owner-reload-accounts.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  },
+  "engines": {
+    "node": ">=24.22.1 <25",
+    "npm": ">=12.2.1 <13"
+  },
+  "packageManager": "npm@12.2.1"
+}

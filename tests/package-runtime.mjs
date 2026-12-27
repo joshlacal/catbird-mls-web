@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { createECDH, createHash, randomUUID } from 'node:crypto';
-import { chromium } from '../../catmos/node_modules/@playwright/test/index.mjs';
+import { chromium } from '@playwright/test';
 
 const key = createECDH('prime256v1');
 key.setPrivateKey(Buffer.alloc(32, 41));

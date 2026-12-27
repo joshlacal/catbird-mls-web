@@ -29,6 +29,17 @@ The Unix WASM build/test scripts inject a target-local archiver probe (`build-to
 
 Both build scripts write JavaScript, WebAssembly and TypeScript declarations to `pkg/`. Check the generated `pkg/catbird_mls_web.d.ts` for the authoritative JS/TS signatures.
 
+### Standalone Chromium browser runtime suites
+
+The standalone `.mjs` browser suites (`tests/package-runtime.mjs`, `tests/c29-browser-transport.mjs`, `tests/f60-reload-list-conversations.mjs`, `tests/f63-sender-acceptance-sync.mjs`, and `tests/owner-reload-accounts.mjs`) exercise the built `pkg/` artifact in headless Chromium without requiring a sibling `catmos` checkout:
+
+```bash
+npm ci
+npx playwright install chromium
+./build-dev.sh          # or ./build.sh
+npm run test:browser
+```
+
 ## Enrollment, chat and history
 
 The default client uses OpenMLS `0.10.0-rc.1` (`0x0010`) with storage generation `2026-12-pq0010`. When the client opens an incompatible pre-cutover database, it resets that local database and surfaces `localStateWasReset()` so the host UI can notify the user.

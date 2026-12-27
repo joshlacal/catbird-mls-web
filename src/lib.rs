@@ -41,8 +41,6 @@ mod browser_exports;
 mod browser_session;
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod browser_subscription;
-#[cfg(target_arch = "wasm32")]
-mod browser_transport;
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod credentials;
 #[cfg(target_arch = "wasm32")]
@@ -51,7 +49,7 @@ pub mod mls_storage;
 mod request_runtime;
 #[cfg(target_arch = "wasm32")]
 pub mod sqlite_conn;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 mod strict_projection;
 #[cfg(target_arch = "wasm32")]
 mod wasm_archive;
@@ -124,12 +122,6 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use api_client::WasmApiClient as WasmApiClientExport;
-#[cfg(target_arch = "wasm32")]
-pub use browser_transport::{
-    catbird_mls_clear_signer_bridge, catbird_mls_has_signer_bridge,
-    catbird_mls_prepare_signed_request, catbird_mls_prepare_unsigned_request,
-    catbird_mls_set_signer_bridge,
-};
 #[cfg(all(target_arch = "wasm32", feature = "legacy-orchestrator"))]
 pub use credentials::SqliteCredentialStore as SqliteCredentialStoreExport;
 #[cfg(target_arch = "wasm32")]

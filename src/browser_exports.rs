@@ -28,10 +28,6 @@ macro_rules! export_session {
 export_session!(catbird_mls_get_profiles(dids: Array) -> JsValue = crate::catbird_mls_get_profiles);
 export_session!(catbird_mls_search_users(query: String) -> JsValue = crate::catbird_mls_search_users);
 export_session!(catbird_mls_check_opt_in_status(dids: Array) -> JsValue = crate::catbird_mls_check_opt_in_status);
-export_session!(catbird_mls_prepare_signed_request(
-    operation: String,
-    request_json: String,
-) -> JsValue = crate::browser_transport::catbird_mls_prepare_signed_request);
 
 #[cfg(feature = "legacy-orchestrator")]
 mod legacy_exports {

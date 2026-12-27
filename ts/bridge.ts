@@ -34,21 +34,41 @@ export type {
 // ---------------------------------------------------------------------------
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+type WasmModuleLoader = () => Promise<any>
+
+const defaultWasmLoader: WasmModuleLoader = () => import('catbird-mls-web')
+
+let _wasmLoader: WasmModuleLoader = defaultWasmLoader
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _wasmReady: Promise<any> | null = null
 
 /**
  * Lazily load the catbird-mls-web WASM binary and return the module exports.
- * Safe to call multiple times — only loads once.
+ * Safe to call multiple times — only loads once, while transient load
+ * failures reset the cached promise so a later call can retry cleanly.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getWasm(): Promise<any> {
   if (!_wasmReady) {
-    _wasmReady = import('catbird-mls-web').then(async (mod) => {
-      await mod.default()
-      return mod
-    })
+    _wasmReady = _wasmLoader()
+      .then(async (mod) => {
+        await mod.default()
+        return mod
+      })
+      .catch((err) => {
+        _wasmReady = null
+        throw err
+      })
   }
   return _wasmReady
+}
+
+/**
+ * Override or reset the lazy WASM module loader for isolated unit tests.
+ */
+export function setWasmLoaderForTests(loader?: WasmModuleLoader | null): void {
+  _wasmReady = null
+  _wasmLoader = loader ?? defaultWasmLoader
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +567,14 @@ export async function submitPreparedCleanChatRequest(
   proxyDid: string = 'did:web:chat.catbird.blue#atproto_mls',
   baseUrl: string = 'https://api.catbird.blue',
 ): Promise<GatewayResponse> {
-  const url = `${baseUrl}${prepared.path}`
+  // Keep the request origin-relative even with an empty base URL. Browsers
+  // strip tabs and line breaks and can interpret backslashes as separators.
+  const path = prepared.path
+  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(path)) {
+    throw new Error('Prepared clean-chat request must use an origin-relative path')
+  }
+  const normalizedBase = baseUrl.replace(/\/+$/, '')
+  const url = `${normalizedBase}${path}`
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     'atproto-proxy': proxyDid,

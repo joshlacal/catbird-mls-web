@@ -892,6 +892,39 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendReaction)]
+    pub async fn send_reaction(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        emoji: String,
+        action: String,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_reaction_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                &emoji,
+                &action,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = sendTyping)]
+    pub async fn send_typing(
+        &self,
+        conversation_id: String,
+        is_typing: bool,
+    ) -> Result<(), JsValue> {
+        self.send_typing_impl(&conversation_id, is_typing)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     /// Publish an MLS-authenticated policy change. The control message itself never enters
     /// history backup, while its sequenced setting applies to later messages.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
@@ -965,6 +998,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform_js: JsValue,
         transcript: Option<String>,
+        reply_js: JsValue,
     ) -> Result<JsValue, JsValue> {
         let uploaded: UploadedConversationAttachment = serde_wasm_bindgen::from_value(uploaded_js)
             .map_err(|e| JsValue::from_str(&format!("invalid uploaded attachment: {e}")))?;
@@ -974,6 +1008,14 @@ impl WasmMlsClient {
             Some(
                 serde_wasm_bindgen::from_value(waveform_js)
                     .map_err(|e| JsValue::from_str(&format!("invalid waveform array: {e}")))?,
+            )
+        };
+        let reply: Option<serde_json::Value> = if reply_js.is_null() || reply_js.is_undefined() {
+            None
+        } else {
+            Some(
+                serde_wasm_bindgen::from_value(reply_js)
+                    .map_err(|e| JsValue::from_str(&format!("invalid reply object: {e}")))?,
             )
         };
         let row = self
@@ -988,6 +1030,7 @@ impl WasmMlsClient {
                 duration_ms,
                 waveform,
                 transcript,
+                reply,
             )
             .await
             .map_err(mls_to_js_err)?;

@@ -3380,6 +3380,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
                 None,
                 JsValue::NULL,
                 None,
+                JsValue::NULL,
             )
             .await
             .unwrap(),
@@ -3412,6 +3413,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
                 Some(2_400),
                 waveform_js,
                 Some("hello from web audio".into()),
+                JsValue::NULL,
             )
             .await
             .unwrap(),

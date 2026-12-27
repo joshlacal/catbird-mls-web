@@ -39,7 +39,9 @@ use catbird_mls::messaging::receive::{
 use catbird_mls::metadata::{
     derive_metadata_key_from_group, encrypt_metadata_snapshot_with_nonce, GroupMetadataV1,
 };
-use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
+use catbird_mls::payload_types::{
+    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, ReactionAction,
+};
 use catbird_mls::storage::driver_wasm::WasmSqlBackend;
 use catbird_mls::storage::{
     ConversationRow, GroupMetadataRow, KvWriteOverlay, MessageRow, OpenMlsKvProvider,
@@ -60,7 +62,7 @@ use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
 
 pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
     if let Ok(value) = serde_json::from_str::<Value>(input) {
-        if value.get("text").and_then(Value::as_str).is_some() {
+        if crate::interaction_wire::should_pass_through_structured_json(&value) {
             let mut frame: Value =
                 serde_json::from_str(&chat_wire::canonical_labyrinth_frame_json(input))
                     .unwrap_or_else(|_| value.clone());
@@ -1859,6 +1861,82 @@ impl WasmMlsClient {
             .await
     }
 
+    /// Build a canonical `MLSMessagePayload::reaction` frame (matching desktop/iOS) and
+    /// transmit it through `send_canonical_frame_impl` with no outer `text` wrapper.
+    pub(crate) async fn send_reaction_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        emoji: &str,
+        action: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let target = target_message_id.trim();
+        if target.is_empty() {
+            return Err(MLSError::invalid_input("targetMessageId must not be empty"));
+        }
+        let trimmed_emoji = emoji.trim();
+        if trimmed_emoji.is_empty() {
+            return Err(MLSError::invalid_input("emoji must not be empty"));
+        }
+        let reaction_action = match crate::interaction_wire::normalize_reaction_action(action)
+            .map_err(MLSError::invalid_input)?
+        {
+            "remove" => ReactionAction::Remove,
+            _ => ReactionAction::Add,
+        };
+        let payload = MLSMessagePayload::reaction(target, trimmed_emoji, reaction_action);
+        let display_json = serde_json::to_string(&payload)
+            .map_err(|e| MLSError::Internal(format!("serialize reaction payload: {e}")))?;
+        let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`,
+    /// `signedClearEphemeral1` profile). Never writes to the message timeline or Labyrinth
+    /// history backup queue, and performs all network I/O outside any SQLite transaction.
+    pub(crate) async fn send_typing_impl(
+        &self,
+        conversation_id: &str,
+        is_typing: bool,
+    ) -> Result<(), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let (session_token, canonical_dev_id) = self.require_live_session()?;
+        if self.is_conversation_closed(&cid)? {
+            return Err(MLSError::InvalidState("conversation is closed".into()));
+        }
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        let coords = self.load_or_build_conversation_coords(&cid)?;
+        let typing_id = uuid::Uuid::new_v4().to_string();
+        let key_id = derive_key_id(signer.public());
+        let signed_at = chat_wire::now_rfc3339_millis();
+        let typing_body = crate::interaction_wire::build_typing_body(
+            &typing_id,
+            &self.account_did,
+            &canonical_dev_id,
+            &key_id,
+            auth_gen,
+            coords,
+            is_typing,
+            &signed_at,
+        );
+        let _ = self
+            .submit_signed_chat_op(
+                &session_token,
+                &canonical_dev_id,
+                Some(auth_gen),
+                CanonicalOperation::PublishTyping,
+                &typing_body,
+                &signer,
+            )
+            .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_media_attachment_message_impl(
         &self,
@@ -1872,6 +1950,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform: Option<Vec<f32>>,
         transcript: Option<String>,
+        reply: Option<Value>,
     ) -> Result<MessageRow, MLSError> {
         let _ = uuid_v4(conversation_id, "conversationId")?;
         let _ = uuid_v4(message_id, "messageId")?;
@@ -1916,7 +1995,11 @@ impl WasmMlsClient {
             .map_err(|e| MLSError::Internal(format!("build MLSImageEmbed: {e}")))?
         };
         let payload = MLSMessagePayload::text_with_embed(text, embed);
-        let display_json = serde_json::to_string(&payload)
+        let mut payload_val = serde_json::to_value(&payload)
+            .map_err(|e| MLSError::Internal(format!("serialize media payload: {e}")))?;
+        crate::interaction_wire::attach_optional_reply(&mut payload_val, reply.as_ref())
+            .map_err(MLSError::invalid_input)?;
+        let display_json = serde_json::to_string(&payload_val)
             .map_err(|e| MLSError::Internal(format!("serialize media payload: {e}")))?;
         let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
         self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
@@ -4381,4 +4464,100 @@ pub(crate) fn member_root_dids(group: &MlsGroup) -> Result<Vec<String>, MLSError
         dids.insert(did.to_owned());
     }
     Ok(dids.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_labyrinth_frame_for_text_passes_through_reaction_without_text_wrapper() {
+        let reaction_v1 = serde_json::to_string(&MLSMessagePayload::reaction(
+            "11111111-1111-4111-8111-111111111111",
+            "👍",
+            ReactionAction::Add,
+        ))
+        .expect("serialize reaction");
+        let (display, frame) = canonical_labyrinth_frame_for_text(&reaction_v1);
+        let display_val: Value = serde_json::from_str(&display).expect("display json");
+        let frame_val: Value = serde_json::from_str(&frame).expect("frame json");
+        assert_eq!(display_val["messageType"], "reaction");
+        assert!(display_val.get("text").is_none());
+        assert_eq!(frame_val["messageType"], "reaction");
+        assert!(frame_val.get("text").is_none());
+        assert_eq!(frame_val["reaction"]["emoji"], "👍");
+
+        // Legacy reaction JSON without `version` also passes through without outer `text` wrapper.
+        let legacy_reaction = r#"{"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"remove"}}"#;
+        let (legacy_display, legacy_frame) = canonical_labyrinth_frame_for_text(legacy_reaction);
+        let legacy_val: Value = serde_json::from_str(&legacy_frame).expect("legacy frame json");
+        assert_eq!(legacy_display, legacy_reaction);
+        assert_eq!(legacy_val["messageType"], "reaction");
+        assert!(legacy_val.get("text").is_none());
+
+        // Plain text and arbitrary JSON without `text` or recognized `messageType` still wrap.
+        let (plain_display, plain_frame) = canonical_labyrinth_frame_for_text("hello");
+        assert_eq!(
+            serde_json::from_str::<Value>(&plain_display).unwrap()["text"],
+            "hello"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&plain_frame).unwrap()["text"],
+            "hello"
+        );
+
+        let (arbitrary_display, _) = canonical_labyrinth_frame_for_text(r#"{"foo":"bar"}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&arbitrary_display).unwrap()["text"],
+            r#"{"foo":"bar"}"#
+        );
+    }
+
+    #[test]
+    fn publish_typing_projects_and_signs_canonical_request() {
+        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("ed25519 signer");
+        let key_id = derive_key_id(signer.public());
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let device_id = "22222222-2222-4222-8222-222222222222";
+        let typing_id = "33333333-3333-4333-8333-333333333333";
+        let bytes32 = STANDARD.encode([0x11u8; 32]);
+        let coords = json!({
+            "conversationId": convo_id,
+            "generation": 0,
+            "stateVersion": 1,
+            "groupId": { "$bytes": bytes32 },
+            "epoch": 0,
+            "groupContextHash": { "$bytes": bytes32 },
+            "confirmationTag": { "$bytes": bytes32 },
+            "lifecycle": "active",
+        });
+        let body = crate::interaction_wire::build_typing_body(
+            typing_id,
+            "did:plc:alice",
+            device_id,
+            &key_id,
+            1,
+            coords,
+            true,
+            "2026-12-27T12:00:00.000Z",
+        );
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            "did:plc:alice",
+            device_id,
+            Some(1),
+            CanonicalOperation::PublishTyping,
+            &body,
+            &signer,
+        )
+        .expect("sign publishTyping");
+        assert_eq!(prepared.path, "/xrpc/blue.catbird.chat.publishTyping");
+        let wire: Value =
+            serde_json::from_slice(prepared.body.as_deref().expect("body bytes")).expect("json");
+        assert_eq!(
+            wire["signedRequest"]["body"]["$type"],
+            "blue.catbird.chat.defs#typingBody"
+        );
+        assert_eq!(wire["signedRequest"]["body"]["isTyping"], true);
+        assert!(wire["signedRequest"]["signature"].as_str().is_some());
+    }
 }

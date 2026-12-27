@@ -34,21 +34,41 @@ export type {
 // ---------------------------------------------------------------------------
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+type WasmModuleLoader = () => Promise<any>
+
+const defaultWasmLoader: WasmModuleLoader = () => import('catbird-mls-web')
+
+let _wasmLoader: WasmModuleLoader = defaultWasmLoader
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _wasmReady: Promise<any> | null = null
 
 /**
  * Lazily load the catbird-mls-web WASM binary and return the module exports.
- * Safe to call multiple times — only loads once.
+ * Safe to call multiple times — only loads once, while transient load
+ * failures reset the cached promise so a later call can retry cleanly.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getWasm(): Promise<any> {
   if (!_wasmReady) {
-    _wasmReady = import('catbird-mls-web').then(async (mod) => {
-      await mod.default()
-      return mod
-    })
+    _wasmReady = _wasmLoader()
+      .then(async (mod) => {
+        await mod.default()
+        return mod
+      })
+      .catch((err) => {
+        _wasmReady = null
+        throw err
+      })
   }
   return _wasmReady
+}
+
+/**
+ * Override or reset the lazy WASM module loader for isolated unit tests.
+ */
+export function setWasmLoaderForTests(loader?: WasmModuleLoader | null): void {
+  _wasmReady = null
+  _wasmLoader = loader ?? defaultWasmLoader
 }
 
 // ---------------------------------------------------------------------------

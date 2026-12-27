@@ -85,6 +85,27 @@ describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL sa
 		}
 	});
 
+	it('shares each initialization attempt with concurrent callers even when the first init rejects', async () => {
+		let initializations = 0;
+		setWasmLoaderForTests(async () => ({
+			default: async () => {
+				if (++initializations === 1) throw new Error('initialization failed');
+			},
+			catbird_mls_ping: () => 'ready'
+		}));
+		try {
+			await Promise.all([
+				assert.rejects(ping(), /initialization failed/),
+				assert.rejects(ping(), /initialization failed/)
+			]);
+			assert.equal(initializations, 1);
+			assert.deepEqual(await Promise.all([ping(), ping()]), ['ready', 'ready']);
+			assert.equal(initializations, 2);
+		} finally {
+			setWasmLoaderForTests(null);
+		}
+	});
+
 	it('normalizes trailing baseUrl slashes and rejects non-origin-relative prepared paths', async () => {
 		const origFetch = globalThis.fetch;
 		const seenUrls = [];
@@ -105,22 +126,39 @@ describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL sa
 			assert.equal(res.status, 200);
 			assert.deepEqual(seenUrls, ['https://api.catbird.blue/xrpc/blue.catbird.chat.getConversations']);
 
+			const sameOrigin = await submitPreparedCleanChatRequest(
+				{ operation: 'getConversations', method: 'GET', path: '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb' },
+				'tok-test', undefined, ''
+			);
+			assert.equal(sameOrigin.status, 200);
+			assert.equal(seenUrls[1], '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb');
+
 			for (const badPath of [
 				'https://evil.example/xrpc/test',
 				'//evil.example/xrpc/test',
 				'/\\evil.example/xrpc/test',
 				'/\\\\evil.example/xrpc/test',
-				'xrpc/missing-leading-slash'
+				'xrpc/missing-leading-slash',
+				'/xrpc/\tinvalid',
+				'/xrpc/invalid\r\n',
+				'/xrpc/invalid\0',
+				'/xrpc/invalid\\path',
+				undefined
 			]) {
-				await assert.rejects(
-					() =>
-						submitPreparedCleanChatRequest(
-							{ operation: 'bad', method: 'GET', path: badPath },
-							'tok-test'
-						),
-					/origin-relative path/
-				);
+				for (const baseUrl of [undefined, '']) {
+					await assert.rejects(
+						() =>
+							submitPreparedCleanChatRequest(
+								{ operation: 'bad', method: 'GET', path: badPath },
+								'tok-test',
+								undefined,
+								baseUrl
+							),
+						/origin-relative path/
+					);
+				}
 			}
+			assert.equal(seenUrls.length, 2, 'invalid paths must not reach fetch');
 		} finally {
 			globalThis.fetch = origFetch;
 		}

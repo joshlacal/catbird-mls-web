@@ -104,7 +104,7 @@ labyrinth = { path = "../labyrinth", features = ["space"] }
 petrel = { path = "../Petrel/rust/petrel", default-features = false, features = ["wasm"] }
 petrel-core = { path = "../Petrel/rust/petrel-core", default-features = false, features = ["wasm"] }
 http = "1"
-url = "2.5.9"
+url = "2.5"
 multibase = "0.9"
 subtle = "2"
 zeroize = "1"

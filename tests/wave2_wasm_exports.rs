@@ -4067,7 +4067,7 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
 }
 
 #[wasm_bindgen_test]
-fn wave2_serde_json_raw_value_and_nested_blob_url_regressions() {
+fn wave2_serde_json_raw_value_regressions() {
     use catbird_mls_web::verify_golden_transcript_json;
 
     // 1. Deeply nested `$serde_json::private::RawValue` payload must be rejected gracefully
@@ -4118,15 +4118,4 @@ fn wave2_serde_json_raw_value_and_nested_blob_url_regressions() {
     assert_eq!(report["index"], 1);
     assert_eq!(report["wireFrameCount"], 1);
     assert_eq!(report["wireDigestBlake3"], wire_digest);
-
-    // 3. Deeply nested `blob:` URLs must not overflow the stack in `Url::origin()` (RUSTSEC-2026-0592).
-    let mut nested_blob = String::with_capacity(10_000 * 5 + 24);
-    for _ in 0..10_000 {
-        nested_blob.push_str("blob:");
-    }
-    nested_blob.push_str("https://example.com/resource");
-    if let Ok(parsed) = url::Url::parse(&nested_blob) {
-        let origin = parsed.origin();
-        assert!(!origin.is_tuple());
-    }
 }

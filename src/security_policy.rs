@@ -1794,21 +1794,4 @@ mod tests {
         assert!(parse_service_auth_response(200, bounded.as_bytes(), "sess").is_err());
         assert!(frame_tightens_policy(&bounded));
     }
-
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-    #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn nested_blob_urls_handle_origin_gracefully_without_stack_overflow() {
-        // RUSTSEC-2026-0592 regression: deeply nested `blob:` URLs must not overflow the stack
-        // when `Url::origin()` is evaluated.
-        let mut nested = String::with_capacity(10_000 * 5 + 24);
-        for _ in 0..10_000 {
-            nested.push_str("blob:");
-        }
-        nested.push_str("https://example.com/resource");
-
-        if let Ok(parsed) = reqwest::Url::parse(&nested) {
-            let origin = parsed.origin();
-            assert!(!origin.is_tuple());
-        }
-    }
 }

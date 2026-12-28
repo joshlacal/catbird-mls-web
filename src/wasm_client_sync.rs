@@ -71,6 +71,8 @@ const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
 pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
+const MAX_CONCURRENT_PDS_CAR_PROOFS: usize = 6;
+pub(crate) const MAX_CONCURRENT_PEER_VERIFICATIONS: usize = 4;
 
 struct ReleaseInFlightGuard<'a> {
     pool: &'a std::cell::RefCell<crate::wasm_client::ServiceAuthTokenPool>,
@@ -94,14 +96,6 @@ impl Drop for ReleaseInFlightGuard<'_> {
     fn drop(&mut self) {
         self.release_now();
     }
-}
-
-struct VerifiedPdsDeviceRecords {
-    pds_endpoint: String,
-    atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
-    allow_test_fallback: bool,
-    entries: Vec<(String, Vec<u8>, Value)>,
-    enrolled_map: BTreeMap<String, Vec<u8>>,
 }
 
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
@@ -2047,12 +2041,38 @@ impl WasmMlsClient {
 
     pub(crate) async fn resolve_did_document(
         &self,
-        _session_token: &str,
+        session_token: &str,
         did: &str,
     ) -> Result<Option<Vec<u8>>, MLSError> {
+        self.resolve_did_document_with_options(session_token, did, false)
+            .await
+    }
+
+    pub(crate) async fn resolve_did_document_with_options(
+        &self,
+        session_token: &str,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<Vec<u8>>, MLSError> {
+        self.resolve_did_document_checked(session_token, did, force_refresh)
+            .await
+            .map(|(doc, _)| doc)
+    }
+
+    async fn resolve_did_document_checked(
+        &self,
+        _session_token: &str,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<(Option<Vec<u8>>, bool), MLSError> {
         let clean_did = catbird_mls::client::did_url::bare_did(did);
         let url = catbird_mls::client::did_url::did_document_url(clean_did)
             .map_err(MLSError::invalid_input)?;
+        if !force_refresh {
+            if let Some(cached) = self.fresh_read_cached_did_document(clean_did)? {
+                return Ok((Some(cached), true));
+            }
+        }
         let failure = match send_bounded_http_typed(
             self.http.get(&url),
             MAX_DID_DOCUMENT_BYTES,
@@ -2144,7 +2164,7 @@ impl WasmMlsClient {
                         );
                     }
                 }
-                return Ok(Some(doc_bytes));
+                return Ok((Some(doc_bytes), false));
             }
             Ok(out) if (300..400).contains(&out.status) => {
                 return Err(MLSError::Cryptography(format!(
@@ -2161,10 +2181,29 @@ impl WasmMlsClient {
             )),
         };
 
-        if let Some(cached) = self.fresh_cached_did_document(clean_did)? {
-            return Ok(Some(cached));
+        if !force_refresh {
+            if let Some(cached) = self.fresh_cached_did_document(clean_did)? {
+                return Ok((Some(cached), true));
+            }
         }
         Err(failure)
+    }
+
+    fn fresh_read_cached_did_document(&self, did: &str) -> Result<Option<Vec<u8>>, MLSError> {
+        let clean_did = catbird_mls::client::did_url::bare_did(did);
+        let backend = self.require_db_mls()?.backend();
+        let cached = backend.get_account_meta(&did_doc_cache_key(clean_did))?;
+        let meta = backend.get_account_meta(&did_doc_meta_key(clean_did))?;
+        if let (Some(cached), Some(meta)) = (cached, meta) {
+            if let Ok(meta) = serde_json::from_str::<WasmDidDocCacheMeta>(&meta) {
+                if meta.source == DID_DOC_CACHE_SOURCE
+                    && crate::security_policy::is_did_doc_cache_fresh(now_ms(), meta.fetched_at_ms)
+                {
+                    return Ok(Some(cached.into_bytes()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn fresh_cached_did_document(&self, did: &str) -> Result<Option<Vec<u8>>, MLSError> {
@@ -2234,7 +2273,36 @@ impl WasmMlsClient {
         })
     }
 
-    async fn verify_pds_record_car_proof_wasm(
+    fn check_pds_repo_rev_floor_readonly_wasm(
+        &self,
+        did: &str,
+        commit_rev: &str,
+        context: &str,
+    ) -> Result<bool, MLSError> {
+        if !catbird_mls::labyrinth::repo_proof::is_valid_tid(commit_rev) {
+            return Err(MLSError::Cryptography(format!(
+                "invalid ATProto commit rev TID `{commit_rev}` for `{context}`"
+            )));
+        }
+        let db = self.require_db_mls()?;
+        let meta_key = format!("pds_repo_rev_floor:{did}");
+        if let Some(existing) = db.backend().get_account_meta(&meta_key)? {
+            if !catbird_mls::labyrinth::repo_proof::is_valid_tid(&existing) {
+                return Err(MLSError::Cryptography(format!(
+                    "corrupt pinned repository commit rev floor for `{did}`"
+                )));
+            }
+            if commit_rev < existing.as_str() {
+                return Err(MLSError::Cryptography(format!(
+                    "PDS repo rev rollback for `{context}`: `{commit_rev}` < `{existing}`"
+                )));
+            }
+            return Ok(commit_rev > existing.as_str());
+        }
+        Ok(true)
+    }
+
+    async fn verify_pds_record_car_proof_returning_rev_wasm(
         &self,
         pds_endpoint: &str,
         did: &str,
@@ -2242,7 +2310,7 @@ impl WasmMlsClient {
         rkey: &str,
         record_entry: &Value,
         atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
-    ) -> Result<(), MLSError> {
+    ) -> Result<String, MLSError> {
         let expected_uri = format!("at://{did}/{collection}/{rkey}");
         let expected_cid = record_entry["cid"]
             .as_str()
@@ -2306,8 +2374,8 @@ impl WasmMlsClient {
                     "I4 CARv1 repo proof failed for `{expected_uri}`: {e}"
                 ))
             })?;
-        self.observe_pds_repo_rev_floor_wasm(did, &commit_rev, &expected_uri)?;
-        Ok(())
+        self.check_pds_repo_rev_floor_readonly_wasm(did, &commit_rev, &expected_uri)?;
+        Ok(commit_rev)
     }
 
     pub(crate) async fn fetch_pds_record_car_wasm(
@@ -2544,18 +2612,218 @@ impl WasmMlsClient {
         Ok(Some(all_records))
     }
 
-    async fn fetch_verified_pds_device_entries_or_tombstone_via_pds(
+    pub(crate) fn fresh_cached_pds_device_keys(&self, did: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        let now = now_ms();
+        self.pds_device_key_cache
+            .borrow()
+            .get(did)
+            .filter(|c| {
+                crate::security_policy::is_pds_device_key_cache_fresh(now, c.verified_at_ms)
+            })
+            .map(|c| c.pairs.clone())
+    }
+
+    /// Return the live CAR-proof-verified `device_id -> signature_public_key` map for all of this
+    /// account's `blue.catbird.chat.device` records on its PDS, including already-revoked devices.
+    ///
+    /// Always fetches live from the PDS (never reads `pds_device_key_cache`) so own-device
+    /// revocation decisions verify current PDS records.
+    pub(crate) async fn fetch_verified_own_pds_device_keys(
+        &self,
+        session_token: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        self.fetch_verified_own_pds_device_keys_live(session_token, false)
+            .await
+    }
+
+    async fn fetch_verified_own_pds_device_keys_live(
+        &self,
+        session_token: &str,
+        force_did_refresh: bool,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        let did = self.account_did.as_str();
+        let (resolved_doc_opt, did_doc_from_cache) = self
+            .resolve_did_document_checked(session_token, did, force_did_refresh)
+            .await?;
+        let resolved_doc = resolved_doc_opt.ok_or_else(|| {
+            MLSError::Cryptography(format!("I4 missing DID document for `{did}`"))
+        })?;
+        let parsed_doc = atproto_spaces::did_resolver::DidDocument::parse_json(did, &resolved_doc)
+            .map_err(|e| {
+                MLSError::Cryptography(format!("I4 malformed DID document for `{did}`: {e}"))
+            })?;
+        let pds_endpoint = parsed_doc
+            .pds_endpoint()
+            .map_err(|e| {
+                MLSError::Cryptography(format!(
+                    "I4 missing PDS service in DID document for `{did}`: {e}"
+                ))
+            })?
+            .to_owned();
+        let atproto_key = parsed_doc.atproto_key;
+        #[cfg(not(test))]
+        if atproto_key.is_none() {
+            return Err(MLSError::Cryptography(format!(
+                "I4 missing #atproto repository signing key in DID document for `{did}`"
+            )));
+        }
+        let Some(raw_device_records) = self
+            .paginate_pds_collection_or_tombstone_wasm(
+                &pds_endpoint,
+                did,
+                "blue.catbird.chat.device",
+                false,
+            )
+            .await?
+        else {
+            return Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+            )));
+        };
+        let entries = chat_wire::parse_pds_device_entries(did, &raw_device_records);
+        if entries.is_empty() {
+            return Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+            )));
+        }
+        let repo_proven = cfg!(not(test)) || atproto_key.is_some();
+        let mut min_commit_rev: Option<String> = None;
+        let mut max_commit_rev: Option<String> = None;
+        if repo_proven {
+            let Some(ref key) = atproto_key else {
+                return Err(MLSError::Cryptography(format!(
+                    "I4 missing #atproto repository signing key in DID document for `{did}`"
+                )));
+            };
+            let pds_endpoint_ref = pds_endpoint.as_str();
+            let mut proof_stream = stream::iter(entries.iter())
+                .map(|(device_id, _, record_entry)| async move {
+                    self.verify_pds_record_car_proof_returning_rev_wasm(
+                        pds_endpoint_ref,
+                        did,
+                        "blue.catbird.chat.device",
+                        device_id.as_str(),
+                        record_entry,
+                        key,
+                    )
+                    .await
+                })
+                .buffer_unordered(MAX_CONCURRENT_PDS_CAR_PROOFS);
+            while let Some(res) = proof_stream.next().await {
+                match res {
+                    Ok(commit_rev) => {
+                        if min_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() < prev)
+                        {
+                            min_commit_rev = Some(commit_rev.clone());
+                        }
+                        if max_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() > prev)
+                        {
+                            max_commit_rev = Some(commit_rev);
+                        }
+                    }
+                    Err(_err) if did_doc_from_cache && !force_did_refresh => {
+                        return Box::pin(
+                            self.fetch_verified_own_pds_device_keys_live(session_token, true),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if let Some(ref max_rev) = max_commit_rev {
+            let floor_needs_advance = self.check_pds_repo_rev_floor_readonly_wasm(
+                did,
+                max_rev,
+                &format!("PDS device records for `{did}`"),
+            )?;
+            if floor_needs_advance {
+                let floor_key = format!("pds_repo_rev_floor:{did}");
+                let ts = now_ms();
+                self.require_db_mls()?.write_tx(|tx| {
+                    if let (Some(ref min_rev), Some(ref max_rev)) =
+                        (&min_commit_rev, &max_commit_rev)
+                    {
+                        if let Some(existing) = tx.get_account_meta(&floor_key)? {
+                            if !catbird_mls::labyrinth::repo_proof::is_valid_tid(&existing) {
+                                return Err(MLSError::Cryptography(format!(
+                                    "corrupt pinned repository commit rev floor for `{did}`"
+                                )));
+                            }
+                            if min_rev.as_str() < existing.as_str() {
+                                return Err(MLSError::Cryptography(format!(
+                                    "PDS repo rev rollback for `{did}`: `{min_rev}` < `{existing}`"
+                                )));
+                            }
+                            if max_rev.as_str() > existing.as_str() {
+                                tx.put_account_meta(&floor_key, max_rev, ts)?;
+                            }
+                        } else {
+                            tx.put_account_meta(&floor_key, max_rev, ts)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let mut enrolled_map = BTreeMap::new();
+        for (device_id, pk, _) in entries {
+            enrolled_map.insert(device_id, pk);
+        }
+        Ok(enrolled_map)
+    }
+
+    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
         &self,
         session_token: &str,
         did: &str,
-    ) -> Result<(Option<VerifiedPdsDeviceRecords>, bool), MLSError> {
+        persist: bool,
+    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+        let leader = loop {
+            match self.did_verify_locks.begin_or_join(did, persist, false) {
+                crate::wasm_client::DidVerifyTurn::Leader(leader) => break leader,
+                crate::wasm_client::DidVerifyTurn::Wait { lock, .. } => {
+                    let _wait = lock.await;
+                }
+            }
+        };
+        let res = self
+            .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+                session_token,
+                did,
+                persist,
+                false,
+            )
+            .await;
+        if let Ok((Some((ref pairs, _)), _)) = res {
+            leader.publish_pairs(pairs);
+        }
+        res
+    }
+
+    async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+        &self,
+        session_token: &str,
+        did: &str,
+        persist: bool,
+        force_did_refresh: bool,
+    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+        struct PendingRevocationPersist {
+            target_id: String,
+            revoked_at_ms: i64,
+            self_op_id: Option<String>,
+        }
         let require_repo_proof = did != self.account_did;
-        let resolved_doc = self
-            .resolve_did_document(session_token, did)
-            .await?
-            .ok_or_else(|| {
-                MLSError::Cryptography(format!("I4 missing DID document for `{did}`"))
-            })?;
+        let (resolved_doc_opt, did_doc_from_cache) = self
+            .resolve_did_document_checked(session_token, did, force_did_refresh)
+            .await?;
+        let resolved_doc = resolved_doc_opt.ok_or_else(|| {
+            MLSError::Cryptography(format!("I4 missing DID document for `{did}`"))
+        })?;
         let parsed_doc = atproto_spaces::did_resolver::DidDocument::parse_json(did, &resolved_doc)
             .map_err(|e| {
                 MLSError::Cryptography(format!("I4 malformed DID document for `{did}`: {e}"))
@@ -2576,110 +2844,35 @@ impl WasmMlsClient {
             )));
         }
         let allow_test_fallback = cfg!(test) && atproto_key.is_none();
-        let raw_device_records = match self
-            .paginate_pds_collection_or_tombstone_wasm(
+        let (raw_device_records, raw_revocation_records) = futures_util::future::try_join(
+            self.paginate_pds_collection_or_tombstone_wasm(
                 &pds_endpoint,
                 did,
                 "blue.catbird.chat.device",
                 false,
-            )
-            .await?
-        {
-            Some(records) => records,
-            None => return Ok((None, true)),
+            ),
+            self.paginate_pds_collection_or_tombstone_wasm(
+                &pds_endpoint,
+                did,
+                "blue.catbird.chat.deviceRevocation",
+                !require_repo_proof || allow_test_fallback,
+            ),
+        )
+        .await?;
+        let Some(raw_device_records) = raw_device_records else {
+            return Ok((None, true));
         };
         let entries = chat_wire::parse_pds_device_entries(did, &raw_device_records);
         if entries.is_empty() {
             return Ok((None, false));
         }
-        if require_repo_proof || cfg!(not(test)) || atproto_key.is_some() {
-            let Some(ref key) = atproto_key else {
-                return Err(MLSError::Cryptography(format!(
-                    "I4 missing #atproto repository signing key in DID document for `{did}`"
-                )));
-            };
-            for (device_id, _, record_entry) in &entries {
-                self.verify_pds_record_car_proof_wasm(
-                    &pds_endpoint,
-                    did,
-                    "blue.catbird.chat.device",
-                    device_id,
-                    record_entry,
-                    key,
-                )
-                .await?;
-            }
-        }
-        let mut enrolled_map = BTreeMap::new();
-        for (device_id, pk, _) in &entries {
-            enrolled_map.insert(device_id.clone(), pk.clone());
-        }
-        Ok((
-            Some(VerifiedPdsDeviceRecords {
-                pds_endpoint,
-                atproto_key,
-                allow_test_fallback,
-                entries,
-                enrolled_map,
-            }),
-            false,
-        ))
-    }
-
-    /// Return the CAR-proof-verified `device_id -> signature_public_key` map for all of this
-    /// account's `blue.catbird.chat.device` records on its PDS, including already-revoked devices.
-    pub(crate) async fn fetch_verified_own_pds_device_keys(
-        &self,
-        session_token: &str,
-    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
-        match self
-            .fetch_verified_pds_device_entries_or_tombstone_via_pds(
-                session_token,
-                &self.account_did,
-            )
-            .await?
-        {
-            (Some(verified), _) => Ok(verified.enrolled_map),
-            (None, _) => Err(MLSError::Cryptography(format!(
-                "I4: zero valid blue.catbird.chat.device records on PDS for `{}`",
-                self.account_did
-            ))),
-        }
-    }
-
-    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
-        &self,
-        session_token: &str,
-        did: &str,
-        persist: bool,
-    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
-        let require_repo_proof = did != self.account_did;
-        let (verified, tombstoned) = self
-            .fetch_verified_pds_device_entries_or_tombstone_via_pds(session_token, did)
-            .await?;
-        let Some(VerifiedPdsDeviceRecords {
-            pds_endpoint,
-            atproto_key,
-            allow_test_fallback,
-            entries,
-            enrolled_map,
-        }) = verified
-        else {
-            return Ok((None, tombstoned));
-        };
-        let raw_revocation_records = self
-            .paginate_pds_collection_or_tombstone_wasm(
-                &pds_endpoint,
-                did,
-                "blue.catbird.chat.deviceRevocation",
-                !require_repo_proof || allow_test_fallback,
-            )
-            .await?;
         let Some(raw_revocation_records) = raw_revocation_records else {
             return Ok((None, true));
         };
+
         let revocation_prefix = format!("at://{did}/blue.catbird.chat.deviceRevocation/");
-        let mut revoked_times = BTreeMap::<String, u64>::new();
+        let mut parsed_revocations: Vec<(&str, &Value, &Value)> =
+            Vec::with_capacity(raw_revocation_records.len());
         for rev_entry in &raw_revocation_records {
             let Some(uri) = rev_entry.get("uri").and_then(Value::as_str) else {
                 continue;
@@ -2696,23 +2889,79 @@ impl WasmMlsClient {
                     "I4 missing value on `{uri}`"
                 )));
             };
-            let repo_proven = require_repo_proof || cfg!(not(test)) || atproto_key.is_some();
-            if repo_proven {
-                let Some(ref key) = atproto_key else {
-                    return Err(MLSError::Cryptography(format!(
-                        "I4 missing #atproto key for `{did}`"
-                    )));
-                };
-                self.verify_pds_record_car_proof_wasm(
-                    &pds_endpoint,
-                    did,
-                    "blue.catbird.chat.deviceRevocation",
-                    rkey,
-                    rev_entry,
-                    key,
-                )
-                .await?;
+            parsed_revocations.push((rkey, rev_entry, record_val));
+        }
+
+        let repo_proven = require_repo_proof || cfg!(not(test)) || atproto_key.is_some();
+        let mut min_commit_rev: Option<String> = None;
+        let mut max_commit_rev: Option<String> = None;
+        if repo_proven {
+            let Some(ref key) = atproto_key else {
+                return Err(MLSError::Cryptography(format!(
+                    "I4 missing #atproto repository signing key in DID document for `{did}`"
+                )));
+            };
+            let mut proof_tasks: Vec<(&'static str, &str, &Value)> =
+                Vec::with_capacity(entries.len() + parsed_revocations.len());
+            for (device_id, _, record_entry) in &entries {
+                proof_tasks.push(("blue.catbird.chat.device", device_id.as_str(), record_entry));
             }
+            for &(rkey, rev_entry, _) in &parsed_revocations {
+                proof_tasks.push(("blue.catbird.chat.deviceRevocation", rkey, rev_entry));
+            }
+            let pds_endpoint_ref = pds_endpoint.as_str();
+            let mut proof_stream = stream::iter(proof_tasks)
+                .map(|(collection, rkey, record_entry)| async move {
+                    self.verify_pds_record_car_proof_returning_rev_wasm(
+                        pds_endpoint_ref,
+                        did,
+                        collection,
+                        rkey,
+                        record_entry,
+                        key,
+                    )
+                    .await
+                })
+                .buffer_unordered(MAX_CONCURRENT_PDS_CAR_PROOFS);
+            while let Some(res) = proof_stream.next().await {
+                match res {
+                    Ok(commit_rev) => {
+                        if min_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() < prev)
+                        {
+                            min_commit_rev = Some(commit_rev.clone());
+                        }
+                        if max_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() > prev)
+                        {
+                            max_commit_rev = Some(commit_rev);
+                        }
+                    }
+                    Err(_err) if did_doc_from_cache && !force_did_refresh => {
+                        return Box::pin(
+                            self.fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+                                session_token,
+                                did,
+                                persist,
+                                true,
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let mut enrolled_map = BTreeMap::new();
+        for (device_id, pk, _) in &entries {
+            enrolled_map.insert(device_id.clone(), pk.clone());
+        }
+        let mut revoked_times = BTreeMap::<String, u64>::new();
+        let mut pending_revocations: Vec<PendingRevocationPersist> = Vec::new();
+        for &(rkey, _, record_val) in &parsed_revocations {
             let target_id = chat_wire::verify_pds_device_revocation_record(
                 did,
                 rkey,
@@ -2741,31 +2990,13 @@ impl WasmMlsClient {
                             && op
                                 .bytes()
                                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    });
-                let key = deletion_authority::verified_device_revocation_key(did, &target_id);
-                let self_op_key =
-                    deletion_authority::verified_device_revocation_self_op_key(did, &target_id);
-                let ts = now_ms();
-                self.require_db_mls()?.write_tx(|tx| {
-                    let old_earliest = tx
-                        .get_account_meta(&key)?
-                        .and_then(|raw| raw.parse::<i64>().ok());
-                    let existing_self_op = tx.get_account_meta(&self_op_key)?;
-                    let earliest = old_earliest.map_or(revoked_at_ms, |old| old.min(revoked_at_ms));
-                    tx.put_account_meta(&key, &earliest.to_string(), ts)?;
-                    if let Some(op) = self_op_id {
-                        let should_store = old_earliest.is_none()
-                            || old_earliest.is_some_and(|old| revoked_at_ms < old)
-                            || (old_earliest == Some(revoked_at_ms)
-                                && existing_self_op.as_deref() == Some(op));
-                        if should_store {
-                            tx.put_account_meta(&self_op_key, op, ts)?;
-                        }
-                    } else if old_earliest.is_none_or(|old| revoked_at_ms <= old) {
-                        tx.delete_account_meta(&self_op_key)?;
-                    }
-                    Ok(())
-                })?;
+                    })
+                    .map(str::to_owned);
+                pending_revocations.push(PendingRevocationPersist {
+                    target_id: target_id.clone(),
+                    revoked_at_ms,
+                    self_op_id,
+                });
             }
             let raw_at_u64 = parsed_revoked_ms
                 .and_then(|ms| u64::try_from(ms.max(1)).ok())
@@ -2793,6 +3024,93 @@ impl WasmMlsClient {
                 pairs.push((device_id, pk));
             }
         }
+        let authorized_device_keys_json = if persist && !pairs.is_empty() {
+            Some(
+                serde_json::to_string(
+                    &pairs
+                        .iter()
+                        .map(|(dev_id, pk)| {
+                            json!({
+                                "did": did,
+                                "deviceId": dev_id,
+                                "signaturePublicKey": STANDARD.encode(pk),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let floor_needs_advance = if let Some(ref max_rev) = max_commit_rev {
+            self.check_pds_repo_rev_floor_readonly_wasm(
+                did,
+                max_rev,
+                &format!("PDS device/revocation records for `{did}`"),
+            )?
+        } else {
+            false
+        };
+        if floor_needs_advance
+            || !pending_revocations.is_empty()
+            || authorized_device_keys_json.is_some()
+        {
+            let floor_key = format!("pds_repo_rev_floor:{did}");
+            let auth_key = format!("authorized_device_keys:{did}");
+            let ts = now_ms();
+            self.require_db_mls()?.write_tx(|tx| {
+                if let (Some(ref min_rev), Some(ref max_rev)) = (&min_commit_rev, &max_commit_rev) {
+                    if let Some(existing) = tx.get_account_meta(&floor_key)? {
+                        if !catbird_mls::labyrinth::repo_proof::is_valid_tid(&existing) {
+                            return Err(MLSError::Cryptography(format!(
+                                "corrupt pinned repository commit rev floor for `{did}`"
+                            )));
+                        }
+                        if min_rev.as_str() < existing.as_str() {
+                            return Err(MLSError::Cryptography(format!(
+                                "PDS repo rev rollback for `{did}`: `{min_rev}` < `{existing}`"
+                            )));
+                        }
+                        if max_rev.as_str() > existing.as_str() {
+                            tx.put_account_meta(&floor_key, max_rev, ts)?;
+                        }
+                    } else {
+                        tx.put_account_meta(&floor_key, max_rev, ts)?;
+                    }
+                }
+                for rev in &pending_revocations {
+                    let key =
+                        deletion_authority::verified_device_revocation_key(did, &rev.target_id);
+                    let self_op_key = deletion_authority::verified_device_revocation_self_op_key(
+                        did,
+                        &rev.target_id,
+                    );
+                    let old_earliest = tx
+                        .get_account_meta(&key)?
+                        .and_then(|raw| raw.parse::<i64>().ok());
+                    let existing_self_op = tx.get_account_meta(&self_op_key)?;
+                    let earliest =
+                        old_earliest.map_or(rev.revoked_at_ms, |old| old.min(rev.revoked_at_ms));
+                    tx.put_account_meta(&key, &earliest.to_string(), ts)?;
+                    if let Some(ref op) = rev.self_op_id {
+                        let should_store = old_earliest.is_none()
+                            || old_earliest.is_some_and(|old| rev.revoked_at_ms < old)
+                            || (old_earliest == Some(rev.revoked_at_ms)
+                                && existing_self_op.as_deref() == Some(op.as_str()));
+                        if should_store {
+                            tx.put_account_meta(&self_op_key, op, ts)?;
+                        }
+                    } else if old_earliest.is_none_or(|old| rev.revoked_at_ms <= old) {
+                        tx.delete_account_meta(&self_op_key)?;
+                    }
+                }
+                if let Some(ref cached_json) = authorized_device_keys_json {
+                    tx.put_account_meta(&auth_key, cached_json, ts)?;
+                }
+                Ok(())
+            })?;
+        }
         if pairs.is_empty() {
             self.pds_device_key_cache.borrow_mut().remove(did);
         } else {
@@ -2807,28 +3125,6 @@ impl WasmMlsClient {
                     verified_at_ms: now_ms(),
                 },
             );
-        }
-        if persist && !pairs.is_empty() {
-            let cached_json = serde_json::to_string(
-                &pairs
-                    .iter()
-                    .map(|(dev_id, pk)| {
-                        json!({
-                            "did": did,
-                            "deviceId": dev_id,
-                            "signaturePublicKey": STANDARD.encode(pk),
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|e| MLSError::Internal(e.to_string()))?;
-            self.require_db_mls()?.write_tx(|tx| {
-                tx.put_account_meta(
-                    &format!("authorized_device_keys:{did}"),
-                    &cached_json,
-                    now_ms(),
-                )
-            })?;
         }
         Ok((Some((pairs, revoked_pairs)), false))
     }
@@ -2857,21 +3153,95 @@ impl WasmMlsClient {
         }
     }
 
-    async fn fetch_peer_device_keys_via_pds(
+    async fn fetch_peer_device_keys_via_pds_with_options(
+        &self,
+        session_token: &str,
+        did: &str,
+        persist: bool,
+        allow_cache: bool,
+        force_did_refresh: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>, MLSError> {
+        if allow_cache {
+            if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                if !pairs.is_empty() {
+                    return Ok(pairs);
+                }
+            }
+        }
+        loop {
+            let leader = match self
+                .did_verify_locks
+                .begin_or_join(did, persist, force_did_refresh)
+            {
+                crate::wasm_client::DidVerifyTurn::Leader(leader) => leader,
+                crate::wasm_client::DidVerifyTurn::Wait { lock, shared_pairs } => {
+                    let _wait = lock.await;
+                    if let Some(shared) = shared_pairs {
+                        let maybe_pairs = shared.borrow().clone();
+                        if let Some(pairs) = maybe_pairs {
+                            if !pairs.is_empty() {
+                                return Ok(pairs);
+                            }
+                        }
+                    }
+                    if allow_cache {
+                        if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                            if !pairs.is_empty() {
+                                return Ok(pairs);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if allow_cache {
+                if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                    if !pairs.is_empty() {
+                        leader.publish_pairs(&pairs);
+                        return Ok(pairs);
+                    }
+                }
+            }
+            let (pairs, _) = match self
+                .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+                    session_token,
+                    did,
+                    persist,
+                    force_did_refresh,
+                )
+                .await
+            {
+                Ok((Some(found), _)) => found,
+                Ok((None, _)) => {
+                    self.pds_device_key_cache.borrow_mut().remove(did);
+                    return Err(MLSError::insufficient_permissions(format!(
+                        "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+                    )));
+                }
+                Err(err) => {
+                    self.pds_device_key_cache.borrow_mut().remove(did);
+                    return Err(err);
+                }
+            };
+            if pairs.is_empty() {
+                return Err(MLSError::insufficient_permissions(format!(
+                    "I4: all blue.catbird.chat.device records on PDS for `{did}` are revoked"
+                )));
+            }
+            leader.publish_pairs(&pairs);
+            return Ok(pairs);
+        }
+    }
+
+    pub(crate) async fn fetch_peer_device_keys_via_pds_fresh(
         &self,
         session_token: &str,
         did: &str,
         persist: bool,
     ) -> Result<Vec<(String, Vec<u8>)>, MLSError> {
-        let (pairs, _) = self
-            .fetch_pds_device_and_revocation_keys_via_pds(session_token, did, persist)
-            .await?;
-        if pairs.is_empty() {
-            return Err(MLSError::insufficient_permissions(format!(
-                "I4: all blue.catbird.chat.device records on PDS for `{did}` are revoked"
-            )));
-        }
-        Ok(pairs)
+        self.pds_device_key_cache.borrow_mut().remove(did);
+        self.fetch_peer_device_keys_via_pds_with_options(session_token, did, persist, false, true)
+            .await
     }
 
     pub(crate) async fn fetch_verified_peer_pds_devices_and_revoked(
@@ -2883,29 +3253,95 @@ impl WasmMlsClient {
             .await
     }
 
+    /// Freshly verify `did`'s current PDS device and revocation records (never reading
+    /// `pds_device_key_cache`, while coalescing concurrently in-flight requests for the same DID).
+    /// Required for authorization-critical paths: conversation creation, membership changes,
+    /// device approval, leaf recovery, and archive MEK attestation.
     pub(crate) async fn verify_peer_device_keys_via_pds(
         &self,
         session_token: &str,
         did: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, MLSError> {
-        self.fetch_peer_device_keys_via_pds(session_token, did, true)
+        self.fetch_peer_device_keys_via_pds_with_options(session_token, did, true, false, false)
             .await
     }
 
-    async fn read_proven_declaration(
+    /// Ordinary cached read of `did`'s PDS-authorized device keys within
+    /// `PDS_DEVICE_KEY_CACHE_TTL_MS`, coalescing concurrent misses per DID.
+    /// Must not be used where fresh revocation checks are required.
+    pub(crate) async fn verify_peer_device_keys_cached(
         &self,
         session_token: &str,
         did: &str,
-    ) -> Result<(Option<String>, String), DeclarationReadError> {
-        let doc_bytes = self
-            .resolve_did_document(session_token, did)
+    ) -> Result<Vec<(String, Vec<u8>)>, MLSError> {
+        self.fetch_peer_device_keys_via_pds_with_options(session_token, did, true, true, false)
             .await
-            .map_err(DeclarationReadError::Invalid)?
-            .ok_or_else(|| {
-                DeclarationReadError::Invalid(MLSError::Cryptography(format!(
-                    "no DID document for `{did}`"
-                )))
-            })?;
+    }
+
+    /// Freshly verify a batch of peer DIDs with bounded concurrency (`MAX_CONCURRENT_PEER_VERIFICATIONS`)
+    /// and per-DID in-flight coalescing. Never serves from `pds_device_key_cache`.
+    pub(crate) async fn verify_peer_device_keys_batch(
+        &self,
+        session_token: &str,
+        dids: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>, MLSError> {
+        let unique_dids: BTreeSet<String> = dids.into_iter().collect();
+        let mut peer_map = BTreeMap::new();
+        let mut results = stream::iter(unique_dids)
+            .map(|did| async move {
+                let pairs = self
+                    .verify_peer_device_keys_via_pds(session_token, &did)
+                    .await?;
+                Ok::<(String, Vec<(String, Vec<u8>)>), MLSError>((did, pairs))
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some(res) = results.next().await {
+            let (did, pairs) = res?;
+            peer_map.insert(did, pairs);
+        }
+        Ok(peer_map)
+    }
+
+    /// Cached batch read of peer DIDs with bounded concurrency (`MAX_CONCURRENT_PEER_VERIFICATIONS`)
+    /// and per-DID single-flight coalescing for ordinary read paths.
+    #[allow(dead_code)]
+    pub(crate) async fn verify_peer_device_keys_batch_cached(
+        &self,
+        session_token: &str,
+        dids: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>, MLSError> {
+        let unique_dids: BTreeSet<String> = dids.into_iter().collect();
+        let mut peer_map = BTreeMap::new();
+        let mut results = stream::iter(unique_dids)
+            .map(|did| async move {
+                let pairs = self
+                    .verify_peer_device_keys_cached(session_token, &did)
+                    .await?;
+                Ok::<(String, Vec<(String, Vec<u8>)>), MLSError>((did, pairs))
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some(res) = results.next().await {
+            let (did, pairs) = res?;
+            peer_map.insert(did, pairs);
+        }
+        Ok(peer_map)
+    }
+
+    async fn read_proven_declaration_with_options(
+        &self,
+        session_token: &str,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<(Option<String>, String), DeclarationReadError> {
+        let (doc_bytes_opt, did_doc_from_cache) = self
+            .resolve_did_document_checked(session_token, did, force_refresh)
+            .await
+            .map_err(DeclarationReadError::Invalid)?;
+        let doc_bytes = doc_bytes_opt.ok_or_else(|| {
+            DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                "no DID document for `{did}`"
+            )))
+        })?;
         let doc = atproto_spaces::did_resolver::DidDocument::parse_json(did, &doc_bytes).map_err(
             |e| {
                 DeclarationReadError::Invalid(MLSError::Cryptography(format!(
@@ -2968,18 +3404,58 @@ impl WasmMlsClient {
             )));
         }
         let body = out.body;
-        let (proved, rev) = catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
-            &body,
-            did,
-            DECLARATION_COLLECTION,
-            DECLARATION_RKEY,
-            &atproto_key,
-        )
-        .map_err(|e| {
-            DeclarationReadError::Invalid(MLSError::Cryptography(format!(
-                "chat.declaration proof for `{did}`: {e}"
-            )))
-        })?;
+        let (proved, rev) =
+            match catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
+                &body,
+                did,
+                DECLARATION_COLLECTION,
+                DECLARATION_RKEY,
+                &atproto_key,
+            ) {
+                Ok(verified) => verified,
+                Err(_) if did_doc_from_cache && !force_refresh => {
+                    let refreshed_doc_bytes = self
+                        .resolve_did_document_with_options(session_token, did, true)
+                        .await
+                        .map_err(DeclarationReadError::Invalid)?
+                        .ok_or_else(|| {
+                            DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                                "no DID document for `{did}`"
+                            )))
+                        })?;
+                    let refreshed_doc = atproto_spaces::did_resolver::DidDocument::parse_json(
+                        did,
+                        &refreshed_doc_bytes,
+                    )
+                    .map_err(|e| {
+                        DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                            "malformed DID document for `{did}`: {e}"
+                        )))
+                    })?;
+                    let refreshed_key = refreshed_doc.atproto_key.ok_or_else(|| {
+                        DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                            "no #atproto repository signing key in the DID document of `{did}`"
+                        )))
+                    })?;
+                    catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
+                        &body,
+                        did,
+                        DECLARATION_COLLECTION,
+                        DECLARATION_RKEY,
+                        &refreshed_key,
+                    )
+                    .map_err(|e| {
+                        DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                            "chat.declaration proof for `{did}`: {e}"
+                        )))
+                    })?
+                }
+                Err(e) => {
+                    return Err(DeclarationReadError::Invalid(MLSError::Cryptography(
+                        format!("chat.declaration proof for `{did}`: {e}"),
+                    )));
+                }
+            };
         self.observe_pds_repo_rev_floor_wasm(did, &rev, &format!("chat.declaration for `{did}`"))
             .map_err(DeclarationReadError::Invalid)?;
         let declared = proved
@@ -2994,9 +3470,46 @@ impl WasmMlsClient {
         session_token: &str,
         did: &str,
     ) -> Result<Option<String>, MLSError> {
+        self.resolve_peer_home_ds_did_with_options(session_token, did, false)
+            .await
+    }
+
+    pub(crate) async fn resolve_peer_home_ds_did_with_options(
+        &self,
+        session_token: &str,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<String>, MLSError> {
         let did = catbird_mls::client::did_url::bare_did(did);
         let cache_key = format!("declaration_proven:{did}");
-        match self.read_proven_declaration(session_token, did).await {
+        if !force_refresh {
+            let backend = self.require_db_mls()?.backend();
+            let changed = backend.get_account_meta(&did_identity_changed_key(did))?;
+            if changed.is_none() {
+                if let Some(proven) = backend
+                    .get_account_meta(&cache_key)?
+                    .and_then(|raw| serde_json::from_str::<WasmProvenDeclaration>(&raw).ok())
+                {
+                    if crate::security_policy::is_declaration_cache_fresh(
+                        now_ms(),
+                        proven.proven_at_ms,
+                    ) && self
+                        .observe_pds_repo_rev_floor_wasm(
+                            did,
+                            &proven.rev,
+                            &format!("cached chat.declaration for `{did}`"),
+                        )
+                        .is_ok()
+                    {
+                        return Ok(proven.delivery_service);
+                    }
+                }
+            }
+        }
+        match self
+            .read_proven_declaration_with_options(session_token, did, force_refresh)
+            .await
+        {
             Ok((delivery_service, rev)) => {
                 let proven = WasmProvenDeclaration {
                     delivery_service: delivery_service.clone(),
@@ -3075,15 +3588,29 @@ impl WasmMlsClient {
                 }
             }
         }
-        let doc_bytes = self
-            .resolve_did_document(session_token, clean_did)
-            .await?
-            .ok_or_else(|| {
-                MLSError::Cryptography(format!(
-                    "I13: unable to resolve DID document for `{clean_did}`"
-                ))
-            })?;
-        let sec1 = chat_wire::decode_p256_sec1_from_did_doc(&doc_bytes, clean_did, kid_hint)?;
+        let (doc_bytes_opt, from_cache) = self
+            .resolve_did_document_checked(session_token, clean_did, false)
+            .await?;
+        let doc_bytes = doc_bytes_opt.ok_or_else(|| {
+            MLSError::Cryptography(format!(
+                "I13: unable to resolve DID document for `{clean_did}`"
+            ))
+        })?;
+        let sec1 = match chat_wire::decode_p256_sec1_from_did_doc(&doc_bytes, clean_did, kid_hint) {
+            Ok(sec1) => sec1,
+            Err(_) if from_cache => {
+                let refreshed = self
+                    .resolve_did_document_with_options(session_token, clean_did, true)
+                    .await?
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(format!(
+                            "I13: unable to resolve DID document for `{clean_did}`"
+                        ))
+                    })?;
+                chat_wire::decode_p256_sec1_from_did_doc(&refreshed, clean_did, kid_hint)?
+            }
+            Err(err) => return Err(err),
+        };
         if persist {
             db.write_tx(|tx| tx.put_account_meta(&cache_key, &STANDARD.encode(&sec1), now_ms()))?;
         }
@@ -3724,11 +4251,22 @@ impl WasmMlsClient {
         &self,
         inventory_read: &std::cell::Cell<bool>,
     ) -> Result<u32, MLSError> {
+        self.sync_tracking_inventory_with_options(inventory_read, true)
+            .await
+    }
+
+    pub(crate) async fn sync_tracking_inventory_with_options(
+        &self,
+        inventory_read: &std::cell::Cell<bool>,
+        clear_device_key_cache: bool,
+    ) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
-        // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
-        self.pds_device_key_cache.borrow_mut().clear();
+        if clear_device_key_cache {
+            // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
+            self.pds_device_key_cache.borrow_mut().clear();
+        }
         if let Err(error) = self.retry_pending_wasm_archive_on_sync().await {
             tracing::warn!(
                 %error,
@@ -5585,13 +6123,9 @@ impl WasmMlsClient {
                 leaf_dids,
             )
         };
-        let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-        for did in candidate_dids.keys() {
-            let pairs = self
-                .verify_peer_device_keys_via_pds(session_token, did)
-                .await?;
-            peer_map.insert(did.clone(), pairs);
-        }
+        let peer_map = self
+            .verify_peer_device_keys_batch(session_token, candidate_dids.keys().cloned())
+            .await?;
         if chat_wire::authorized_device_key(fulfiller_did, fulfiller_device, &peer_map)
             != Some(fulfiller_key.as_slice())
         {
@@ -7922,7 +8456,9 @@ impl WasmMlsClient {
         )
     }
 
-    /// The PDS-authorized key of exactly `(did, device)`, reading `did`'s device records once.
+    /// The PDS-authorized key of exactly `(did, device)`, fetching `did`'s current device and
+    /// revocation records live when `did` is not already in `peer_map`.
+    /// Required for membership, control, and leaf-recovery authorization checks.
     pub(crate) async fn pds_device_key(
         &self,
         session_token: &str,
@@ -7930,12 +8466,78 @@ impl WasmMlsClient {
         did: &str,
         device: &str,
     ) -> Result<Vec<u8>, MLSError> {
-        if !peer_map.contains_key(did) {
+        let had_in_peer_map = peer_map.contains_key(did);
+        if !had_in_peer_map {
             let pairs = self
                 .verify_peer_device_keys_via_pds(session_token, did)
                 .await?;
             peer_map.insert(did.to_owned(), pairs);
         }
+        if let Some(key) = chat_wire::authorized_device_key(did, device, peer_map) {
+            return Ok(key.to_vec());
+        }
+        if had_in_peer_map {
+            return self
+                .refresh_pds_device_key(session_token, peer_map, did, device)
+                .await;
+        }
+        Err(MLSError::Cryptography(format!(
+            "I4: {did}#{device} is not a PDS-authorized device"
+        )))
+    }
+
+    /// Cached read of `(did, device)`'s PDS-authorized key for ordinary read paths.
+    /// Reads `pds_device_key_cache` first when fresh; on a negative miss for `(did, device)` from
+    /// a cached entry, evicts `did` and performs one live PDS fetch before failing.
+    pub(crate) async fn pds_device_key_cached(
+        &self,
+        session_token: &str,
+        peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, MLSError> {
+        let had_in_peer_map = peer_map.contains_key(did);
+        let mut served_from_cache = false;
+        if !had_in_peer_map {
+            if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                if !pairs.is_empty() {
+                    served_from_cache = true;
+                    peer_map.insert(did.to_owned(), pairs);
+                }
+            }
+            if !served_from_cache {
+                let pairs = self
+                    .verify_peer_device_keys_cached(session_token, did)
+                    .await?;
+                peer_map.insert(did.to_owned(), pairs);
+            }
+        }
+        if let Some(key) = chat_wire::authorized_device_key(did, device, peer_map) {
+            return Ok(key.to_vec());
+        }
+        if served_from_cache || had_in_peer_map {
+            return self
+                .refresh_pds_device_key(session_token, peer_map, did, device)
+                .await;
+        }
+        Err(MLSError::Cryptography(format!(
+            "I4: {did}#{device} is not a PDS-authorized device"
+        )))
+    }
+
+    /// Evict `did` from `pds_device_key_cache`, perform one live PDS verification pass (with
+    /// forced DID document refresh), update `peer_map`, and resolve `(did, device)`.
+    pub(crate) async fn refresh_pds_device_key(
+        &self,
+        session_token: &str,
+        peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, MLSError> {
+        let pairs = self
+            .fetch_peer_device_keys_via_pds_fresh(session_token, did, true)
+            .await?;
+        peer_map.insert(did.to_owned(), pairs);
         chat_wire::authorized_device_key(did, device, peer_map)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| {
@@ -9561,40 +10163,75 @@ impl WasmMlsClient {
         }
         let cache_now = now_ms();
         let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-        for did in candidate_dids.keys() {
-            if !has_non_application && !deleting_dids.contains(did) {
-                let cached_hit = self
-                    .pds_device_key_cache
-                    .borrow()
-                    .get(did)
-                    .filter(|c| {
-                        crate::security_policy::is_pds_device_key_cache_fresh(
-                            cache_now,
-                            c.verified_at_ms,
-                        ) && claimed_app_devices.get(did).is_none_or(|devs| {
-                            devs.iter()
-                                .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
+        let mut cached_dids: BTreeSet<String> = BTreeSet::new();
+        let mut dids_to_fetch: Vec<String> = Vec::new();
+        {
+            let cache = self.pds_device_key_cache.borrow();
+            for did in candidate_dids.keys() {
+                if !has_non_application && !deleting_dids.contains(did) {
+                    let cached_hit = cache
+                        .get(did)
+                        .filter(|c| {
+                            crate::security_policy::is_pds_device_key_cache_fresh(
+                                cache_now,
+                                c.verified_at_ms,
+                            ) && claimed_app_devices.get(did).is_none_or(|devs| {
+                                devs.iter()
+                                    .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
+                            })
                         })
-                    })
-                    .map(|c| c.pairs.clone());
-                if let Some(pairs) = cached_hit {
-                    peer_map.insert(did.clone(), pairs);
-                    continue;
+                        .map(|c| c.pairs.clone());
+                    if let Some(pairs) = cached_hit {
+                        peer_map.insert(did.clone(), pairs);
+                        cached_dids.insert(did.clone());
+                        continue;
+                    }
                 }
+                dids_to_fetch.push(did.clone());
             }
-            match self
-                .fetch_peer_device_keys_via_pds(session_token, did, false)
-                .await
-            {
-                Ok(pairs) => {
-                    peer_map.insert(did.clone(), pairs);
+        }
+        let deleting_dids_ref = &deleting_dids;
+        let claimed_app_devices_ref = &claimed_app_devices;
+        let mut fetch_stream = stream::iter(dids_to_fetch)
+            .map(|did| async move {
+                let is_deleting = deleting_dids_ref.contains(&did);
+                let allow_coalesced_cache = !has_non_application && !is_deleting;
+                let fetched = self
+                    .fetch_peer_device_keys_via_pds_with_options(
+                        session_token,
+                        &did,
+                        false,
+                        allow_coalesced_cache,
+                        false,
+                    )
+                    .await;
+                let fetched = match fetched {
+                    Ok(pairs)
+                        if allow_coalesced_cache
+                            && claimed_app_devices_ref.get(&did).is_some_and(|devs| {
+                                !devs
+                                    .iter()
+                                    .all(|req_dev| pairs.iter().any(|(d, _)| d == req_dev))
+                            }) =>
+                    {
+                        self.fetch_peer_device_keys_via_pds_fresh(session_token, &did, false)
+                            .await
+                    }
+                    other => other,
+                };
+                match fetched {
+                    Ok(pairs) => Ok((did, pairs)),
+                    Err(error) if is_deleting => {
+                        tracing::warn!(%did, %error, "deleted account PDS keys unavailable; retaining deletion evidence");
+                        Ok((did, Vec::new()))
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) if deleting_dids.contains(did) => {
-                    tracing::warn!(%did, %error, "deleted account PDS keys unavailable; retaining deletion evidence");
-                    peer_map.insert(did.clone(), Vec::new());
-                }
-                Err(error) => return Err(error),
-            }
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some(res) = fetch_stream.next().await {
+            let (did, pairs) = res?;
+            peer_map.insert(did, pairs);
         }
 
         let sync_pass = SyncPass {
@@ -10146,9 +10783,30 @@ impl WasmMlsClient {
                 let verified_body = if is_pruned {
                     None
                 } else {
-                    Some(verify_application_body(
-                        signed_req, entry, &peer_map, cid, msg_id,
-                    )?)
+                    match verify_application_body(signed_req, entry, &peer_map, cid, msg_id) {
+                        Ok(verified) => Some(verified),
+                        Err(err) => {
+                            let actor_did = signed_req
+                                .pointer("/body/actorDid")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !actor_did.is_empty() && cached_dids.remove(actor_did) {
+                                let fresh_pairs = self
+                                    .fetch_peer_device_keys_via_pds_fresh(
+                                        session_token,
+                                        actor_did,
+                                        false,
+                                    )
+                                    .await?;
+                                peer_map.insert(actor_did.to_owned(), fresh_pairs);
+                                Some(verify_application_body(
+                                    signed_req, entry, &peer_map, cid, msg_id,
+                                )?)
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 };
                 let body = verified_body.as_ref().unwrap_or(body);
                 // `I13` on every path: the entry's own receipt under the exact method its `kid`

@@ -46,6 +46,13 @@ pub const MAX_INVENTORY_RETRY_AFTER_MS: i64 = 900_000;
 /// TTL for cached PDS-verified peer device keys (`60_000` ms = 60 seconds).
 pub const PDS_DEVICE_KEY_CACHE_TTL_MS: i64 = 60_000;
 
+/// Fresh cache-first read TTL for SQLite-cached DID documents (`300_000` ms = 5 minutes).
+pub const DID_DOC_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Fresh cache-first read TTL for SQLite-cached proven `blue.catbird.chat.declaration` records
+/// (`300_000` ms = 5 minutes).
+pub const DECLARATION_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// Default wall-clock deadline per browser HTTP request (`30_000` ms).
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
 
@@ -921,6 +928,17 @@ pub fn clamp_stored_retry_deadline_ms(now_ms: i64, stored_deadline_ms: i64) -> (
 /// Check whether a cached PDS device-key entry is within the 60s TTL (`acf_314eb14b`).
 pub fn is_pds_device_key_cache_fresh(now_ms: i64, verified_at_ms: i64) -> bool {
     (0..PDS_DEVICE_KEY_CACHE_TTL_MS).contains(&now_ms.saturating_sub(verified_at_ms))
+}
+
+/// Check whether a SQLite-cached DID document is within the 5-minute fresh-read TTL.
+pub fn is_did_doc_cache_fresh(now_ms: i64, fetched_at_ms: i64) -> bool {
+    (0..DID_DOC_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(fetched_at_ms))
+}
+
+/// Check whether a SQLite-cached proven `blue.catbird.chat.declaration` entry is within the
+/// 5-minute fresh-read TTL.
+pub fn is_declaration_cache_fresh(now_ms: i64, proven_at_ms: i64) -> bool {
+    (0..DECLARATION_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(proven_at_ms))
 }
 
 /// Static raster image MIME types permitted for avatars and image attachments,
@@ -2423,6 +2441,16 @@ mod tests {
         assert!(is_pds_device_key_cache_fresh(100_000, 40_001));
         assert!(!is_pds_device_key_cache_fresh(100_000, 40_000));
         assert!(!is_pds_device_key_cache_fresh(100_000, 100_001));
+
+        assert!(is_did_doc_cache_fresh(500_000, 500_000));
+        assert!(is_did_doc_cache_fresh(500_000, 200_001));
+        assert!(!is_did_doc_cache_fresh(500_000, 200_000));
+        assert!(!is_did_doc_cache_fresh(500_000, 500_001));
+
+        assert!(is_declaration_cache_fresh(500_000, 500_000));
+        assert!(is_declaration_cache_fresh(500_000, 200_001));
+        assert!(!is_declaration_cache_fresh(500_000, 200_000));
+        assert!(!is_declaration_cache_fresh(500_000, 500_001));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

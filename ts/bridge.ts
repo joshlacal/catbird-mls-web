@@ -29,6 +29,7 @@ import type {
   GatewayResponse,
   GroupMember,
   GroupMetadataRow,
+  LabyrinthArchiveRestoreSummary,
   LabyrinthBackupStatus,
   MessageRow,
   MlsClientConfig,
@@ -632,6 +633,14 @@ export class MlsClientBridge {
 
   flushLabyrinthQueue(): Promise<number> {
     return this.raw.flushLabyrinthQueue()
+  }
+
+  restoreConversationFromOwnerMailbox(conversationId: string): Promise<number> {
+    return this.raw.restoreConversationFromOwnerMailbox(conversationId)
+  }
+
+  restoreArchivedConversations(): Promise<LabyrinthArchiveRestoreSummary> {
+    return this.raw.restoreArchivedConversations() as Promise<LabyrinthArchiveRestoreSummary>
   }
 
   enableLabyrinthLive(): Promise<unknown> {

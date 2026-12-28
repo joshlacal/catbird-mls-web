@@ -1282,6 +1282,25 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = restoreConversationFromOwnerMailbox)]
+    pub async fn restore_conversation_from_owner_mailbox(
+        &self,
+        conversation_id: String,
+    ) -> Result<u32, JsValue> {
+        self.restore_conversation_from_owner_mailbox_impl(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = restoreArchivedConversations)]
+    pub async fn restore_archived_conversations(&self) -> Result<JsValue, JsValue> {
+        let summary = self
+            .restore_archived_conversations_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&summary)
+    }
+
     #[wasm_bindgen(js_name = getReadState)]
     pub async fn get_read_state(&self, conversation_id: String) -> Result<JsValue, JsValue> {
         let out = self

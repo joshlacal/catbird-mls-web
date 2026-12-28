@@ -179,6 +179,13 @@ export interface LabyrinthBackupStatus {
   directory_publication_error?: string | null
 }
 
+export interface LabyrinthArchiveRestoreSummary {
+  conversationsDiscovered: number
+  conversationsRestored: number
+  messagesRestored: number
+  errors: string[]
+}
+
 export interface ProfileView {
   did: string
   handle: string

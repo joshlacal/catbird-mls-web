@@ -263,6 +263,11 @@ fn bind_text_static(
     idx: i32,
     val: &str,
 ) -> Result<(), WasmSqliteError> {
+    if val.as_bytes().contains(&0) {
+        return Err(WasmSqliteError::Serialization(
+            "text parameter contains interior NUL byte".into(),
+        ));
+    }
     let val_len = sqlite_len_i32(val.len())?;
     // SAFETY: `stmt` is a live prepared statement; `val` is borrowed for the entire
     // execution of `stmt` and bindings are cleared by `CachedStmt::drop` (or statement
@@ -1616,6 +1621,11 @@ impl SqliteConn {
     /// Check out a prepared statement from `self.stmt_cache`, or prepare it once
     /// with `sqlite3_prepare_v2` using byte slices (no `CString` allocation).
     fn prepare_cached(&self, sql: &str) -> Result<CachedStmt<'_>, WasmSqliteError> {
+        if sql.as_bytes().contains(&0) {
+            return Err(WasmSqliteError::Serialization(
+                "SQL contains interior NUL byte".into(),
+            ));
+        }
         if let Some(stmt) = self.stmt_cache.borrow_mut().remove(sql) {
             self.stmt_cache_hits
                 .set(self.stmt_cache_hits.get().saturating_add(1));
@@ -1653,6 +1663,11 @@ impl SqliteConn {
     /// Prepare a one-shot statement that bypasses `stmt_cache` (used for dynamic
     /// `IN (...)` batch deletes so variable placeholder counts never pollute the cache).
     fn prepare_uncached(&self, sql: &str) -> Result<PreparedStmt, WasmSqliteError> {
+        if sql.as_bytes().contains(&0) {
+            return Err(WasmSqliteError::Serialization(
+                "SQL contains interior NUL byte".into(),
+            ));
+        }
         let sql_len = sqlite_len_i32(sql.len())?;
         let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
         // SAFETY: `self.db` is an open `sqlite3*`, `sql.as_ptr()` is valid for `sql_len` bytes,
@@ -1894,18 +1909,7 @@ impl SqliteConn {
         sql: &str,
         params: &[(i32, &str)],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let stmt = self.prepare_cached(sql)?;
-        for &(idx, val) in params {
-            bind_text_static(self, stmt.stmt, idx, val)?;
-        }
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        self.exec_with_text_int_blob_params(sql, params, &[], &[])
     }
 
     /// Prepare a SQL statement, bind text and integer parameters, execute.
@@ -1915,21 +1919,7 @@ impl SqliteConn {
         text_params: &[(i32, &str)],
         int_params: &[(i32, i64)],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let stmt = self.prepare_cached(sql)?;
-        for &(idx, val) in text_params {
-            bind_text_static(self, stmt.stmt, idx, val)?;
-        }
-        for &(idx, val) in int_params {
-            bind_int64(self, stmt.stmt, idx, val)?;
-        }
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        self.exec_with_text_int_blob_params(sql, text_params, int_params, &[])
     }
 
     /// Prepare a SQL statement, bind text and blob parameters, execute.
@@ -1974,21 +1964,7 @@ impl SqliteConn {
         text_params: &[(i32, &str)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let stmt = self.prepare_cached(sql)?;
-        for &(idx, val) in text_params {
-            bind_text_static(self, stmt.stmt, idx, val)?;
-        }
-        for &(idx, val) in blob_params {
-            bind_blob_static(self, stmt.stmt, idx, val)?;
-        }
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        self.exec_with_text_int_blob_params(sql, text_params, &[], blob_params)
     }
 
     /// Query rows with text params. Returns column values as strings for each row.

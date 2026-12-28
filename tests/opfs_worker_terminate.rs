@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 
-use catbird_mls_web::{SqliteConn, WasmSqliteError, WasmSqliteStorage};
+use catbird_mls_web::{SqliteConn, WasmSqliteError};
 use rsqlite_vfs::VfsFilesManager;
 use wasm_bindgen::{closure::Closure, prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_test::*;
@@ -74,7 +74,7 @@ pub async fn opfs_crash_worker_stage_and_spill(
 
     let conn = SqliteConn::open(&db_path, &key_hex)
         .map_err(|err| JsValue::from_str(&format!("open: {err}")))?;
-    WasmSqliteStorage::ensure_schema(&conn)
+    conn.ensure_schema()
         .map_err(|err| JsValue::from_str(&format!("ensure_schema: {err}")))?;
 
     let journal_mode = conn

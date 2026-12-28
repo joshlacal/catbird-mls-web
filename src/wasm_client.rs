@@ -196,12 +196,6 @@ impl WasmMlsClient {
         Ok(client)
     }
 
-    /// Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores (`acf_0664d674`).
-    #[wasm_bindgen(js_name = purgeLegacyCredentialDatabases)]
-    pub async fn purge_legacy_credential_databases(prefix: Option<String>) {
-        purge_legacy_credential_idb_best_effort(prefix.as_deref()).await;
-    }
-
     /// Delete the closed per-account OPFS database (`catbird-mls/<did_hash>.db`) so the host app
     /// can perform a clean-slate reset after detecting an unsupported pre-cutover generation
     /// (for example, a pre-`2026-12-pq0010` / `0x004D` database).
@@ -238,7 +232,6 @@ impl WasmMlsClient {
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
-        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
@@ -297,25 +290,6 @@ impl WasmMlsClient {
         *self.auth_token.borrow_mut() = cleaned;
     }
 
-    /// Attach Petrel's direct DPoP-bound OAuth session for PDS XRPC and service auth.
-    #[wasm_bindgen(js_name = setPetrelAuth)]
-    pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
-        let inner = auth.map(|a| Rc::clone(&a.inner));
-        *self.warm_send_auth.borrow_mut() = None;
-        self.space_credential_cache.borrow_mut().clear();
-        if inner.is_none() {
-            self.last_read_states.borrow_mut().clear();
-        }
-        crate::sync_public_api_petrel_auth(
-            &self.home_ds_endpoint,
-            &self.home_ds_did,
-            inner
-                .as_ref()
-                .map(|a| (self.account_did.clone(), Rc::clone(a))),
-        );
-        *self.petrel_auth.borrow_mut() = inner;
-    }
-
     /// Attach Petrel's direct DPoP-bound OAuth session by reference (without consuming the JS handle).
     #[wasm_bindgen(js_name = bindPetrelAuth)]
     pub fn bind_petrel_auth(&self, auth: &crate::wasm_auth::WasmAuthClient) {
@@ -324,11 +298,6 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
-        crate::sync_public_api_petrel_auth(
-            &self.home_ds_endpoint,
-            &self.home_ds_did,
-            Some((self.account_did.clone(), Rc::clone(&auth.inner))),
-        );
         if same {
             return;
         }
@@ -343,7 +312,6 @@ impl WasmMlsClient {
         *self.warm_send_auth.borrow_mut() = None;
         self.space_credential_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
-        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
     }
 
     #[wasm_bindgen(js_name = accountDid)]
@@ -597,30 +565,6 @@ impl WasmMlsClient {
             .remove(&self.account_did);
         let res = self
             .approve_device_impl(&target_device_id)
-            .await
-            .map_err(mls_to_js_err);
-        self.pds_device_key_cache
-            .borrow_mut()
-            .remove(&self.account_did);
-        res
-    }
-
-    #[wasm_bindgen(js_name = approveDeviceWithKey)]
-    pub async fn approve_device_with_key(
-        &self,
-        target_device_id: String,
-        target_signature_public_key: &[u8],
-        target_auth_generation: i64,
-    ) -> Result<(), JsValue> {
-        self.pds_device_key_cache
-            .borrow_mut()
-            .remove(&self.account_did);
-        let res = self
-            .approve_device_with_key_impl(
-                &target_device_id,
-                target_signature_public_key,
-                target_auth_generation,
-            )
             .await
             .map_err(mls_to_js_err);
         self.pds_device_key_cache
@@ -2095,7 +2039,7 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
                 "direct conversation exceeded 2 root DIDs",
             ));
         }
-        let _ = conv.active_leaf_count;
+        let _ = (conv.epoch, conv.active_leaf_count);
     }
 
     let mut open_device_count = 0usize;

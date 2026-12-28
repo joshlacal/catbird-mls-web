@@ -24,7 +24,7 @@ use catbird_mls_web::sqlite_conn::{
     arm_opfs_torn_sector_write_for_test, clear_opfs_torn_sector_fault_for_test,
     opfs_torn_sector_info_for_test,
 };
-use catbird_mls_web::{SqliteConn, WasmSqliteError, WasmSqliteStorage};
+use catbird_mls_web::{SqliteConn, WasmSqliteError};
 use rsqlite_vfs::VfsFilesManager;
 use sqlite_wasm_rs::{SQLITE_OK, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_MAIN_JOURNAL};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
@@ -94,7 +94,7 @@ pub async fn opfs_torn_worker_stage_and_tear(
 
     let conn = SqliteConn::open(&db_path, &key_hex)
         .map_err(|err| JsValue::from_str(&format!("open: {err}")))?;
-    WasmSqliteStorage::ensure_schema(&conn)
+    conn.ensure_schema()
         .map_err(|err| JsValue::from_str(&format!("ensure_schema: {err}")))?;
 
     let journal_mode = conn

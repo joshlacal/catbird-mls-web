@@ -1,13 +1,7 @@
 //! Shared SQLite connection wrapper for WASM (OPFS SAH VFS + sqlite3mc ChaCha20).
 //!
 //! Provides `SqliteConn` — a thin safe wrapper around the raw `sqlite3*` handle
-//! from `sqlite-wasm-rs`. Used by:
-//!   - `mls_storage.rs` — OpenMLS KV storage
-//!   - `storage.rs` — conversation/message/sync storage
-//!   - `credentials.rs` — credential storage
-//!
-//! All three share the same encrypted database file when the connection is
-//! created once in `catbird_mls_init()` and passed via `Rc`.
+//! from `sqlite-wasm-rs` implementing `catbird_mls`'s `WasmSqlBackend`.
 
 use sqlite_wasm_rs::*;
 use std::ffi::CString;
@@ -1830,92 +1824,9 @@ impl SqliteConn {
         Ok(rows)
     }
 
-    /// Query rows with mixed text/int params. Returns column values as strings.
-    pub fn query_text_mixed(
-        &self,
-        sql: &str,
-        text_params: &[(i32, &str)],
-        int_params: &[(i32, i64)],
-        col_count: usize,
-    ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    // SAFETY: `stmt.0` is positioned on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                    // returns a NUL-terminated UTF-8 buffer valid until the next step/finalize.
-                    let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                    if ptr.is_null() {
-                        row.push(None);
-                    } else {
-                        // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-                        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                        row.push(Some(c_str.to_string_lossy().into_owned()));
-                    }
-                }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-
-        Ok(rows)
+    /// Initialize the unified 15-table `catbird_mls` schema on this connection.
+    pub fn ensure_schema(&self) -> Result<(), WasmSqliteError> {
+        self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)
     }
 
     /// Query rows with text + int params, returning a heterogeneous row

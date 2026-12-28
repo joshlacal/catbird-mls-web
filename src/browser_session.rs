@@ -95,12 +95,3 @@ where
         future: Box::pin(future),
     }
 }
-pub(crate) fn spawn(future: impl Future<Output = ()> + 'static) {
-    let guarded = run(async move {
-        future.await;
-        Ok(())
-    });
-    wasm_bindgen_futures::spawn_local(async move {
-        let _ = guarded.await;
-    });
-}

@@ -30,8 +30,6 @@ mod browser_exports;
 #[cfg(target_arch = "wasm32")]
 mod browser_session;
 #[cfg(target_arch = "wasm32")]
-pub mod mls_storage;
-#[cfg(target_arch = "wasm32")]
 pub mod sqlite_conn;
 #[cfg(target_arch = "wasm32")]
 mod wasm_archive;
@@ -73,8 +71,6 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
-pub use mls_storage::WasmSqliteStorage;
-#[cfg(target_arch = "wasm32")]
 pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
@@ -106,13 +102,6 @@ pub fn catbird_mls_chat_data_generation() -> String {
     CHAT_DATA_GENERATION.to_string()
 }
 
-/// Active Catbird Chat MLS cipher suite name (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`).
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-pub fn catbird_mls_ciphersuite_name() -> String {
-    CIPHERSUITE_NAME.to_string()
-}
-
 /// Pause the OPFS SAH pool and release the origin-wide Web Lock after closing
 /// all databases in this Worker (for clean multi-tab hand-off before termination).
 #[cfg(target_arch = "wasm32")]
@@ -138,7 +127,6 @@ struct PublicApiState {
     base_url: String,
     proxy_did: String,
     auth_token: Option<String>,
-    petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -147,7 +135,6 @@ thread_local! {
         base_url: String::new(),
         proxy_did: DEFAULT_PUBLIC_PROXY_DID.to_string(),
         auth_token: None,
-        petrel_auth: None,
     });
 }
 
@@ -181,29 +168,8 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
     });
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn sync_public_api_petrel_auth(
-    base_url: &str,
-    home_ds_did: &str,
-    petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
-) {
-    PUBLIC_API_STATE.with(|cell| {
-        let mut s = cell.borrow_mut();
-        if !base_url.trim().is_empty() {
-            s.base_url = base_url.trim().trim_end_matches('/').to_string();
-        }
-        if !home_ds_did.trim().is_empty() {
-            let bare = home_ds_did.trim().split('#').next().unwrap_or("");
-            if !bare.is_empty() {
-                s.proxy_did = format!("{bare}#atproto_mls");
-            }
-        }
-        s.petrel_auth = petrel_auth;
-    });
-}
-
 /// Configure the MLS delivery service base URL and optional `atproto-proxy` DID
-/// used by standalone public helpers such as `catbird_mls_check_opt_in_status`.
+/// used by standalone public helpers.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_configure_public_api(
@@ -242,7 +208,6 @@ pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
     PUBLIC_API_STATE.with(|cell| {
         let mut s = cell.borrow_mut();
         s.auth_token = None;
-        s.petrel_auth = None;
     });
     Ok(())
 }
@@ -275,6 +240,7 @@ pub struct OptInStatusResult {
 }
 
 /// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn build_get_devices_url(
     base_url: &str,
     dids: &[String],
@@ -291,6 +257,7 @@ pub(crate) fn build_get_devices_url(
 
 /// Parse a `blue.catbird.chat.getDevices` JSON payload (`{"devices": [...]}`) into per-DID
 /// opt-in flags preserving the caller's requested DID order.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn parse_opt_in_statuses_from_devices(
     requested_dids: &[String],
     output: &serde_json::Value,
@@ -320,18 +287,6 @@ fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
 #[cfg(target_arch = "wasm32")]
 fn array_to_strings(arr: &Array) -> Vec<String> {
     arr.iter().filter_map(|v| v.as_string()).collect()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn proxy_client(proxy_did: &str) -> reqwest::Client {
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(proxy_did) {
-        headers.insert("atproto-proxy", value);
-    }
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -469,80 +424,6 @@ pub fn catbird_mls_search_users(
             .unwrap_or_default();
 
         to_js(&results)
-    })
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn catbird_mls_check_opt_in_status(
-    dids: Array,
-) -> impl std::future::Future<Output = Result<JsValue, JsValue>> {
-    crate::browser_session::run(async move {
-        let dids = array_to_strings(&dids);
-        if dids.is_empty() {
-            return to_js(&Vec::<OptInStatusResult>::new());
-        }
-
-        let petrel_snapshot = PUBLIC_API_STATE.with(|cell| {
-            let s = cell.borrow();
-            s.petrel_auth.as_ref().map(|(did, inner)| {
-                (
-                    s.base_url.clone(),
-                    s.proxy_did.clone(),
-                    did.clone(),
-                    std::rc::Rc::clone(inner),
-                )
-            })
-        });
-
-        let (base_url, auth_token, proxy_did) =
-            if let Some((base_url, proxy_did, account_did, inner)) = petrel_snapshot {
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
-                let audience = if proxy_did.is_empty() {
-                    DEFAULT_PUBLIC_PROXY_DID.to_string()
-                } else {
-                    proxy_did
-                };
-                let jwt = inner
-                    .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
-                    .await
-                    .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
-                (base_url, jwt, audience)
-            } else {
-                let (base_url, auth_token, proxy_did) = public_api_credentials()?;
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
-                (base_url, auth_token, proxy_did)
-            };
-
-        let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
-
-        let client = proxy_client(&proxy_did);
-        let out = crate::wasm_client_sync::send_bounded_http(
-            client.get(url).bearer_auth(&auth_token),
-            crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-        )
-        .await
-        .map_err(|e| js_err!("check_opt_in_status failed: {}", e))?;
-
-        if !(200..300).contains(&out.status) {
-            let body = String::from_utf8_lossy(&out.body);
-            return Err(js_err!(
-                "check_opt_in_status failed ({}): {}",
-                out.status,
-                body
-            ));
-        }
-
-        let output: serde_json::Value = serde_json::from_slice(&out.body)
-            .map_err(|e| js_err!("check_opt_in_status parse failed: {}", e))?;
-
-        let statuses = parse_opt_in_statuses_from_devices(&dids, &output);
-        to_js(&statuses)
     })
 }
 

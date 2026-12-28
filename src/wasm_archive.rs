@@ -4698,23 +4698,6 @@ impl WasmMlsClient {
             .map_err(wasm_archive_error)
     }
 
-    /// Read one admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
-    pub(crate) async fn get_owner_mailbox_invite_link_secret_impl(
-        &self,
-        invite_link_id: &str,
-    ) -> Result<Option<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError>
-    {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        session
-            .get_invite_link_secret(invite_link_id)
-            .await
-            .map_err(wasm_archive_error)
-    }
-
     /// List all admin `inviteSecret` records from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
     pub(crate) async fn list_owner_mailbox_invite_link_secrets_impl(
         &self,

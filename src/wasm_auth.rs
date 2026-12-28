@@ -606,14 +606,11 @@ impl WasmAuthClient {
             .service_token(&did, &audience, "blue.catbird.chat.getDevices")
             .await
             .map_err(|e| JsValue::from_str(&e))?;
-        let url = format!(
-            "{}/xrpc/blue.catbird.chat.getDevices?dids={}",
-            home_ds_endpoint.trim_end_matches('/'),
-            did_list.join(",")
-        );
+        let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
+            .map_err(|e| JsValue::from_str(&e))?;
         let client = reqwest::Client::new();
         let out = crate::wasm_client_sync::send_bounded_http(
-            client.get(&url).bearer_auth(&jwt),
+            client.get(url).bearer_auth(&jwt),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
@@ -629,28 +626,7 @@ impl WasmAuthClient {
         }
         let output: serde_json::Value = serde_json::from_slice(&out.body)
             .map_err(|e| JsValue::from_str(&format!("check_opt_in_status parse failed: {e}")))?;
-        let mut results = Vec::new();
-        if let Some(devices) = output["devices"].as_array() {
-            let mut by_did: HashMap<String, bool> = HashMap::new();
-            for dev in devices {
-                if let Some(dev_did) = dev["did"].as_str() {
-                    by_did.insert(dev_did.to_string(), true);
-                }
-            }
-            for target in &did_list {
-                results.push(crate::OptInStatusResult {
-                    did: target.clone(),
-                    opted_in: by_did.contains_key(target),
-                });
-            }
-        } else {
-            for target in &did_list {
-                results.push(crate::OptInStatusResult {
-                    did: target.clone(),
-                    opted_in: false,
-                });
-            }
-        }
+        let results = crate::parse_opt_in_statuses_from_devices(&did_list, &output);
         serde_wasm_bindgen::to_value(&results).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 }

@@ -9,7 +9,6 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "esModuleInterop": true,
-    "baseUrl": ".",
     "paths": {
       "catbird-mls-web": ["./pkg/catbird_mls_web.d.ts"]
     }

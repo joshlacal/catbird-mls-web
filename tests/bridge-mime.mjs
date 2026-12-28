@@ -62,7 +62,7 @@ describe('avatarBytesToObjectUrl raster MIME allowlist (15dd3e63 / SOL 28e0c220)
 	});
 });
 
-describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL safety', () => {
+describe('getWasm lazy loader recovery', () => {
 	it('resets cached promise on transient WASM init failure so a subsequent call succeeds', async () => {
 		let attempts = 0;
 		setWasmLoaderForTests(async () => {
@@ -111,7 +111,7 @@ describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL sa
 		const seenUrls = [];
 		globalThis.fetch = async (url) => {
 			seenUrls.push(String(url));
-			return new Response('{"ok":true}', {
+			return new Response('{}', {
 				status: 200,
 				headers: { 'content-type': 'application/json' }
 			});
@@ -120,7 +120,7 @@ describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL sa
 			const res = await submitPreparedCleanChatRequest(
 				{ operation: 'getConversations', method: 'GET', path: '/xrpc/blue.catbird.chat.getConversations' },
 				'tok-test',
-				'did:web:chat.catbird.blue#atproto_mls',
+				undefined,
 				'https://api.catbird.blue///'
 			);
 			assert.equal(res.status, 200);
@@ -128,7 +128,9 @@ describe('getWasm lazy loader recovery and submitPreparedCleanChatRequest URL sa
 
 			const sameOrigin = await submitPreparedCleanChatRequest(
 				{ operation: 'getConversations', method: 'GET', path: '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb' },
-				'tok-test', undefined, ''
+				'tok-test',
+				undefined,
+				''
 			);
 			assert.equal(sameOrigin.status, 200);
 			assert.equal(seenUrls[1], '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb');

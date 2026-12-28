@@ -29,6 +29,15 @@ The Unix WASM build/test scripts inject a target-local archiver probe (`build-to
 
 Both build scripts write JavaScript, WebAssembly and TypeScript declarations to `pkg/`. Check the generated `pkg/catbird_mls_web.d.ts` for the authoritative JS/TS signatures.
 
+### TypeScript bridge & Node unit tests
+
+The typed JS/TS wrapper in `ts/bridge.ts` can be type-checked against the generated `pkg/catbird_mls_web.d.ts` and exercised with Node's built-in test runner:
+
+```bash
+./test-ts.sh            # builds pkg/, runs tsc --noEmit, and runs Node bridge tests
+npm test                # runs tests/bridge-mime.mjs and tests/bridge-loader.mjs
+```
+
 ## Enrollment, chat and history
 
 The default client uses OpenMLS `0.10.0-rc.1` (`0x0010`) with storage generation `2026-12-pq0010`. When the client opens an incompatible pre-cutover database, it resets that local database and surfaces `localStateWasReset()` so the host UI can notify the user.
@@ -75,5 +84,3 @@ if (eligibility.eligible) {
 ```
 
 For subsequent updates, call `syncForPoll()` for account inventory, `syncJoinedConversations()` for entry updates across joined rooms, or `syncConversation(conversationId)` for an active room. Forward page visibility events to the worker if the host schedules foreground catch-up.
-
-The flat `catbird_mls_start_background_tasks` timer and `catbird_mls_run_deferred_recovery` entry points belong to the optional `legacy-orchestrator` feature; default builds use `WasmMlsClient`.

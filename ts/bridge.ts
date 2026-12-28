@@ -827,6 +827,9 @@ export function avatarBytesToObjectUrl(
  * private, non-extractable, sign-only Ed25519 `CryptoKey`.
  */
 export function assertSignerKeyCustody(key: CryptoKey): void {
+  if (typeof CryptoKey === 'undefined' || !(key instanceof CryptoKey)) {
+    throw new Error('clean-chat signer key must be a CryptoKey')
+  }
   if (key.type !== 'private') {
     throw new Error('clean-chat signer key must be a private CryptoKey')
   }

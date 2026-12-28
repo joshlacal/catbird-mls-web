@@ -225,16 +225,28 @@ describe('clean-chat request defaults and signer custody', () => {
 		}
 	});
 
-	it('rejects extractable keys in assertSignerKeyCustody', () => {
+	it('rejects plain-object spoofed keys in assertSignerKeyCustody', () => {
 		assert.throws(
 			() =>
 				assertSignerKeyCustody({
 					type: 'private',
-					extractable: true,
+					extractable: false,
 					algorithm: { name: 'Ed25519' },
 					usages: ['sign'],
 				}),
-			/non-extractable/,
+			/CryptoKey/,
 		);
+		assert.throws(() => assertSignerKeyCustody(null), /CryptoKey/);
+	});
+
+	it('rejects extractable keys in assertSignerKeyCustody', async () => {
+		const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+		assert.throws(() => assertSignerKeyCustody(pair.privateKey), /non-extractable/);
+	});
+
+	it('accepts a real non-extractable Ed25519 private CryptoKey and rejects its public key', async () => {
+		const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify']);
+		assert.doesNotThrow(() => assertSignerKeyCustody(pair.privateKey));
+		assert.throws(() => assertSignerKeyCustody(pair.publicKey), /private CryptoKey/);
 	});
 });

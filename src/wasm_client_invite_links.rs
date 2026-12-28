@@ -447,7 +447,7 @@ impl WasmMlsClient {
         &self,
     ) -> Result<
         (
-            String,
+            zeroize::Zeroizing<String>,
             String,
             openmls_basic_credential::SignatureKeyPair,
             i64,

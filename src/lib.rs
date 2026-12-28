@@ -62,6 +62,8 @@ use js_sys::Array;
 use serde::{Deserialize, Serialize};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
 const MAX_CONVERSATION_ITEMS: usize = 10_000;
@@ -137,7 +139,7 @@ macro_rules! js_err {
 struct PublicApiState {
     base_url: String,
     proxy_did: String,
-    auth_token: Option<String>,
+    auth_token: Option<Zeroizing<String>>,
     petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
 }
 
@@ -177,7 +179,9 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
                 s.proxy_did = format!("{bare}#atproto_mls");
             }
         }
-        s.auth_token = auth_token.map(str::to_string);
+        s.auth_token = auth_token
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| Zeroizing::new(t.to_string()));
     });
 }
 
@@ -226,9 +230,20 @@ pub fn catbird_mls_configure_public_api(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn purge_legacy_local_storage_sessions() {
+    if let Some(Ok(Some(storage))) = web_sys::window().map(|w| w.local_storage()) {
+        for prefix in ["catbird-mls", "catbird_mls"] {
+            let _ = storage.remove_item(&format!("{prefix}_session_id"));
+            let _ = storage.remove_item(&format!("{prefix}_user_did"));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> {
     crate::browser_session::advance();
+    let token = Zeroizing::new(token);
     PUBLIC_API_STATE.with(|cell| {
         cell.borrow_mut().auth_token = Some(token).filter(|t| !t.trim().is_empty());
     });
@@ -244,6 +259,7 @@ pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
         s.auth_token = None;
         s.petrel_auth = None;
     });
+    purge_legacy_local_storage_sessions();
     Ok(())
 }
 
@@ -335,7 +351,7 @@ fn proxy_client(proxy_did: &str) -> reqwest::Client {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn public_api_credentials() -> Result<(String, String, String), JsValue> {
+fn public_api_credentials() -> Result<(String, Zeroizing<String>, String), JsValue> {
     if let Some((base_url, token, proxy_did)) = PUBLIC_API_STATE.with(|cell| {
         let s = cell.borrow();
         s.auth_token
@@ -348,7 +364,7 @@ fn public_api_credentials() -> Result<(String, String, String), JsValue> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn public_api_auth_token() -> Option<String> {
+pub(crate) fn public_api_auth_token() -> Option<Zeroizing<String>> {
     public_api_credentials()
         .ok()
         .map(|(_, tok, _)| tok)
@@ -504,10 +520,12 @@ pub fn catbird_mls_check_opt_in_status(
                 } else {
                     proxy_did
                 };
-                let jwt = inner
-                    .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
-                    .await
-                    .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
+                let jwt = Zeroizing::new(
+                    inner
+                        .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
+                        .await
+                        .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?,
+                );
                 (base_url, jwt, audience)
             } else {
                 let (base_url, auth_token, proxy_did) = public_api_credentials()?;
@@ -521,7 +539,7 @@ pub fn catbird_mls_check_opt_in_status(
 
         let client = proxy_client(&proxy_did);
         let out = crate::wasm_client_sync::send_bounded_http(
-            client.get(url).bearer_auth(&auth_token),
+            client.get(url).bearer_auth(auth_token.as_str()),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,

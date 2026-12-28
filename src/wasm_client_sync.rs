@@ -7,7 +7,7 @@ use std::rc::Rc;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
-use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
+use openmls::prelude::tls_codec::Deserialize as TlsDeserialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use catbird_mls::canonical_transport::{
-    canonical_application_aad_bytes, canonical_commit_aad_bytes, derive_key_id, CanonicalOperation,
+    canonical_application_aad_bytes, derive_key_id, CanonicalOperation,
 };
 use catbird_mls::chat_v2::ids::BareDid;
 use catbird_mls::chat_v2::transcript::direct_request::{self as dr_transcript, DirectRequestKind};
@@ -54,14 +54,16 @@ use catbird_mls::{ConversationSyncFailure, MLSError};
 
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
-use crate::wasm_client::{now_ms, uuid_v4, WasmMlsClient};
+use crate::wasm_client::{now_ms, WasmMlsClient};
 use crate::wasm_client_invite_links::{
     clear_staged_invite_create, forget_local_invite_secret, queue_invite_secret_upload,
 };
 use crate::wasm_client_mutations::{
-    conversation_close_key, get_commit_transition, is_terminal_refusal, pending_send_key,
-    prune_commit_transitions, remove_group_creation_journal,
+    build_commit_transition_envelope, conversation_close_key, get_commit_transition,
+    is_terminal_refusal, pending_send_key, prune_commit_transitions, remove_group_creation_journal,
+    stage_mls_commit_in_overlay, CommitEnvelopeParams, CommitStageContext, CommitTransitionSpec,
 };
+use crate::wasm_util::{race_with_timeout, uuid_v4};
 
 const MAX_DID_DOCUMENT_BYTES: usize = 64 * 1024;
 const DID_DOC_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -783,70 +785,25 @@ pub(crate) struct BoundedHttpOutput {
     pub(crate) body: Vec<u8>,
 }
 
-/// Race an async browser HTTP future against a worker/window `setTimeout` deadline (`acf_102dce9c`).
-/// Dropping the losing HTTP future drops `reqwest`'s WASM `AbortGuard` (`AbortController.abort()`)
-/// and cancels the `ReadableStreamDefaultReader`; dropping `TimerGuard` calls `clearTimeout`.
-pub(crate) async fn race_with_timeout<T>(
-    fut: impl std::future::Future<Output = Result<T, BoundedHttpError>>,
-    timeout_ms: u64,
-) -> Result<T, BoundedHttpError> {
-    use futures_util::future::{select, Either};
-    use wasm_bindgen::JsCast as _;
+/// A `mls-ds` answer of any status, for `c33_refused` and `ds_post_json` to inspect.
+pub(crate) struct DsResponse {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) body: Vec<u8>,
+}
 
-    struct TimerGuard {
-        id: wasm_bindgen::JsValue,
-        _cb: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+pub(crate) fn check_ds_post_json_status(
+    nsid: &str,
+    response: DsResponse,
+) -> Result<Vec<u8>, MLSError> {
+    if !(200..300).contains(&response.status) {
+        return Err(MLSError::Internal(format!(
+            "POST {nsid} returned HTTP {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        )));
     }
-    impl Drop for TimerGuard {
-        fn drop(&mut self) {
-            if !self.id.is_undefined() {
-                if let Ok(clear_fn) = js_sys::Reflect::get(
-                    &js_sys::global(),
-                    &wasm_bindgen::JsValue::from_str("clearTimeout"),
-                )
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-                {
-                    let _ = clear_fn.call1(&wasm_bindgen::JsValue::NULL, &self.id);
-                }
-            }
-        }
-    }
-
-    let mut guard = TimerGuard {
-        id: wasm_bindgen::JsValue::UNDEFINED,
-        _cb: None,
-    };
-    let mut has_timer = false;
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        if let Ok(set_fn) = js_sys::Reflect::get(
-            &js_sys::global(),
-            &wasm_bindgen::JsValue::from_str("setTimeout"),
-        )
-        .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
-            let r = resolve.clone();
-            let cb = wasm_bindgen::closure::Closure::once(move || {
-                let _ = r.call0(&wasm_bindgen::JsValue::NULL);
-            });
-            if let Ok(id) = set_fn.call2(
-                &wasm_bindgen::JsValue::NULL,
-                cb.as_ref().unchecked_ref(),
-                &wasm_bindgen::JsValue::from_f64(timeout_ms as f64),
-            ) {
-                guard.id = id;
-                guard._cb = Some(cb);
-                has_timer = true;
-            }
-        }
-    });
-    if !has_timer {
-        return fut.await;
-    }
-    let timeout_fut = wasm_bindgen_futures::JsFuture::from(promise);
-    match select(std::pin::pin!(fut), std::pin::pin!(timeout_fut)).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_elapsed, _dropped_http_fut)) => Err(BoundedHttpError::Timeout(timeout_ms)),
-    }
+    Ok(response.body)
 }
 
 pub(crate) async fn send_bounded_http_typed(
@@ -1547,12 +1504,14 @@ impl WasmMlsClient {
         Ok(tok)
     }
 
-    pub(crate) async fn ds_post_json(
+    /// POST JSON to `mls-ds` and return every answer with its status and `Retry-After`, so
+    /// callers like `c33_refused` can decide. A transport failure stays an `Err`: its outcome is unknown.
+    pub(crate) async fn ds_post_raw(
         &self,
         session_token: &str,
         nsid: &str,
         body: Vec<u8>,
-    ) -> Result<Vec<u8>, MLSError> {
+    ) -> Result<DsResponse, MLSError> {
         let jwt = self.mint_ds_auth_token(session_token, nsid).await?;
         let url = format!("{}/xrpc/{nsid}", self.ds_base());
         let out = send_bounded_http(
@@ -1567,15 +1526,26 @@ impl WasmMlsClient {
         )
         .await
         .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
-        let status = out.status;
-        let bytes = out.body;
-        if !(200..300).contains(&status) {
-            return Err(MLSError::Internal(format!(
-                "POST {nsid} returned HTTP {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )));
-        }
-        Ok(bytes)
+        let retry_after = out
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, val)| val.clone());
+        Ok(DsResponse {
+            status: out.status,
+            retry_after,
+            body: out.body,
+        })
+    }
+
+    pub(crate) async fn ds_post_json(
+        &self,
+        session_token: &str,
+        nsid: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, MLSError> {
+        let response = self.ds_post_raw(session_token, nsid, body).await?;
+        check_ds_post_json_status(nsid, response)
     }
 
     /// POST one signed clean-chat mutation and return its 2xx answer. An answer that sequences
@@ -1814,52 +1784,12 @@ impl WasmMlsClient {
         Ok(val)
     }
 
-    pub(crate) async fn pds_post_json(
+    async fn pds_request(
         &self,
         session_token: &str,
+        method: http::Method,
         path: &str,
-        body: Vec<u8>,
-    ) -> Result<(u16, Vec<u8>), MLSError> {
-        // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
-        // the `Ref` alive across the awaits below, so a concurrent
-        // `bindPetrelAuth` would panic with "already borrowed".
-        let petrel_auth = self.petrel_auth.borrow().clone();
-        if let Some(auth) = petrel_auth {
-            let (nsid, params) =
-                crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
-            let resp = auth
-                .pds_exchange(
-                    &self.account_did,
-                    http::Method::POST,
-                    &nsid,
-                    params,
-                    http::HeaderMap::new(),
-                    Some((bytes::Bytes::from(body), "application/json".to_string())),
-                )
-                .await
-                .map_err(|e| MLSError::Internal(format!("POST {path} failed: {e}")))?;
-            return Ok((resp.status().as_u16(), resp.into_body().to_vec()));
-        }
-        let url = format!("{}{path}", self.pds_base());
-        let out = send_bounded_http(
-            self.http
-                .post(&url)
-                .bearer_auth(session_token)
-                .header("Content-Type", "application/json")
-                .body(body),
-            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
-            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-        )
-        .await
-        .map_err(|e| MLSError::Internal(format!("POST {path} failed: {e}")))?;
-        Ok((out.status, out.body))
-    }
-
-    pub(crate) async fn pds_get(
-        &self,
-        session_token: &str,
-        path: &str,
+        json_body: Option<Vec<u8>>,
     ) -> Result<(u16, Option<String>, Vec<u8>), MLSError> {
         // Bind first: an `if let` scrutinee temporary (edition 2021) would keep
         // the `Ref` alive across the awaits below, so a concurrent
@@ -1868,17 +1798,20 @@ impl WasmMlsClient {
         if let Some(auth) = petrel_auth {
             let (nsid, params) =
                 crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
+            let body = json_body.map(|b| (bytes::Bytes::from(b), "application/json".to_string()));
             let resp = auth
                 .pds_exchange(
                     &self.account_did,
-                    http::Method::GET,
+                    method.clone(),
                     &nsid,
                     params,
                     http::HeaderMap::new(),
-                    None,
+                    body,
                 )
                 .await
-                .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+                .map_err(|e| {
+                    MLSError::Internal(format!("{} {path} failed: {e}", method.as_str()))
+                })?;
             let status = resp.status().as_u16();
             let content_type = resp
                 .headers()
@@ -1887,16 +1820,51 @@ impl WasmMlsClient {
                 .map(str::to_owned);
             return Ok((status, content_type, resp.into_body().to_vec()));
         }
+        let method_str = method.as_str();
         let url = format!("{}{path}", self.pds_base());
+        let mut req = match method {
+            http::Method::POST => self.http.post(&url),
+            http::Method::GET => self.http.get(&url),
+            _ => {
+                return Err(MLSError::Internal(format!(
+                    "unsupported PDS HTTP method: {method_str}"
+                )))
+            }
+        }
+        .bearer_auth(session_token);
+        if let Some(body) = json_body {
+            req = req.header("Content-Type", "application/json").body(body);
+        }
         let out = send_bounded_http(
-            self.http.get(&url).bearer_auth(session_token),
+            req,
             catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
         )
         .await
-        .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+        .map_err(|e| MLSError::Internal(format!("{method_str} {path} failed: {e}")))?;
         Ok((out.status, out.content_type, out.body))
+    }
+
+    pub(crate) async fn pds_post_json(
+        &self,
+        session_token: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), MLSError> {
+        let (status, _, body) = self
+            .pds_request(session_token, http::Method::POST, path, Some(body))
+            .await?;
+        Ok((status, body))
+    }
+
+    pub(crate) async fn pds_get(
+        &self,
+        session_token: &str,
+        path: &str,
+    ) -> Result<(u16, Option<String>, Vec<u8>), MLSError> {
+        self.pds_request(session_token, http::Method::GET, path, None)
+            .await
     }
 
     pub(crate) async fn resolve_did_document(
@@ -6326,142 +6294,97 @@ impl WasmMlsClient {
                 "the requester device already holds a leaf"
             }));
         }
-        let prior_metadata = wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
-            db.backend(),
-            cid,
-            &mut group,
-            &provider,
-        )?;
-        let aad_prior = chat_wire::build_aad_prior_coordinate(
-            &convo_uuid,
-            &convo.group_id,
+        let stage_ctx = CommitStageContext {
+            conversation_id: cid,
+            convo_uuid: &convo_uuid,
+            group_id: &convo.group_id,
+            transition_uuid: &transition_uuid,
             prior_gen,
             prior_sv,
-            prior_epoch as i64,
-            &prior_gch,
-            &prior_ctag,
-        );
-        let commit_aad_val = json!({
-            "protocolVersion": "1",
-            "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
-            "generation": prior_gen,
-            "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
-            "prior": aad_prior,
-        });
-        let commit_aad_bytes = canonical_commit_aad_bytes(&commit_aad_val)
-            .map_err(|e| MLSError::Cryptography(format!("canonical_commit_aad_bytes: {e}")))?;
-        group.set_aad(commit_aad_bytes);
-        let mut builder = group
-            .commit_builder()
-            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::VerifyAt(operation_secs))
-            .propose_removals(held)
-            .propose_adds([validated_kp])
-            .force_self_update(true)
-            .load_psks(provider.storage())
-            .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
-        builder = builder
-            .create_group_info_with_extensions([attestation])
-            .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
-        let bundle = builder
-            .build(provider.rand(), provider.crypto(), signer, |_| true)
-            .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
-            .stage_commit(&provider)
-            .map_err(|e| MLSError::Cryptography(format!("stage recovery commit: {e:?}")))?;
-        let welcome_out = bundle
-            .to_welcome_msg()
-            .ok_or_else(|| refused("the Commit carries no Welcome"))?;
-        let commit_out = bundle.into_commit();
-        group
-            .merge_pending_commit(&provider)
-            .map_err(|e| MLSError::Cryptography(format!("merge recovery commit: {e:?}")))?;
-        group.set_aad(Vec::new());
-        let commit_bytes = commit_out
-            .tls_serialize_detached()
-            .map_err(|e| MLSError::Internal(format!("serialize commit: {e:?}")))?;
-        let welcome_bytes = welcome_out
-            .tls_serialize_detached()
-            .map_err(|e| MLSError::Internal(format!("serialize welcome: {e:?}")))?;
-        let next_epoch = group.epoch().as_u64();
-        let (next_gch, next_ctag) =
-            chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
-        let carried_snap = wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
-            prior_metadata,
+            prior_epoch,
+            prior_gch: &prior_gch,
+            prior_ctag: &prior_ctag,
+        };
+        let staged = stage_mls_commit_in_overlay(
+            db.backend(),
             &mut group,
             &provider,
-            &convo.group_id,
-            &convo_uuid,
-            prior_gen,
-            next_epoch,
-            &next_gch,
-            &next_ctag,
+            &stage_ctx,
+            |group, provider| {
+                let mut builder = group
+                    .commit_builder()
+                    .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::VerifyAt(operation_secs))
+                    .propose_removals(held)
+                    .propose_adds([validated_kp])
+                    .force_self_update(true)
+                    .load_psks(provider.storage())
+                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
+                builder = builder
+                    .create_group_info_with_extensions([attestation])
+                    .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
+                let bundle = builder
+                    .build(provider.rand(), provider.crypto(), signer, |_| true)
+                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| MLSError::Cryptography(format!("stage recovery commit: {e:?}")))?;
+                let welcome_out = bundle
+                    .to_welcome_msg()
+                    .ok_or_else(|| refused("the Commit carries no Welcome"))?;
+                let commit_out = bundle.into_commit();
+                Ok((commit_out, Some(welcome_out)))
+            },
         )?;
         drop(provider);
         let kv_batch = overlay.into_batch();
         let group_id = convo.group_id;
-
-        let next_coords = json!({
-            "conversationId": cid,
-            "generation": prior_gen,
-            "stateVersion": prior_sv + 1,
-            "groupId": { "$bytes": STANDARD.encode(&group_id) },
-            "epoch": next_epoch,
-            "groupContextHash": { "$bytes": STANDARD.encode(next_gch) },
-            "confirmationTag": { "$bytes": STANDARD.encode(&next_ctag) },
-            "lifecycle": "active",
-        });
-        let fulfill_body = json!({
-            "$type": "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
-            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0",
-            "transitionId": transition_id,
-            "recoveryRequestId": recovery_request_id,
-            "idempotencyKey": transition_id,
-            "actorDid": self.account_did,
-            "actorDeviceId": canonical_dev_id,
-            "keyId": derive_key_id(signer.public()),
-            "authGeneration": auth_gen,
-            "signedAt": chat_wire::now_rfc3339_millis(),
-            "prior": prior_coords,
-            "next": next_coords,
-            "aad": commit_aad_val,
-            "manifest": {
-                "participantChanges": [],
-                "leafChanges": chat_wire::recovery_leaf_changes(&authorization, &kp_ref),
-                "leafRecoveryRequestId": recovery_request_id,
-                "welcomeBundle": {
-                    "welcomeId": welcome_id,
-                    "framing": "mlsMessage",
-                    "contentType": "welcome",
-                    "opaqueWelcome": { "$bytes": STANDARD.encode(&welcome_bytes) },
-                    "sha256": STANDARD.encode(Sha256::digest(&welcome_bytes)),
-                    "deliveries": [{
-                        "recipientDid": target_did,
-                        "recipientDeviceId": target_device_id,
-                        "provenance": {
-                            "recoveryRequestId": recovery_request_id,
-                            "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
-                        }
-                    }]
-                }
-            },
-            "commit": {
+        let welcome_bytes = staged
+            .welcome_bytes
+            .as_deref()
+            .ok_or_else(|| refused("the Commit carries no Welcome"))?;
+        let manifest = json!({
+            "participantChanges": [],
+            "leafChanges": chat_wire::recovery_leaf_changes(&authorization, &kp_ref),
+            "leafRecoveryRequestId": recovery_request_id,
+            "welcomeBundle": {
+                "welcomeId": welcome_id,
                 "framing": "mlsMessage",
-                "contentType": "publicMessageCommit",
-                "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
-                "sha256": STANDARD.encode(Sha256::digest(&commit_bytes)),
-            },
-            "metadataSnapshot": carried_snap,
+                "contentType": "welcome",
+                "opaqueWelcome": { "$bytes": STANDARD.encode(welcome_bytes) },
+                "sha256": STANDARD.encode(Sha256::digest(welcome_bytes)),
+                "deliveries": [{
+                    "recipientDid": target_did,
+                    "recipientDeviceId": target_device_id,
+                    "provenance": {
+                        "recoveryRequestId": recovery_request_id,
+                        "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
+                    }
+                }]
+            }
         });
         // Journaled before HTTP; a lost answer leaves the staged epoch to this Commit's own echo
         // in sync.
-        let pending = chat_wire::PendingCommitTransition {
-            conversation_id: cid.to_string(),
+        let (fulfill_body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
+            conversation_id: cid,
             transition_id,
-            commit_sha256: Sha256::digest(&commit_bytes).into(),
+            group_id: &group_id,
+            prior_gen,
+            prior_sv,
             prior: prior_coords,
-            next: chat_wire::canonicalize_wire_coordinate(&next_coords, None)?,
+            actor_did: &self.account_did,
+            actor_device_id: canonical_dev_id,
+            signer_public_key: signer.public(),
+            auth_gen,
+            staged,
             kv_batch,
-            removed_participant_did: None,
-        };
+            spec: CommitTransitionSpec {
+                body_type: "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
+                signature_domain: "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0",
+                manifest,
+                leave_request_id: None,
+                recovery_request_id: Some(recovery_request_id.to_string()),
+                removed_participant_did: None,
+            },
+        })?;
         match self
             .submit_own_commit(
                 session_token,
@@ -10686,6 +10609,7 @@ impl WasmMlsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openmls::prelude::tls_codec::Serialize as _;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -11183,6 +11107,41 @@ mod tests {
             if use_leaf_cache {
                 assert_eq!(leaf_cache.len(), 1);
             }
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn ds_post_json_status_accepts_2xx_and_rejects_non_2xx() {
+        for status in [200u16, 201, 204, 299] {
+            let body = format!("{{\"ok\":{status}}}").into_bytes();
+            let got = check_ds_post_json_status(
+                "blue.catbird.chat.test",
+                DsResponse {
+                    status,
+                    retry_after: None,
+                    body: body.clone(),
+                },
+            )
+            .expect("2xx status must succeed");
+            assert_eq!(got, body);
+        }
+
+        for status in [199u16, 300, 400, 401, 429, 500, 503] {
+            let err = check_ds_post_json_status(
+                "blue.catbird.chat.test",
+                DsResponse {
+                    status,
+                    retry_after: Some("5".into()),
+                    body: b"refused".to_vec(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Internal error: POST blue.catbird.chat.test returned HTTP {status}: refused"
+                )
+            );
         }
     }
 }

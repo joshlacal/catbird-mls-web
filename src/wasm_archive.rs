@@ -15,7 +15,7 @@ use base64::{
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider as _};
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -5083,20 +5083,6 @@ impl WasmMlsClient {
         };
 
         #[derive(serde::Deserialize)]
-        struct SingleApplyWritesBody {
-            #[serde(default)]
-            writes: Vec<Box<RawValue>>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct BatchApplyWritesBody<'a> {
-            space: &'a str,
-            repo: &'a str,
-            validate: bool,
-            writes: Vec<&'a RawValue>,
-        }
-
-        #[derive(serde::Deserialize)]
         struct ApplyWriteRkey {
             #[serde(default)]
             rkey: Option<String>,
@@ -5106,7 +5092,7 @@ impl WasmMlsClient {
             &str,
             &QueuedLabyrinthArchivePayload,
             Vec<u8>,
-            Box<RawValue>,
+            std::ops::Range<usize>,
         )> = Vec::with_capacity(items.len());
         let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
@@ -5126,14 +5112,19 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let parsed_body: SingleApplyWritesBody = serde_json::from_slice(&body)
-                .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
-            let write_item = parsed_body
-                .writes
-                .into_iter()
-                .next()
-                .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
-            prepared_writes.push((item_id.as_str(), payload, body, write_item));
+            let write_range = {
+                let body_str = std::str::from_utf8(&body)
+                    .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let writes_raw =
+                    crate::security_policy::extract_top_level_json_field_raw(body_str, "writes")
+                        .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let write_item_raw =
+                    crate::security_policy::extract_first_json_array_element_raw(writes_raw)
+                        .map_err(|_| MLSError::Internal("applyWrites missing write item".into()))?;
+                let start = write_item_raw.as_ptr() as usize - body_str.as_ptr() as usize;
+                start..start + write_item_raw.len()
+            };
+            prepared_writes.push((item_id.as_str(), payload, body, write_range));
         }
         if !covered_item_ids.is_empty() {
             db.write_tx(|tx| {
@@ -5148,15 +5139,27 @@ impl WasmMlsClient {
         let mut flushed = 0u32;
         for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
             if chunk.len() > 1 {
-                let combined_writes: Vec<&RawValue> =
-                    chunk.iter().map(|(_, _, _, w)| w.as_ref()).collect();
-                let combined_body = serde_json::to_vec(&BatchApplyWritesBody {
-                    space,
-                    repo: &self.account_did,
-                    validate: false,
-                    writes: combined_writes,
-                })
-                .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let space_json = serde_json::to_string(space)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let repo_json = serde_json::to_string(&self.account_did)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let total_writes_bytes: usize =
+                    chunk.iter().map(|(_, _, _, range)| range.len() + 1).sum();
+                let mut combined_body = Vec::with_capacity(
+                    space_json.len() + repo_json.len() + total_writes_bytes + 48,
+                );
+                combined_body.extend_from_slice(b"{\"space\":");
+                combined_body.extend_from_slice(space_json.as_bytes());
+                combined_body.extend_from_slice(b",\"repo\":");
+                combined_body.extend_from_slice(repo_json.as_bytes());
+                combined_body.extend_from_slice(b",\"validate\":false,\"writes\":[");
+                for (idx, (_, _, single_body, range)) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        combined_body.push(b',');
+                    }
+                    combined_body.extend_from_slice(&single_body[range.clone()]);
+                }
+                combined_body.extend_from_slice(b"]}");
                 let (status, _) = self
                     .pds_post_json(session_token, APPLY_WRITES, combined_body)
                     .await?;
@@ -5176,7 +5179,7 @@ impl WasmMlsClient {
             // authenticated Space `getRecord` read-back verifying commitment & MEK payload match.
             let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
             let mut chunk_err = None;
-            for (item_id, payload, single_body, write_item) in chunk {
+            for (item_id, payload, single_body, write_range) in chunk {
                 let (status, response) = self
                     .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
                     .await?;
@@ -5186,13 +5189,14 @@ impl WasmMlsClient {
                     continue;
                 }
                 if crate::security_policy::is_record_already_exists_response(status, &response) {
-                    let rkey = serde_json::from_str::<ApplyWriteRkey>(write_item.get())
-                        .ok()
-                        .and_then(|w| w.rkey)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            MLSError::Internal("applyWrites write item missing rkey".into())
-                        })?;
+                    let rkey =
+                        serde_json::from_slice::<ApplyWriteRkey>(&single_body[write_range.clone()])
+                            .ok()
+                            .and_then(|w| w.rkey)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MLSError::Internal("applyWrites write item missing rkey".into())
+                            })?;
                     match self
                         .verify_existing_space_batch_record(
                             gateway, space, &rkey, payload, &mek, signer,

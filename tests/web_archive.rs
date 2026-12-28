@@ -40,7 +40,7 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 #[wasm_bindgen(inline_js = r#"
 let fx;
 export function installArchiveFixture() {
-  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
+  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, spaceRecords: {}, failHead: false, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
   const { jsonReply, carReply } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
     const reply = (body, status = 200) => jsonReply(request.url, body, status);
@@ -101,8 +101,14 @@ export function installArchiveFixture() {
         return ds ? mailboxKeys(fx.relay, q('did'), q('rkey')) : denied();
       case 'blue.catbird.partridge.getEpochHead': {
         if (!ds) return denied();
+        if (fx.failHead) return reply({error: 'InternalServerError', message: 'transient outage'}, 503);
         const epoch = fx.heads[q('did')];
         return epoch ? reply({epoch}) : reply({error: 'EpochNotFound', message: q('did')}, 404);
+      }
+      case 'com.atproto.space.listRecords': {
+        if (!ownPds) return denied();
+        const key = `${q('space')}|${q('collection')}`;
+        return reply({records: fx.spaceRecords[key] || []});
       }
       case 'com.atproto.space.applyWrites': {
         if (!ownPds) return denied();
@@ -160,6 +166,10 @@ export function failBatchApplyWritesAlreadyExists(singleIndex) {
   fx.singleBatchAttempt = 0;
 }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
+export function publishSpaceRecords(space, collection, recordsJson) {
+  fx.spaceRecords[`${space}|${collection}`] = JSON.parse(recordsJson);
+}
+export function setFailHead(fail) { fx.failHead = Boolean(fail); }
 "#)]
 extern "C" {
     fn installArchiveFixture();
@@ -168,6 +178,8 @@ extern "C" {
     fn faultDidDoc(did: &str, fault: &str);
     fn publishRepoProof(uri: &str, cid: &str, proof: &str);
     fn deleteRecord(uri: &str);
+    fn publishSpaceRecords(space: &str, collection: &str, records_json: &str);
+    fn setFailHead(fail: bool);
     fn recordJson(uri: &str) -> String;
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
     fn publishEpochHead(did: &str, epoch: &str);
@@ -1719,4 +1731,73 @@ async fn flush_record_already_exists_parses_rkey_and_runs_readback_verification(
     );
     // Item 0 was flushed and dequeued; item 1 remains queued until read-back verification succeeds.
     assert_eq!(queued_rows(&alice), 1);
+}
+
+#[wasm_bindgen_test]
+async fn labyrinth_recovery_presence_detects_remote_archive_and_methods() {
+    let _fetch = install();
+    let (alice, bob) = (did("presencetestalice"), did("presencetestbob"));
+    let (alice_signer, _) = enroll(&alice, &bob).await;
+    publish_did_document(&alice);
+
+    let client = open(&alice, ALICE_DEVICE).await;
+
+    // 1. No remote archive yet.
+    let absent_js = client
+        .labyrinth_recovery_presence()
+        .await
+        .expect("absent presence query should succeed");
+    let absent: catbird_mls_web::protocol::WasmLabyrinthRecoveryPresence =
+        serde_wasm_bindgen::from_value(absent_js).expect("decode absent presence");
+    assert!(!absent.local_state);
+    assert!(!absent.archive_exists);
+    assert!(!absent.requires_recovery);
+    assert!(!absent.has_recovery_code);
+    assert!(!absent.has_passkey_prf);
+    assert!(absent.recovery_methods.is_empty());
+
+    // 2. Publish remote directory head + virtual-device recovery methods.
+    let _ = publish_epoch(&alice, &alice_signer, 1, true, true);
+    let mailbox_space = catbird_mls::client::personal_mailbox_space_uri(&alice);
+    publishSpaceRecords(
+        &mailbox_space,
+        "blue.catbird.partridge.virtualDevice",
+        &serde_json::to_string(&json!([
+            {
+                "uri": format!("{mailbox_space}/{alice}/blue.catbird.partridge.virtualDevice/vd1"),
+                "cid": "bafyvd1",
+                "value": { "mechanism": "code" }
+            },
+            {
+                "uri": format!("{mailbox_space}/{alice}/blue.catbird.partridge.virtualDevice/vd2"),
+                "cid": "bafyvd2",
+                "value": { "mechanism": "passkey" }
+            }
+        ]))
+        .unwrap(),
+    );
+
+    let present_js = client
+        .labyrinth_recovery_presence()
+        .await
+        .expect("present presence query should succeed");
+    let present: catbird_mls_web::protocol::WasmLabyrinthRecoveryPresence =
+        serde_wasm_bindgen::from_value(present_js).expect("decode present presence");
+    assert!(!present.local_state);
+    assert!(present.pds_head);
+    assert!(present.ds_head);
+    assert!(present.archive_exists);
+    assert!(present.requires_recovery);
+    assert!(present.has_recovery_code);
+    assert!(present.has_passkey_prf);
+    assert_eq!(present.recovery_methods, vec!["code", "passkey"]);
+
+    // 3. Transient network error propagates so host enrollment can fail open cleanly.
+    setFailHead(true);
+    let err = client
+        .labyrinth_recovery_presence()
+        .await
+        .expect_err("transient DS error must propagate");
+    assert!(err.as_string().is_some());
+    setFailHead(false);
 }

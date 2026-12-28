@@ -68,7 +68,10 @@ use labyrinth::store::pds::{PdsDirectory, PublicRepoBackend};
 use labyrinth::store::space::{SpaceRef, SpaceRpc as _};
 use labyrinth::store::{MailboxDirectory, ThreadStore as _, TimeRange};
 
-use crate::protocol::{collect_archive_candidate_conversation_ids, LabyrinthArchiveRestoreSummary};
+use crate::protocol::{
+    collect_archive_candidate_conversation_ids, extract_recovery_methods_from_list_records,
+    LabyrinthArchiveRestoreSummary, WasmLabyrinthRecoveryPresence,
+};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_archive_space::{VerifiedArchiveInventory, WASM_UNAUTHENTICATED_DENIAL};
@@ -2074,6 +2077,60 @@ impl WasmMlsClient {
             )?;
             Ok(st)
         })
+    }
+
+    pub(crate) async fn labyrinth_recovery_presence_impl(
+        &self,
+    ) -> Result<WasmLabyrinthRecoveryPresence, MLSError> {
+        let (deps, gateway) = self.wasm_archive_deps_with_gateway()?;
+        let presence = deps.recovery_presence().await.map_err(wasm_archive_error)?;
+        let archive_exists = presence.mailbox_epoch || presence.pds_head || presence.ds_head;
+        let mut methods = Vec::new();
+        if archive_exists {
+            let space_uri = catbird_mls::client::personal_mailbox_space_uri(&self.account_did);
+            let space_rpc = SpaceXrpcTransport::new(gateway);
+            let mut cursor: Option<String> = None;
+            for _ in 0..10 {
+                let mut params = vec![
+                    ("space", space_uri.clone()),
+                    ("repo", self.account_did.clone()),
+                    ("collection", nsid::VIRTUAL_DEVICE.to_owned()),
+                    ("limit", "100".to_owned()),
+                ];
+                if let Some(ref next) = cursor {
+                    params.push(("cursor", next.clone()));
+                }
+                match space_rpc
+                    .query("com.atproto.space.listRecords", &params)
+                    .await
+                {
+                    Ok(body) => {
+                        let (page_methods, next_cursor) =
+                            extract_recovery_methods_from_list_records(&body);
+                        methods.extend(page_methods);
+                        cursor = next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account_did = %self.account_did,
+                            ?err,
+                            "remote recovery method discovery failed; keeping archive presence signal"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(WasmLabyrinthRecoveryPresence::from_signals(
+            presence.local_state,
+            presence.mailbox_epoch,
+            presence.pds_head,
+            presence.ds_head,
+            methods,
+        ))
     }
 
     pub(crate) async fn list_passkey_bundles_for_rp_id_impl(

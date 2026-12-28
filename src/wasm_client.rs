@@ -1281,6 +1281,17 @@ impl WasmMlsClient {
         to_js_val(&status)
     }
 
+    /// Query remote archive presence (mailbox Space epochs, PDS head, and DS head) and
+    /// discover registered recovery methods (`code`, `passkey`, etc.).
+    #[wasm_bindgen(js_name = labyrinthRecoveryPresence)]
+    pub async fn labyrinth_recovery_presence(&self) -> Result<JsValue, JsValue> {
+        let presence = self
+            .labyrinth_recovery_presence_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&presence)
+    }
+
     #[wasm_bindgen(js_name = enableLabyrinthLive)]
     pub async fn enable_labyrinth_live(&self) -> Result<JsValue, JsValue> {
         let status = self

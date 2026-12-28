@@ -174,6 +174,87 @@ pub fn collect_archive_candidate_conversation_ids(
     ids.into_iter().collect()
 }
 
+/// Remote Labyrinth archive presence and registered recovery methods returned by
+/// `WasmMlsClient::labyrinthRecoveryPresence`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct WasmLabyrinthRecoveryPresence {
+    pub local_state: bool,
+    pub mailbox_epoch: bool,
+    pub pds_head: bool,
+    pub ds_head: bool,
+    pub archive_exists: bool,
+    pub requires_recovery: bool,
+    pub has_recovery_code: bool,
+    pub has_passkey_prf: bool,
+    pub recovery_methods: Vec<String>,
+}
+
+impl WasmLabyrinthRecoveryPresence {
+    /// Construct a presence summary from independent local/remote signals and discovered
+    /// virtual-device recovery mechanisms.
+    pub fn from_signals(
+        local_state: bool,
+        mailbox_epoch: bool,
+        pds_head: bool,
+        ds_head: bool,
+        methods: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let archive_exists = mailbox_epoch || pds_head || ds_head;
+        let requires_recovery = !local_state && archive_exists;
+        let mut unique = std::collections::BTreeSet::new();
+        for method in methods {
+            let trimmed = method.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                unique.insert(trimmed);
+            }
+        }
+        let has_recovery_code = unique.contains("code");
+        let has_passkey_prf = unique.contains("passkey");
+        Self {
+            local_state,
+            mailbox_epoch,
+            pds_head,
+            ds_head,
+            archive_exists,
+            requires_recovery,
+            has_recovery_code,
+            has_passkey_prf,
+            recovery_methods: unique.into_iter().collect(),
+        }
+    }
+}
+
+/// Extract normalized virtual-device recovery mechanisms and optional pagination cursor
+/// from a `com.atproto.space.listRecords` JSON payload for `blue.catbird.partridge.virtualDevice`.
+pub fn extract_recovery_methods_from_list_records(body: &[u8]) -> (Vec<String>, Option<String>) {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (Vec::new(), None);
+    };
+    let cursor = parsed
+        .get("cursor")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(ToOwned::to_owned);
+    let mut methods = Vec::new();
+    if let Some(records) = parsed.get("records").and_then(serde_json::Value::as_array) {
+        for record in records {
+            let Some(mechanism) = record
+                .get("value")
+                .and_then(|v| v.get("mechanism"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let normalized = mechanism.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "code" | "passkey" | "keychain" | "otc") {
+                methods.push(normalized);
+            }
+        }
+    }
+    (methods, cursor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +578,70 @@ mod tests {
                 "errors": ["convo-3: timeout"],
             })
         );
+    }
+
+    #[test]
+    fn recovery_presence_computes_archive_and_methods_flags() {
+        let absent = WasmLabyrinthRecoveryPresence::from_signals(
+            false,
+            false,
+            false,
+            false,
+            std::iter::empty(),
+        );
+        assert!(!absent.archive_exists);
+        assert!(!absent.requires_recovery);
+        assert!(!absent.has_recovery_code);
+        assert!(!absent.has_passkey_prf);
+        assert!(absent.recovery_methods.is_empty());
+
+        let remote_only = WasmLabyrinthRecoveryPresence::from_signals(
+            false,
+            false,
+            true,
+            false,
+            vec![
+                "Passkey".to_string(),
+                "code".to_string(),
+                "code".to_string(),
+                "  ".to_string(),
+            ],
+        );
+        assert!(remote_only.archive_exists);
+        assert!(remote_only.requires_recovery);
+        assert!(remote_only.has_recovery_code);
+        assert!(remote_only.has_passkey_prf);
+        assert_eq!(remote_only.recovery_methods, vec!["code", "passkey"]);
+
+        let already_local = WasmLabyrinthRecoveryPresence::from_signals(
+            true,
+            true,
+            true,
+            true,
+            vec!["code".to_string()],
+        );
+        assert!(already_local.archive_exists);
+        assert!(!already_local.requires_recovery);
+    }
+
+    #[test]
+    fn extract_recovery_methods_parses_known_mechanisms_and_cursor() {
+        let payload = serde_json::json!({
+            "records": [
+                { "uri": "at://did:plc:alice/blue.catbird.partridge.virtualDevice/1", "value": { "mechanism": "code" } },
+                { "uri": "at://did:plc:alice/blue.catbird.partridge.virtualDevice/2", "value": { "mechanism": "PASSKEY" } },
+                { "uri": "at://did:plc:alice/blue.catbird.partridge.virtualDevice/3", "value": { "mechanism": "unknown" } },
+                { "uri": "at://did:plc:alice/blue.catbird.partridge.virtualDevice/4", "value": {} }
+            ],
+            "cursor": "next-page"
+        });
+        let (methods, cursor) =
+            extract_recovery_methods_from_list_records(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(methods, vec!["code", "passkey"]);
+        assert_eq!(cursor.as_deref(), Some("next-page"));
+
+        let (empty_methods, empty_cursor) = extract_recovery_methods_from_list_records(b"not-json");
+        assert!(empty_methods.is_empty());
+        assert!(empty_cursor.is_none());
     }
 }

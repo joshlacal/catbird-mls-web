@@ -1,15 +1,9 @@
 # Risk-accepted upstream-pinned advisories for `catbird-mls-web` (tracked in `docs/DECISIONS.md`).
 # Semver-patchable advisories (`crossbeam-epoch 0.9.21`, `ctutils 0.4.5`, `rustls 0.23.46`,
-# `rustls-webpki 0.103.16`, `webpki-roots 1.0.11`) were upgraded in `Cargo.lock`.
+# `rustls-webpki 0.103.16`, `webpki-roots 1.0.11`, `serde_json 1.0.157`, `url 2.5.9`,
+# `quinn-proto 0.11.19`, `quinn-udp 0.5.16`, `curve25519-dalek 5.1.1`) were upgraded in `Cargo.lock`.
 [advisories]
 ignore = [
     # P-256 credentials transitively use `elliptic-curve 0.13` -> `crypto-bigint 0.5.5` / `0.7.x`.
     "RUSTSEC-2026-0387",
-    # `quinn-proto 0.11.15` is retained by reqwest's optional HTTP/3 support
-    # (QUIC is never compiled or executed on `wasm32-unknown-unknown` browser fetch/WebSocket transport).
-    "RUSTSEC-2026-0338",
-    "RUSTSEC-2026-0339",
-    "RUSTSEC-2026-0340",
-    "RUSTSEC-2026-0341",
-    "RUSTSEC-2026-0342",
 ]

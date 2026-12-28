@@ -703,10 +703,6 @@ pub(crate) fn is_frame_no_backup(frame_json: &str) -> bool {
     ParsedArchiveFrame::parse(frame_json).no_backup()
 }
 
-pub(crate) fn frame_tightens_policy(frame_json: &str) -> bool {
-    ParsedArchiveFrame::parse(frame_json).tightens_policy()
-}
-
 fn frame_no_backup(frame_json: &str) -> bool {
     ParsedArchiveFrame::parse(frame_json).no_backup()
 }
@@ -868,14 +864,6 @@ pub(crate) fn observe_verified_frame_parsed(
 
 /// Old queued rows may be inspected during flush. They can immediately tighten the setting,
 /// while an opt-in waits for the canonical sequenced entry replay to authorize it.
-pub(crate) fn observe_frame_tighten_only(
-    tx: &impl WasmSqlBackend,
-    payload: &QueuedLabyrinthArchivePayload,
-) -> Result<(), MLSError> {
-    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
-    observe_frame_tighten_only_parsed(tx, payload, &frame)
-}
-
 pub(crate) fn observe_frame_tighten_only_parsed(
     tx: &impl WasmSqlBackend,
     payload: &QueuedLabyrinthArchivePayload,
@@ -885,14 +873,6 @@ pub(crate) fn observe_frame_tighten_only_parsed(
         return Ok(());
     }
     observe_frame_parsed(tx, payload, frame)
-}
-
-pub(crate) fn should_enqueue(
-    tx: &impl WasmSqlBackend,
-    payload: &QueuedLabyrinthArchivePayload,
-) -> Result<bool, MLSError> {
-    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
-    should_enqueue_parsed(tx, payload, &frame)
 }
 
 pub(crate) fn should_enqueue_parsed(

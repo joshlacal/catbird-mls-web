@@ -172,30 +172,6 @@ pub(crate) async fn send_bounded_http(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn bounded_pds_response(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, MLSError> {
-    use futures_util::StreamExt;
-    let unavailable = || MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into());
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(unavailable());
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| unavailable())?;
-        if chunk.len() > limit - bytes.len() {
-            return Err(unavailable());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 impl WasmMlsClient {
     pub(crate) fn effective_auth_token(&self) -> Option<zeroize::Zeroizing<String>> {
         if self.petrel_auth.borrow().is_some() {

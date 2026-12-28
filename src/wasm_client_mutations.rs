@@ -39,7 +39,9 @@ use catbird_mls::messaging::receive::{
 use catbird_mls::metadata::{
     derive_metadata_key_from_group, encrypt_metadata_snapshot_with_nonce, GroupMetadataV1,
 };
-use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
+use catbird_mls::payload_types::{
+    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, ReactionAction,
+};
 use catbird_mls::storage::driver_wasm::WasmSqlBackend;
 use catbird_mls::storage::{
     ConversationRow, GroupMetadataRow, KvWriteBatch, KvWriteOverlay, MessageRow, OpenMlsKvProvider,
@@ -2066,6 +2068,22 @@ impl WasmMlsClient {
         text: &str,
     ) -> Result<MessageRow, MLSError> {
         let (display_json, frame_json) = canonical_labyrinth_frame_for_text(text);
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    pub(crate) async fn send_reaction_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        emoji: &str,
+        action: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (display_json, frame_json) =
+            canonical_reaction_frame(target_message_id, emoji, action)?;
         self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
             .await
     }
@@ -4522,6 +4540,36 @@ fn own_enrolled_device_entry<'a>(
     })
 }
 
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed reaction payload.
+pub(crate) fn canonical_reaction_frame(
+    target_message_id: &str,
+    emoji: &str,
+    action: &str,
+) -> Result<(String, String), MLSError> {
+    let trimmed_target = target_message_id.trim();
+    if trimmed_target.is_empty() {
+        return Err(MLSError::invalid_input("targetMessageId must not be empty"));
+    }
+    let trimmed_emoji = emoji.trim();
+    if trimmed_emoji.is_empty() {
+        return Err(MLSError::invalid_input("emoji must not be empty"));
+    }
+    let reaction_action = match action.trim().to_ascii_lowercase().as_str() {
+        "add" => ReactionAction::Add,
+        "remove" => ReactionAction::Remove,
+        other => {
+            return Err(MLSError::invalid_input(format!(
+                "unsupported reaction action: {other}"
+            )));
+        }
+    };
+    let payload = MLSMessagePayload::reaction(trimmed_target, trimmed_emoji, reaction_action);
+    let display_json = serde_json::to_string(&payload)
+        .map_err(|e| MLSError::Internal(format!("serialize reaction payload: {e}")))?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
 /// Root DIDs of `group`'s members (credential `did#device`), sorted and unique: the send- or
 /// receive-time MLS roster a queued archive item carries.
 pub(crate) fn member_root_dids(group: &MlsGroup) -> Result<Vec<String>, MLSError> {
@@ -4543,6 +4591,61 @@ mod tests {
     use super::*;
     use catbird_mls::MLSMessageType;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn canonical_reaction_frame_serializes_typed_add_and_remove_without_text_wrapper() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+
+        for (action_str, expected_action) in [
+            ("add", ReactionAction::Add),
+            ("remove", ReactionAction::Remove),
+        ] {
+            let (display_json, frame_json) =
+                canonical_reaction_frame(target_id, "❤️", action_str).unwrap();
+            assert_eq!(display_json, frame_json);
+
+            let raw: Value = serde_json::from_str(&frame_json).unwrap();
+            assert_eq!(raw["version"], 1);
+            assert_eq!(raw["messageType"], "reaction");
+            assert!(
+                raw.get("text").is_none(),
+                "reaction frame must not be wrapped in an outer text envelope"
+            );
+            assert_eq!(raw["reaction"]["messageId"], target_id);
+            assert_eq!(raw["reaction"]["emoji"], "❤️");
+            assert_eq!(raw["reaction"]["action"], action_str);
+
+            let decoded: MLSMessagePayload = serde_json::from_str(&frame_json).unwrap();
+            assert_eq!(decoded.version, 1);
+            assert_eq!(decoded.message_type, MLSMessageType::Reaction);
+            assert!(decoded.text.is_none());
+            let reaction = decoded.reaction.expect("reaction payload present");
+            assert_eq!(reaction.message_id, target_id);
+            assert_eq!(reaction.emoji, "❤️");
+            assert_eq!(reaction.action, expected_action);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn canonical_reaction_frame_rejects_invalid_actions_and_empty_fields() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        assert!(canonical_reaction_frame(target_id, "👍", "").is_err());
+        assert!(canonical_reaction_frame(target_id, "👍", "toggle").is_err());
+        assert!(canonical_reaction_frame(target_id, "👍", "unknown").is_err());
+        assert!(canonical_reaction_frame("   ", "👍", "add").is_err());
+        assert!(canonical_reaction_frame(target_id, "   ", "add").is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn canonical_labyrinth_frame_for_text_keeps_wrapping_non_text_json() {
+        let raw_json = r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"❤️","action":"add"}}"#;
+        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(raw_json);
+        let display: Value = serde_json::from_str(&display_json).unwrap();
+        let frame: Value = serde_json::from_str(&frame_json).unwrap();
+        assert_eq!(display["text"], raw_json);
+        assert_eq!(frame["messageType"], "text");
+        assert_eq!(frame["text"], raw_json);
+    }
 
     #[wasm_bindgen_test]
     fn canonical_labyrinth_frame_for_text_preserves_json_looking_text_as_text() {

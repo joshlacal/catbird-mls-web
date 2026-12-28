@@ -1255,6 +1255,9 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             Some(dids) => dids.to_vec(),
             None => crate::wasm_client_mutations::member_root_dids(group)?,
         };
+        let labyrinth_frame_json = String::from_utf8(inner.canonical_payload_bytes)
+            .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?;
+        let plaintext_json = received_plaintext_json(&labyrinth_frame_json, json_str);
         let evidence_key = format!("native.message:{}:{}", lookup.cid, entry.msg_id);
         let archive = QueuedLabyrinthArchivePayload {
             version: 1,
@@ -1268,9 +1271,8 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             sender_device_id: sender_dev_id.clone(),
             sequencer_did: convo.sequencer_did.clone(),
             space_uri: convo.space_uri.clone(),
-            plaintext_json: json_str.clone(),
-            labyrinth_frame_json: String::from_utf8(inner.canonical_payload_bytes)
-                .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?,
+            plaintext_json: plaintext_json.clone(),
+            labyrinth_frame_json,
             mls_ciphertext_b64: STANDARD.encode(entry.ct_bytes),
             frame_nonce_b64: Some(STANDARD.encode(inner.frame_nonce)),
             sequencer_receipt_json: Some(stored_receipt),
@@ -1300,7 +1302,7 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             seq: entry.entry_seq,
             sender_did: sender_did.clone(),
             sender_device_id: sender_dev_id,
-            plaintext_json: json_str,
+            plaintext_json,
             created_at_ms: entry.ts,
             is_own: sender_did == lookup.account_did,
         })?;
@@ -1324,6 +1326,25 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         Ok(())
     })();
     result.map_err(|err| (err, undecryptable))
+}
+
+/// Preserve an authenticated, schema-valid structured `MLSMessagePayload::reaction` frame on the
+/// receive path when pinned `catbird-mls::messaging::receive::parse_canonical_message_body` wraps
+/// JSON without top-level `text`/`content` as `{"text": ...}`. Normal text (including JSON-looking
+/// text) remains wrapped as text.
+fn received_plaintext_json(labyrinth_frame_json: &str, parsed_json: String) -> String {
+    if let Ok(payload) = MLSMessagePayload::decode(labyrinth_frame_json.as_bytes()) {
+        if payload.version == 1
+            && payload.message_type == catbird_mls::MLSMessageType::Reaction
+            && payload.text.is_none()
+            && payload.reaction.as_ref().is_some_and(|reaction| {
+                !reaction.message_id.trim().is_empty() && !reaction.emoji.trim().is_empty()
+            })
+        {
+            return labyrinth_frame_json.to_string();
+        }
+    }
+    parsed_json
 }
 
 impl WasmMlsClient {
@@ -11297,6 +11318,75 @@ mod tests {
                     "Internal error: POST blue.catbird.chat.test returned HTTP {status}: refused"
                 )
             );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn received_plaintext_json_preserves_structured_reactions_and_keeps_json_text_as_text() {
+        let target_id = "00000000-0000-4000-8000-000000000001";
+        for action in ["add", "remove"] {
+            let (_display, frame_json) =
+                crate::wasm_client_mutations::canonical_reaction_frame(target_id, "🐦", action)
+                    .expect("canonical reaction frame");
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                frame_json.as_bytes(),
+            )
+            .expect("core parser wraps reaction");
+            assert!(
+                serde_json::from_str::<Value>(&wrapped)
+                    .unwrap()
+                    .get("text")
+                    .is_some(),
+                "pinned core wraps non-text JSON as text"
+            );
+
+            let preserved = received_plaintext_json(&frame_json, wrapped);
+            assert_eq!(preserved, frame_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "reaction");
+            assert!(parsed.get("text").is_none());
+            assert_eq!(parsed["reaction"]["messageId"], target_id);
+            assert_eq!(parsed["reaction"]["emoji"], "🐦");
+            assert_eq!(parsed["reaction"]["action"], action);
+        }
+
+        // Normal text that looks like JSON (sent via canonical_labyrinth_frame_for_text) stays text.
+        let reaction_looking = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#;
+        for raw_text in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            reaction_looking,
+        ] {
+            let (_display, text_frame) =
+                crate::wasm_client_mutations::canonical_labyrinth_frame_for_text(raw_text);
+            let (_body, parsed_json) =
+                catbird_mls::messaging::receive::parse_canonical_message_body(
+                    text_frame.as_bytes(),
+                )
+                .expect("text frame parses");
+            let preserved = received_plaintext_json(&text_frame, parsed_json.clone());
+            assert_eq!(preserved, parsed_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "text");
+            assert_eq!(parsed["text"], raw_text);
+            assert!(parsed.get("reaction").is_none());
+        }
+
+        // Unversioned or arbitrary raw JSON payloads remain wrapped as text.
+        for raw_unwrapped in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"   ","emoji":"🐦","action":"add"}}"#,
+        ] {
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                raw_unwrapped.as_bytes(),
+            )
+            .expect("raw json wraps");
+            let preserved = received_plaintext_json(raw_unwrapped, wrapped.clone());
+            assert_eq!(preserved, wrapped);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["text"], raw_unwrapped);
+            assert!(parsed.get("messageType").is_none());
         }
     }
 }

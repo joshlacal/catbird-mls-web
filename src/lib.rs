@@ -16,6 +16,7 @@
 // (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
+pub(crate) mod interaction_wire;
 pub mod protocol;
 pub mod security_policy;
 
@@ -53,6 +54,8 @@ mod wasm_client_invite_links;
 mod wasm_client_mutations;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_sync;
+#[cfg(target_arch = "wasm32")]
+mod wasm_util;
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
@@ -62,6 +65,8 @@ use js_sys::Array;
 use serde::{Deserialize, Serialize};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
 const MAX_CONVERSATION_ITEMS: usize = 10_000;
@@ -137,7 +142,7 @@ macro_rules! js_err {
 struct PublicApiState {
     base_url: String,
     proxy_did: String,
-    auth_token: Option<String>,
+    auth_token: Option<Zeroizing<String>>,
     petrel_auth: Option<(String, std::rc::Rc<crate::wasm_auth::WasmAuthInner>)>,
 }
 
@@ -177,7 +182,9 @@ pub(crate) fn sync_public_api_state(base_url: &str, home_ds_did: &str, auth_toke
                 s.proxy_did = format!("{bare}#atproto_mls");
             }
         }
-        s.auth_token = auth_token.map(str::to_string);
+        s.auth_token = auth_token
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| Zeroizing::new(t.to_string()));
     });
 }
 
@@ -226,9 +233,20 @@ pub fn catbird_mls_configure_public_api(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn purge_legacy_local_storage_sessions() {
+    if let Some(Ok(Some(storage))) = web_sys::window().map(|w| w.local_storage()) {
+        for prefix in ["catbird-mls", "catbird_mls"] {
+            let _ = storage.remove_item(&format!("{prefix}_session_id"));
+            let _ = storage.remove_item(&format!("{prefix}_user_did"));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_set_auth(_did: String, token: String) -> Result<(), JsValue> {
     crate::browser_session::advance();
+    let token = Zeroizing::new(token);
     PUBLIC_API_STATE.with(|cell| {
         cell.borrow_mut().auth_token = Some(token).filter(|t| !t.trim().is_empty());
     });
@@ -244,6 +262,7 @@ pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
         s.auth_token = None;
         s.petrel_auth = None;
     });
+    purge_legacy_local_storage_sessions();
     Ok(())
 }
 
@@ -275,17 +294,14 @@ pub struct OptInStatusResult {
 }
 
 /// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
-pub(crate) fn build_get_devices_url(
-    base_url: &str,
-    dids: &[String],
-) -> Result<reqwest::Url, String> {
+pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<url::Url, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("MLS base URL is not configured".to_string());
     }
     let endpoint = format!("{trimmed}/xrpc/blue.catbird.chat.getDevices");
     let dids_param = dids.join(",");
-    reqwest::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
+    url::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
         .map_err(|e| format!("URL parse error: {e}"))
 }
 
@@ -335,7 +351,7 @@ fn proxy_client(proxy_did: &str) -> reqwest::Client {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn public_api_credentials() -> Result<(String, String, String), JsValue> {
+fn public_api_credentials() -> Result<(String, Zeroizing<String>, String), JsValue> {
     if let Some((base_url, token, proxy_did)) = PUBLIC_API_STATE.with(|cell| {
         let s = cell.borrow();
         s.auth_token
@@ -348,7 +364,7 @@ fn public_api_credentials() -> Result<(String, String, String), JsValue> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn public_api_auth_token() -> Option<String> {
+pub(crate) fn public_api_auth_token() -> Option<Zeroizing<String>> {
     public_api_credentials()
         .ok()
         .map(|(_, tok, _)| tok)
@@ -372,50 +388,66 @@ pub fn catbird_mls_get_profiles(
             return Err(js_err!("profile request exceeded the item ceiling"));
         }
 
+        use futures_util::stream::{self, StreamExt};
+
+        const PROFILE_CHUNK_CONCURRENCY: usize = 3;
         let client = reqwest::Client::new();
+        let chunks: Vec<Vec<String>> = dids.chunks(25).map(|chunk| chunk.to_vec()).collect();
         let mut profiles = Vec::with_capacity(dids.len());
-        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Chunking
-        // here also gives callers a deterministic item ceiling per HTTP request.
-        for chunk in dids.chunks(25) {
-            let mut url =
-                reqwest::Url::parse("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles")
-                    .map_err(|e| js_err!("URL parse error: {}", e))?;
-            for did in chunk {
-                url.query_pairs_mut().append_pair("actors", did);
-            }
-
-            let out = crate::wasm_client_sync::send_bounded_http(
-                client.get(url),
-                crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-            )
-            .await
-            .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
-
-            if !(200..300).contains(&out.status) {
-                return Err(js_err!("Profile fetch failed: {}", out.status));
-            }
-
-            let data: serde_json::Value = serde_json::from_slice(&out.body)
-                .map_err(|e| js_err!("Profile parse failed: {}", e))?;
-
-            if let Some(arr) = data["profiles"].as_array() {
-                if arr.len() > 25 {
-                    return Err(js_err!(
-                        "Profile response exceeded the 25-item page ceiling"
-                    ));
+        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Bounded
+        // concurrent chunking avoids serial round-trips without overloading AppView.
+        let mut chunk_stream = stream::iter(chunks.into_iter().map(|chunk| {
+            let client = client.clone();
+            async move {
+                let mut url = reqwest::Url::parse(
+                    "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles",
+                )
+                .map_err(|e| js_err!("URL parse error: {}", e))?;
+                for did in &chunk {
+                    url.query_pairs_mut().append_pair("actors", did);
                 }
-                if profiles.len().saturating_add(arr.len()) > MAX_CONVERSATION_ITEMS {
-                    return Err(js_err!("profile results exceeded the item ceiling"));
+
+                let out = crate::wasm_client_sync::send_bounded_http(
+                    client.get(url),
+                    crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+                    crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                    crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+                )
+                .await
+                .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
+
+                if !(200..300).contains(&out.status) {
+                    return Err(js_err!("Profile fetch failed: {}", out.status));
                 }
-                profiles.extend(arr.iter().map(|p| ProfileView {
-                    did: p["did"].as_str().unwrap_or("").to_string(),
-                    handle: p["handle"].as_str().unwrap_or("").to_string(),
-                    display_name: p["displayName"].as_str().map(str::to_string),
-                    avatar: p["avatar"].as_str().map(str::to_string),
-                }));
+
+                let data: serde_json::Value = serde_json::from_slice(&out.body)
+                    .map_err(|e| js_err!("Profile parse failed: {}", e))?;
+
+                let mut chunk_profiles = Vec::new();
+                if let Some(arr) = data["profiles"].as_array() {
+                    if arr.len() > 25 {
+                        return Err(js_err!(
+                            "Profile response exceeded the 25-item page ceiling"
+                        ));
+                    }
+                    chunk_profiles.extend(arr.iter().map(|p| ProfileView {
+                        did: p["did"].as_str().unwrap_or("").to_string(),
+                        handle: p["handle"].as_str().unwrap_or("").to_string(),
+                        display_name: p["displayName"].as_str().map(str::to_string),
+                        avatar: p["avatar"].as_str().map(str::to_string),
+                    }));
+                }
+                Ok::<Vec<ProfileView>, JsValue>(chunk_profiles)
             }
+        }))
+        .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+        while let Some(chunk_res) = chunk_stream.next().await {
+            let chunk_profiles = chunk_res?;
+            if profiles.len().saturating_add(chunk_profiles.len()) > MAX_CONVERSATION_ITEMS {
+                return Err(js_err!("profile results exceeded the item ceiling"));
+            }
+            profiles.extend(chunk_profiles);
         }
 
         to_js(&profiles)
@@ -504,10 +536,12 @@ pub fn catbird_mls_check_opt_in_status(
                 } else {
                     proxy_did
                 };
-                let jwt = inner
-                    .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
-                    .await
-                    .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
+                let jwt = Zeroizing::new(
+                    inner
+                        .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
+                        .await
+                        .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?,
+                );
                 (base_url, jwt, audience)
             } else {
                 let (base_url, auth_token, proxy_did) = public_api_credentials()?;
@@ -521,7 +555,7 @@ pub fn catbird_mls_check_opt_in_status(
 
         let client = proxy_client(&proxy_did);
         let out = crate::wasm_client_sync::send_bounded_http(
-            client.get(url).bearer_auth(&auth_token),
+            client.get(url).bearer_auth(auth_token.as_str()),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,

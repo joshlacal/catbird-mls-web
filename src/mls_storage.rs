@@ -44,7 +44,6 @@ impl WasmSqliteStorage {
 
     pub fn open(db_name: &str, key: &str) -> Result<Self, WasmSqliteError> {
         let conn = SqliteConn::open(db_name, key)?;
-        Self::ensure_schema(&conn)?;
         Ok(Self::new(Rc::new(conn)))
     }
 }

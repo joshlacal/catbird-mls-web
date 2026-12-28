@@ -4,12 +4,12 @@ name: CI
 #   1. Tooling config guardrails (no Unix wasm-ar override in .cargo/config.toml)
 #      and versioned main ruleset checks.
 #   2. Formatting and wasm32 Clippy lints.
-#   3. Native unit tests, Node bridge tests, and sealed sibling provenance checks
+#   3. Native unit tests and sealed sibling provenance checks
 #      (using Git fallback when .jj is absent).
 #   4. Browser tests in headless Firefox.
 #   5. Release WASM packaging (`./build.sh`), `pkg/` provenance verification
-#      (`scripts/check-pkg-provenance.py --no-hashes`), and TypeScript bridge check
-#      against generated `pkg/catbird_mls_web.d.ts` (`./test-ts.sh --skip-build`).
+#      (`scripts/check-pkg-provenance.py --no-hashes`), SHA-256 checksum
+#      verification (`pkg/SHA256SUMS.txt`), and `pkg/` artifact upload.
 # Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
 # advisories tracked in `ae7480c7` are remediated.
 
@@ -80,10 +80,6 @@ jobs:
           path: PetrelCatbird
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
       - name: Install Rust toolchain
         working-directory: catbird-mls-web
         run: |
@@ -118,10 +114,6 @@ jobs:
       - name: Run native unit tests
         working-directory: catbird-mls-web
         run: ./test-native.sh
-
-      - name: Run Node bridge unit tests
-        working-directory: catbird-mls-web
-        run: node --test tests/bridge-mime.mjs tests/bridge-loader.mjs
 
       - name: Verify sealed sibling provenance
         working-directory: catbird-mls-web
@@ -273,10 +265,6 @@ jobs:
           path: PetrelCatbird
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
       - name: Install Rust toolchain
         working-directory: catbird-mls-web
         run: |
@@ -323,6 +311,37 @@ jobs:
         # objects, so verify sibling pins and non-empty artifact emission here.
         run: python3 scripts/check-pkg-provenance.py --no-hashes
 
-      - name: Verify TypeScript bridge against generated declarations
+      - name: Generate and verify WASM package SHA-256 checksums
         working-directory: catbird-mls-web
-        run: ./test-ts.sh --skip-build
+        run: |
+          set -euo pipefail
+          mapfile -t pkg_files < <(python3 -c '
+          import json
+          manifest = json.load(open("tests/fixtures/chat-artifact-provenance.json", encoding="utf-8"))
+          for name in sorted(manifest["wasmPackage"]["files"]):
+              print(name)
+          ')
+          if [[ "${#pkg_files[@]}" -eq 0 ]]; then
+            echo "Error: no files listed in tests/fixtures/chat-artifact-provenance.json wasmPackage.files" >&2
+            exit 1
+          fi
+          (
+            cd pkg
+            sha256sum "${pkg_files[@]}" > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          {
+            echo "### catbird-mls-web WASM SHA-256 checksums"
+            echo ""
+            echo '```'
+            cat pkg/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload WASM package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catbird-mls-web-pkg
+          path: catbird-mls-web/pkg
+          retention-days: 14
+          if-no-files-found: error

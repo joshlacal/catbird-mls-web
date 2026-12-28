@@ -2518,6 +2518,160 @@ impl WasmMlsClient {
             .map(|c| c.pairs.clone())
     }
 
+    /// Return the live CAR-proof-verified `device_id -> signature_public_key` map for all of this
+    /// account's `blue.catbird.chat.device` records on its PDS, including already-revoked devices.
+    ///
+    /// Always fetches live from the PDS (never reads `pds_device_key_cache`) so own-device
+    /// revocation decisions verify current PDS records.
+    pub(crate) async fn fetch_verified_own_pds_device_keys(
+        &self,
+        session_token: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        self.fetch_verified_own_pds_device_keys_live(session_token, false)
+            .await
+    }
+
+    async fn fetch_verified_own_pds_device_keys_live(
+        &self,
+        session_token: &str,
+        force_did_refresh: bool,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        let did = self.account_did.as_str();
+        let (resolved_doc_opt, did_doc_from_cache) = self
+            .resolve_did_document_checked(session_token, did, force_did_refresh)
+            .await?;
+        let resolved_doc = resolved_doc_opt.ok_or_else(|| {
+            MLSError::Cryptography(format!("I4 missing DID document for `{did}`"))
+        })?;
+        let parsed_doc = atproto_spaces::did_resolver::DidDocument::parse_json(did, &resolved_doc)
+            .map_err(|e| {
+                MLSError::Cryptography(format!("I4 malformed DID document for `{did}`: {e}"))
+            })?;
+        let pds_endpoint = parsed_doc
+            .pds_endpoint()
+            .map_err(|e| {
+                MLSError::Cryptography(format!(
+                    "I4 missing PDS service in DID document for `{did}`: {e}"
+                ))
+            })?
+            .to_owned();
+        let atproto_key = parsed_doc.atproto_key;
+        #[cfg(not(test))]
+        if atproto_key.is_none() {
+            return Err(MLSError::Cryptography(format!(
+                "I4 missing #atproto repository signing key in DID document for `{did}`"
+            )));
+        }
+        let Some(raw_device_records) = self
+            .paginate_pds_collection_or_tombstone_wasm(
+                &pds_endpoint,
+                did,
+                "blue.catbird.chat.device",
+                false,
+            )
+            .await?
+        else {
+            return Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+            )));
+        };
+        let entries = chat_wire::parse_pds_device_entries(did, &raw_device_records);
+        if entries.is_empty() {
+            return Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+            )));
+        }
+        let repo_proven = cfg!(not(test)) || atproto_key.is_some();
+        let mut min_commit_rev: Option<String> = None;
+        let mut max_commit_rev: Option<String> = None;
+        if repo_proven {
+            let Some(ref key) = atproto_key else {
+                return Err(MLSError::Cryptography(format!(
+                    "I4 missing #atproto repository signing key in DID document for `{did}`"
+                )));
+            };
+            let pds_endpoint_ref = pds_endpoint.as_str();
+            let mut proof_stream = stream::iter(entries.iter())
+                .map(|(device_id, _, record_entry)| async move {
+                    self.verify_pds_record_car_proof_returning_rev_wasm(
+                        pds_endpoint_ref,
+                        did,
+                        "blue.catbird.chat.device",
+                        device_id.as_str(),
+                        record_entry,
+                        key,
+                    )
+                    .await
+                })
+                .buffer_unordered(MAX_CONCURRENT_PDS_CAR_PROOFS);
+            while let Some(res) = proof_stream.next().await {
+                match res {
+                    Ok(commit_rev) => {
+                        if min_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() < prev)
+                        {
+                            min_commit_rev = Some(commit_rev.clone());
+                        }
+                        if max_commit_rev
+                            .as_deref()
+                            .is_none_or(|prev| commit_rev.as_str() > prev)
+                        {
+                            max_commit_rev = Some(commit_rev);
+                        }
+                    }
+                    Err(_err) if did_doc_from_cache && !force_did_refresh => {
+                        return Box::pin(
+                            self.fetch_verified_own_pds_device_keys_live(session_token, true),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if let Some(ref max_rev) = max_commit_rev {
+            let floor_needs_advance = self.check_pds_repo_rev_floor_readonly_wasm(
+                did,
+                max_rev,
+                &format!("PDS device records for `{did}`"),
+            )?;
+            if floor_needs_advance {
+                let floor_key = format!("pds_repo_rev_floor:{did}");
+                let ts = now_ms();
+                self.require_db_mls()?.write_tx(|tx| {
+                    if let (Some(ref min_rev), Some(ref max_rev)) =
+                        (&min_commit_rev, &max_commit_rev)
+                    {
+                        if let Some(existing) = tx.get_account_meta(&floor_key)? {
+                            if !catbird_mls::labyrinth::repo_proof::is_valid_tid(&existing) {
+                                return Err(MLSError::Cryptography(format!(
+                                    "corrupt pinned repository commit rev floor for `{did}`"
+                                )));
+                            }
+                            if min_rev.as_str() < existing.as_str() {
+                                return Err(MLSError::Cryptography(format!(
+                                    "PDS repo rev rollback for `{did}`: `{min_rev}` < `{existing}`"
+                                )));
+                            }
+                            if max_rev.as_str() > existing.as_str() {
+                                tx.put_account_meta(&floor_key, max_rev, ts)?;
+                            }
+                        } else {
+                            tx.put_account_meta(&floor_key, max_rev, ts)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let mut enrolled_map = BTreeMap::new();
+        for (device_id, pk, _) in entries {
+            enrolled_map.insert(device_id, pk);
+        }
+        Ok(enrolled_map)
+    }
+
     pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
         &self,
         session_token: &str,
@@ -2558,7 +2712,6 @@ impl WasmMlsClient {
             revoked_at_ms: i64,
             self_op_id: Option<String>,
         }
-
         let require_repo_proof = did != self.account_did;
         let (resolved_doc_opt, did_doc_from_cache) = self
             .resolve_did_document_checked(session_token, did, force_did_refresh)

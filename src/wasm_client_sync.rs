@@ -7,7 +7,7 @@ use std::rc::Rc;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
-use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
+use openmls::prelude::tls_codec::Deserialize as TlsDeserialize;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use catbird_mls::canonical_transport::{
-    canonical_application_aad_bytes, canonical_commit_aad_bytes, derive_key_id, CanonicalOperation,
+    canonical_application_aad_bytes, derive_key_id, CanonicalOperation,
 };
 use catbird_mls::chat_v2::ids::BareDid;
 use catbird_mls::chat_v2::transcript::direct_request::{self as dr_transcript, DirectRequestKind};
@@ -59,8 +59,9 @@ use crate::wasm_client_invite_links::{
     clear_staged_invite_create, forget_local_invite_secret, queue_invite_secret_upload,
 };
 use crate::wasm_client_mutations::{
-    conversation_close_key, get_commit_transition, is_terminal_refusal, pending_send_key,
-    prune_commit_transitions, remove_group_creation_journal,
+    build_commit_transition_envelope, conversation_close_key, get_commit_transition,
+    is_terminal_refusal, pending_send_key, prune_commit_transitions, remove_group_creation_journal,
+    stage_mls_commit_in_overlay, CommitEnvelopeParams, CommitStageContext, CommitTransitionSpec,
 };
 
 const MAX_DID_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -6518,142 +6519,97 @@ impl WasmMlsClient {
                 "the requester device already holds a leaf"
             }));
         }
-        let prior_metadata = wasm_archive_policy::metadata_snapshot_plaintext_for_carry_forward(
-            db.backend(),
-            cid,
-            &mut group,
-            &provider,
-        )?;
-        let aad_prior = chat_wire::build_aad_prior_coordinate(
-            &convo_uuid,
-            &convo.group_id,
+        let stage_ctx = CommitStageContext {
+            conversation_id: cid,
+            convo_uuid: &convo_uuid,
+            group_id: &convo.group_id,
+            transition_uuid: &transition_uuid,
             prior_gen,
             prior_sv,
-            prior_epoch as i64,
-            &prior_gch,
-            &prior_ctag,
-        );
-        let commit_aad_val = json!({
-            "protocolVersion": "1",
-            "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
-            "generation": prior_gen,
-            "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
-            "prior": aad_prior,
-        });
-        let commit_aad_bytes = canonical_commit_aad_bytes(&commit_aad_val)
-            .map_err(|e| MLSError::Cryptography(format!("canonical_commit_aad_bytes: {e}")))?;
-        group.set_aad(commit_aad_bytes);
-        let mut builder = group
-            .commit_builder()
-            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::VerifyAt(operation_secs))
-            .propose_removals(held)
-            .propose_adds([validated_kp])
-            .force_self_update(true)
-            .load_psks(provider.storage())
-            .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
-        builder = builder
-            .create_group_info_with_extensions([attestation])
-            .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
-        let bundle = builder
-            .build(provider.rand(), provider.crypto(), signer, |_| true)
-            .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
-            .stage_commit(&provider)
-            .map_err(|e| MLSError::Cryptography(format!("stage recovery commit: {e:?}")))?;
-        let welcome_out = bundle
-            .to_welcome_msg()
-            .ok_or_else(|| refused("the Commit carries no Welcome"))?;
-        let commit_out = bundle.into_commit();
-        group
-            .merge_pending_commit(&provider)
-            .map_err(|e| MLSError::Cryptography(format!("merge recovery commit: {e:?}")))?;
-        group.set_aad(Vec::new());
-        let commit_bytes = commit_out
-            .tls_serialize_detached()
-            .map_err(|e| MLSError::Internal(format!("serialize commit: {e:?}")))?;
-        let welcome_bytes = welcome_out
-            .tls_serialize_detached()
-            .map_err(|e| MLSError::Internal(format!("serialize welcome: {e:?}")))?;
-        let next_epoch = group.epoch().as_u64();
-        let (next_gch, next_ctag) =
-            chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
-        let carried_snap = wasm_archive_policy::reencrypt_metadata_snapshot_for_epoch(
-            prior_metadata,
+            prior_epoch,
+            prior_gch: &prior_gch,
+            prior_ctag: &prior_ctag,
+        };
+        let staged = stage_mls_commit_in_overlay(
+            db.backend(),
             &mut group,
             &provider,
-            &convo.group_id,
-            &convo_uuid,
-            prior_gen,
-            next_epoch,
-            &next_gch,
-            &next_ctag,
+            &stage_ctx,
+            |group, provider| {
+                let mut builder = group
+                    .commit_builder()
+                    .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::VerifyAt(operation_secs))
+                    .propose_removals(held)
+                    .propose_adds([validated_kp])
+                    .force_self_update(true)
+                    .load_psks(provider.storage())
+                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
+                builder = builder
+                    .create_group_info_with_extensions([attestation])
+                    .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
+                let bundle = builder
+                    .build(provider.rand(), provider.crypto(), signer, |_| true)
+                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| MLSError::Cryptography(format!("stage recovery commit: {e:?}")))?;
+                let welcome_out = bundle
+                    .to_welcome_msg()
+                    .ok_or_else(|| refused("the Commit carries no Welcome"))?;
+                let commit_out = bundle.into_commit();
+                Ok((commit_out, Some(welcome_out)))
+            },
         )?;
         drop(provider);
         let kv_batch = overlay.into_batch();
         let group_id = convo.group_id;
-
-        let next_coords = json!({
-            "conversationId": cid,
-            "generation": prior_gen,
-            "stateVersion": prior_sv + 1,
-            "groupId": { "$bytes": STANDARD.encode(&group_id) },
-            "epoch": next_epoch,
-            "groupContextHash": { "$bytes": STANDARD.encode(next_gch) },
-            "confirmationTag": { "$bytes": STANDARD.encode(&next_ctag) },
-            "lifecycle": "active",
-        });
-        let fulfill_body = json!({
-            "$type": "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
-            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0",
-            "transitionId": transition_id,
-            "recoveryRequestId": recovery_request_id,
-            "idempotencyKey": transition_id,
-            "actorDid": self.account_did,
-            "actorDeviceId": canonical_dev_id,
-            "keyId": derive_key_id(signer.public()),
-            "authGeneration": auth_gen,
-            "signedAt": chat_wire::now_rfc3339_millis(),
-            "prior": prior_coords,
-            "next": next_coords,
-            "aad": commit_aad_val,
-            "manifest": {
-                "participantChanges": [],
-                "leafChanges": chat_wire::recovery_leaf_changes(&authorization, &kp_ref),
-                "leafRecoveryRequestId": recovery_request_id,
-                "welcomeBundle": {
-                    "welcomeId": welcome_id,
-                    "framing": "mlsMessage",
-                    "contentType": "welcome",
-                    "opaqueWelcome": { "$bytes": STANDARD.encode(&welcome_bytes) },
-                    "sha256": STANDARD.encode(Sha256::digest(&welcome_bytes)),
-                    "deliveries": [{
-                        "recipientDid": target_did,
-                        "recipientDeviceId": target_device_id,
-                        "provenance": {
-                            "recoveryRequestId": recovery_request_id,
-                            "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
-                        }
-                    }]
-                }
-            },
-            "commit": {
+        let welcome_bytes = staged
+            .welcome_bytes
+            .as_deref()
+            .ok_or_else(|| refused("the Commit carries no Welcome"))?;
+        let manifest = json!({
+            "participantChanges": [],
+            "leafChanges": chat_wire::recovery_leaf_changes(&authorization, &kp_ref),
+            "leafRecoveryRequestId": recovery_request_id,
+            "welcomeBundle": {
+                "welcomeId": welcome_id,
                 "framing": "mlsMessage",
-                "contentType": "publicMessageCommit",
-                "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
-                "sha256": STANDARD.encode(Sha256::digest(&commit_bytes)),
-            },
-            "metadataSnapshot": carried_snap,
+                "contentType": "welcome",
+                "opaqueWelcome": { "$bytes": STANDARD.encode(welcome_bytes) },
+                "sha256": STANDARD.encode(Sha256::digest(welcome_bytes)),
+                "deliveries": [{
+                    "recipientDid": target_did,
+                    "recipientDeviceId": target_device_id,
+                    "provenance": {
+                        "recoveryRequestId": recovery_request_id,
+                        "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
+                    }
+                }]
+            }
         });
         // Journaled before HTTP; a lost answer leaves the staged epoch to this Commit's own echo
         // in sync.
-        let pending = chat_wire::PendingCommitTransition {
-            conversation_id: cid.to_string(),
+        let (fulfill_body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
+            conversation_id: cid,
             transition_id,
-            commit_sha256: Sha256::digest(&commit_bytes).into(),
+            group_id: &group_id,
+            prior_gen,
+            prior_sv,
             prior: prior_coords,
-            next: chat_wire::canonicalize_wire_coordinate(&next_coords, None)?,
+            actor_did: &self.account_did,
+            actor_device_id: canonical_dev_id,
+            signer_public_key: signer.public(),
+            auth_gen,
+            staged,
             kv_batch,
-            removed_participant_did: None,
-        };
+            spec: CommitTransitionSpec {
+                body_type: "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
+                signature_domain: "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0",
+                manifest,
+                leave_request_id: None,
+                recovery_request_id: Some(recovery_request_id.to_string()),
+                removed_participant_did: None,
+            },
+        })?;
         match self
             .submit_own_commit(
                 session_token,
@@ -10946,6 +10902,7 @@ impl WasmMlsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openmls::prelude::tls_codec::Serialize as _;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]

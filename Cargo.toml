@@ -182,10 +182,6 @@ default = []
 # Tests that read recorded transcripts from an unpublished ../catbird-sim checkout.
 catbird-sim-fixtures = []
 
-[lints.rust]
-# Transitional: crate contains wasm-only helpers that may be unused depending on target.
-dead_code = "allow"
-
 [lints.clippy]
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "warn", priority = -1 }

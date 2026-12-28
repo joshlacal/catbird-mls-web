@@ -7484,7 +7484,12 @@ impl WasmMlsClient {
                 ));
             }
             wasm_archive_policy::observe_verified_frame(
-                tx, cid, entry_seq, &evidence.labyrinth_frame_json, evidence.created_at_ms,
+                tx,
+                cid,
+                entry_seq,
+                &message.sender_did,
+                &evidence.labyrinth_frame_json,
+                evidence.created_at_ms,
             )?;
             if let Some(marker) = tx.applied_deletion_marker(cid, &message.sender_did)? {
                 if marker.covers(entry_seq, Some(prior.issued_at_ms)) {

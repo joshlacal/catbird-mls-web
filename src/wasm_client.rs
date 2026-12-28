@@ -906,6 +906,28 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendReaction)]
+    pub async fn send_reaction(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        emoji: String,
+        action: String,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_reaction_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                &emoji,
+                &action,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
     /// Publish an MLS-authenticated policy change. The control message itself never enters
     /// history backup, while its sequenced setting applies to later messages.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]

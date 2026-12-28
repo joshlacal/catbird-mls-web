@@ -1161,6 +1161,154 @@ pub fn metadata_transition_may_loosen_history_backup(
     is_verified_active_admin(roster, actor_did)
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Result<usize, String> {
+    if bytes.get(start) != Some(&b'"') {
+        return Err("expected JSON string".into());
+    }
+    let mut i = start + 1;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err("unterminated JSON string".into())
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Result<usize, String> {
+    let Some(&first) = bytes.get(start) else {
+        return Err("unexpected end of JSON value".into());
+    };
+    match first {
+        b'"' => scan_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut i = start;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth
+                                .checked_sub(1)
+                                .ok_or_else(|| "unbalanced JSON container".to_string())?;
+                            if depth == 0 {
+                                return Ok(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            Err("unterminated JSON container".into())
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            if i == start {
+                return Err("empty JSON value".into());
+            }
+            Ok(i)
+        }
+    }
+}
+
+/// Extract the raw JSON value slice for a top-level field `target_key` from a
+/// validated JSON object string without re-serializing or re-ordering keys.
+///
+/// Used by `verify_golden_transcript_json` to compute `wire_digest_blake3` over
+/// the exact original `wire_frames` key order and by `wasm_archive` to batch
+/// `applyWrites` entries without enabling `serde_json`'s `raw_value` feature.
+pub fn extract_top_level_json_field_raw<'a>(
+    raw_json: &'a str,
+    target_key: &str,
+) -> Result<&'a str, String> {
+    let bytes = raw_json.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("expected top-level JSON object".into());
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return Err(format!("missing top-level JSON field `{target_key}`"));
+    }
+    loop {
+        let key_start = i;
+        let key_end = scan_json_string(bytes, key_start)?;
+        let decoded_key: String = serde_json::from_str(&raw_json[key_start..key_end])
+            .map_err(|e| format!("invalid JSON object key: {e}"))?;
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return Err("expected ':' after JSON object key".into());
+        }
+        let val_start = skip_json_ws(bytes, i + 1);
+        let val_end = scan_json_value(bytes, val_start)?;
+        if decoded_key == target_key {
+            return Ok(&raw_json[val_start..val_end]);
+        }
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(&b'}') => {
+                return Err(format!("missing top-level JSON field `{target_key}`"));
+            }
+            _ => return Err("expected ',' or '}' in top-level JSON object".into()),
+        }
+    }
+}
+
+/// Extract the raw JSON value slice of the first element of a JSON array string
+/// without deserializing its contents into a `serde_json::Value` tree.
+pub fn extract_first_json_array_element_raw(raw_array: &str) -> Result<&str, String> {
+    let bytes = raw_array.as_bytes();
+    let i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return Err("expected JSON array".into());
+    }
+    let elem_start = skip_json_ws(bytes, i + 1);
+    if bytes.get(elem_start) == Some(&b']') {
+        return Err("empty JSON array".into());
+    }
+    let elem_end = scan_json_value(bytes, elem_start)?;
+    let next = skip_json_ws(bytes, elem_end);
+    if !matches!(bytes.get(next), Some(&b',') | Some(&b']')) {
+        return Err("expected ',' or ']' after JSON array element".into());
+    }
+    Ok(&raw_array[elem_start..elem_end])
+}
+
 /// Action chosen for `leave_conversation_impl` purely from verified local state
 /// (`conversation_closed:{cid}`, `conversation_kind:{cid}`, `stored_roster`, local MLS group
 /// leaves, and `conversation_coords:{cid}`).
@@ -2213,6 +2361,42 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn extract_top_level_json_field_raw_preserves_key_order_and_handles_escapes() {
+        let raw = r#"{
+            "nested": { "wire_frames": "shadowed" },
+            "wire_frames": [
+                { "z_last": "a\"b\\c]}", "a_first": 1, "m_mid": [true, null, {"k": "v"}] }
+            ],
+            "other": 42
+        }"#;
+        let slice = extract_top_level_json_field_raw(raw, "wire_frames").unwrap();
+        assert!(slice.starts_with('['));
+        assert!(slice.ends_with(']'));
+        // Exact raw key ordering must be preserved (z_last before a_first).
+        assert!(slice.find("\"z_last\"").unwrap() < slice.find("\"a_first\"").unwrap());
+
+        // Unicode-escaped top-level key matches decoded field name.
+        let escaped = r#"{"wire\u005fframes": [{"b": 2, "a": 1}]}"#;
+        assert_eq!(
+            extract_top_level_json_field_raw(escaped, "wire_frames").unwrap(),
+            r#"[{"b": 2, "a": 1}]"#
+        );
+
+        assert!(extract_top_level_json_field_raw(raw, "missing").is_err());
+        assert!(extract_top_level_json_field_raw("[]", "wire_frames").is_err());
+        assert!(extract_top_level_json_field_raw("{}", "wire_frames").is_err());
+
+        assert_eq!(
+            extract_first_json_array_element_raw(r#"[{"rkey":"k1","v":[1,2]},{"rkey":"k2"}]"#)
+                .unwrap(),
+            r#"{"rkey":"k1","v":[1,2]}"#
+        );
+        assert!(extract_first_json_array_element_raw("[]").is_err());
+        assert!(extract_first_json_array_element_raw("{}").is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn decide_local_leave_action_gates_close_and_leave_on_verified_local_state() {
         let active_coords = json!({
             "conversationId": "00000000-0000-4000-8000-000000000101",
@@ -2378,6 +2562,41 @@ mod tests {
             ),
             Err(LocalLeaveDecisionError::NotActiveParticipant)
         );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn nested_serde_json_raw_value_payload_fails_gracefully_without_stack_overflow() {
+        // RUSTSEC-2026-0650 / RUSTSEC-2026-0649 regression: deeply nested
+        // `$serde_json::private::RawValue` objects must hit recursion limit and return Err
+        // cleanly instead of overflowing the stack.
+        let depth = 512;
+        let mut payload = String::with_capacity(depth * 40);
+        for _ in 0..depth {
+            payload.push_str(r#"{"$serde_json::private::RawValue":"#);
+        }
+        payload.push_str("null");
+        for _ in 0..depth {
+            payload.push('}');
+        }
+
+        assert!(
+            serde_json::from_slice::<Value>(payload.as_bytes()).is_err(),
+            "deeply nested $serde_json::private::RawValue must be rejected by recursion limit"
+        );
+        // Service-auth response parser (within 16 KiB) and policy classifier both fail closed.
+        let bounded_depth = 300;
+        let mut bounded = String::with_capacity(bounded_depth * 40);
+        for _ in 0..bounded_depth {
+            bounded.push_str(r#"{"$serde_json::private::RawValue":"#);
+        }
+        bounded.push_str("null");
+        for _ in 0..bounded_depth {
+            bounded.push('}');
+        }
+        assert!(bounded.len() <= MAX_SERVICE_AUTH_RESPONSE_BYTES);
+        assert!(parse_service_auth_response(200, bounded.as_bytes(), "sess").is_err());
+        assert!(frame_tightens_policy(&bounded));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

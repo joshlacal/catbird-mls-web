@@ -253,9 +253,16 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
               } else if (pc.$type === 'blue.catbird.chat.defs#removeParticipant') {
                 const idx = roster.findIndex((p) => p.userDid === pc.userDid);
                 if (idx >= 0) roster.splice(idx, 1);
+              } else if (pc.$type === 'blue.catbird.chat.defs#changeParticipantRole') {
+                const row = roster.find((p) => p.userDid === pc.userDid);
+                if (row) row.role = pc.role;
               }
             }
           }
+        }
+        if (ds.failNextTransitionWithStale > 0) {
+          ds.failNextTransitionWithStale--;
+          return reply({error: 'StaleCoordinates', message: 'stale stateVersion'}, 409);
         }
         const entry = transition(text);
         if (ds.loseTransition > 0) {
@@ -352,6 +359,7 @@ export function ackCount() { return ds.acks; }
 export function repoReadAuth() { return JSON.stringify(ds.repoReadAuth); }
 export function restoreFetch() { globalThis.fetch = originalFetch; }
 export function loseNextTransition() { ds.loseTransition += 1; }
+export function failNextTransitionWithStale() { ds.failNextTransitionWithStale = (ds.failNextTransitionWithStale || 0) + 1; }
 export function serveInventory(device, items) { ds.inventory[device] = JSON.parse(items); }
 export function nextAcceptanceSequencer(did) { ds.nextAcceptanceSequencer = did; }
 export function replayNextAcceptance(entry) { ds.nextAcceptanceEntry = JSON.parse(entry); }
@@ -406,6 +414,7 @@ extern "C" {
     fn repoReadAuth() -> String;
     fn restoreFetch();
     fn loseNextTransition();
+    fn failNextTransitionWithStale();
     fn serveInventory(device: &str, items: &str);
     fn nextAcceptanceSequencer(did: &str);
     fn replayNextAcceptance(entry: &str);
@@ -4586,4 +4595,72 @@ async fn single_entry_path_tombstones_undecryptable_current_epoch_entry() {
         ),
         (12, 1, "TooDistantInThePast", bob.as_str(), BOB_DEVICE)
     );
+}
+
+#[wasm_bindgen_test]
+async fn promote_and_demote_member_sign_policy_transition_retry_stale_and_guard_last_admin() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("roleflowalice"), did("roleflowbob"));
+    let cid = "00000000-0000-4000-8000-0000000d0902";
+    let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
+
+    let role_of = |client: &WasmMlsClient, target: &str| -> String {
+        let rows: Vec<Value> =
+            serde_wasm_bindgen::from_value(client.list_members(cid.into()).unwrap()).unwrap();
+        rows.into_iter()
+            .find(|r| r["did"].as_str() == Some(target))
+            .expect("member present")["role"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Sole active admin cannot demote self.
+    let err = alice_client
+        .demote_member(cid.into(), alice.clone())
+        .await
+        .expect_err("sole admin demotion must fail locally")
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        err.contains("LastAdminRequired"),
+        "expected LastAdminRequired, got: {err}"
+    );
+
+    // Non-admin Bob cannot promote himself.
+    let bob_err = bob_client
+        .promote_member(cid.into(), bob.clone())
+        .await
+        .expect_err("non-admin promotion must fail locally")
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        bob_err.contains("Forbidden"),
+        "expected Forbidden, got: {bob_err}"
+    );
+
+    // Inject one StaleCoordinates conflict to verify retry on promote_member.
+    failNextTransitionWithStale();
+    alice_client
+        .promote_member(cid.into(), bob.clone())
+        .await
+        .expect("promote_member should retry after StaleCoordinates and succeed");
+
+    assert_eq!(role_of(&alice_client, &bob), "admin");
+    bob_client.sync().await.unwrap();
+    assert_eq!(
+        role_of(&bob_client, &bob),
+        "admin",
+        "peer must observe promoted role after sync"
+    );
+
+    // Now Alice can demote herself since Bob is an active admin.
+    alice_client
+        .demote_member(cid.into(), alice.clone())
+        .await
+        .expect("demote_member should succeed when another active admin exists");
+    assert_eq!(role_of(&alice_client, &alice), "member");
+    bob_client.sync().await.unwrap();
+    assert_eq!(role_of(&bob_client, &alice), "member");
+    assert_eq!(role_of(&bob_client, &bob), "admin");
 }

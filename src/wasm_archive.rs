@@ -5992,6 +5992,7 @@ impl WasmMlsClient {
             reported_unrecognized_own_devices: Rc::clone(&self.reported_unrecognized_own_devices),
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
+            session_member_did: Rc::clone(&self.session_member_did),
         }
     }
 }

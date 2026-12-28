@@ -579,17 +579,19 @@ impl WasmMlsClient {
         let convo = backend
             .get_conversation(cid)?
             .ok_or_else(|| MLSError::InvalidState("ConversationNotFound".into()))?;
-        if backend
-            .get_account_meta(&format!("conversation_kind:{cid}"))?
-            .as_deref()
-            == Some("direct")
-        {
+        let kind = backend.get_account_meta(&format!("conversation_kind:{cid}"))?;
+        if kind.as_deref() == Some("direct") {
             return Err(MLSError::InvalidState(
                 "DirectParticipantMutationForbidden".into(),
             ));
         }
         let roster = stored_roster(backend, cid)?;
-        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, cid)?;
+        let _ = chat_wire::require_active_admin_or_channel_moderator(
+            roster.as_ref(),
+            kind.as_deref(),
+            &self.account_did,
+            cid,
+        )?;
         let prior = self
             .local_coordinates(cid)?
             .ok_or_else(|| MLSError::InvalidState("ConversationNotFound".into()))?;
@@ -617,6 +619,36 @@ impl WasmMlsClient {
         &self,
         input: CreateInviteLinkInput,
     ) -> Result<InviteLinkInfo, MLSError> {
+        let (info, _) = self.create_invite_link_internal(input).await?;
+        Ok(info)
+    }
+
+    pub(crate) async fn create_channel_invite_link_raw_impl(
+        &self,
+        conversation_id: &str,
+        mode: InviteLinkModeDto,
+        replace_invite_link_id: Option<String>,
+        preview_title: Option<String>,
+        preview_description: Option<String>,
+    ) -> Result<(InviteLinkInfo, String), MLSError> {
+        self.create_invite_link_internal(CreateInviteLinkInput {
+            conversation_id: conversation_id.to_owned(),
+            mode,
+            allowed_dids: None,
+            max_uses: None,
+            expires_at: None,
+            replace_invite_link_id,
+            preview_title,
+            preview_description,
+            inviter_handle: None,
+        })
+        .await
+    }
+
+    async fn create_invite_link_internal(
+        &self,
+        input: CreateInviteLinkInput,
+    ) -> Result<(InviteLinkInfo, String), MLSError> {
         let (session_token, canonical_dev_id, signer, auth_gen) =
             self.require_active_enrolled_session()?;
         let cid = input.conversation_id.trim();
@@ -926,7 +958,9 @@ impl WasmMlsClient {
             }
         }
 
-        parse_invite_link_view(&answer["inviteLink"], &sequencer_did, Some(invite_url))
+        let raw_secret_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_bytes);
+        let info = parse_invite_link_view(&answer["inviteLink"], &sequencer_did, Some(invite_url))?;
+        Ok((info, raw_secret_b64))
     }
 
     pub(crate) async fn revoke_invite_link_impl(
@@ -1246,6 +1280,25 @@ impl WasmMlsClient {
             }
         }
         Ok(out)
+    }
+
+    pub(crate) async fn redeem_channel_invite_secret_impl(
+        &self,
+        invite_link_id: &str,
+        invite_secret_b64: &str,
+        sequencer_did: &str,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(invite_secret_b64.trim())
+            .or_else(|_| STANDARD.decode(invite_secret_b64.trim()))
+            .map_err(|e| MLSError::invalid_input(format!("invalid channel inviteSecret: {e}")))?;
+        let secret: [u8; invite_link::INVITE_SECRET_LEN] = raw_bytes
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("channel inviteSecret must decode to 32 bytes"))?;
+        let bare_seq = chat_wire::bare_sequencer_did(sequencer_did);
+        let url = invite_link::encode_invite_link_url(invite_link_id.trim(), &secret, bare_seq)?;
+        self.redeem_invite_link_impl(&url).await
     }
 
     pub(crate) async fn redeem_invite_link_impl(
@@ -2179,6 +2232,7 @@ export function restoreInviteFetchMock() {
             reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
+            session_member_did: Rc::new(RefCell::new(None)),
         }
     }
 

@@ -144,6 +144,7 @@ pub struct WasmMlsClient {
     pub(crate) reported_unrecognized_own_devices: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
+    pub(crate) session_member_did: Rc<RefCell<Option<String>>>,
 }
 
 #[wasm_bindgen]
@@ -414,6 +415,8 @@ impl WasmMlsClient {
         pds_supports_spaces: bool,
         granted_scopes_js: JsValue,
     ) -> Result<JsValue, JsValue> {
+        self.require_personal_session_for_mls_ops()
+            .map_err(mls_to_js_err)?;
         let granted_oauth_scopes: Vec<String> =
             serde_wasm_bindgen::from_value(granted_scopes_js)
                 .map_err(|e| JsValue::from_str(&format!("invalid granted_scopes array: {e}")))?;
@@ -1750,6 +1753,7 @@ impl WasmMlsClient {
             reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset,
             pending_erasure_db_path: None,
+            session_member_did: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -2797,6 +2801,7 @@ mod tests {
             )),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
+            session_member_did: Rc::new(RefCell::new(None)),
         };
 
         // Initial bind attaches the handle.

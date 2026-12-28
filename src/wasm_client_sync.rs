@@ -4207,12 +4207,12 @@ impl WasmMlsClient {
                 None,
             ));
         }
-        if kind == "group" {
+        if matches!(kind, "group" | "channel") {
             if has_local {
                 let kind_key = crate::security_policy::conversation_kind_key(cid);
-                if db.backend().get_account_meta(&kind_key)?.as_deref() != Some("group") {
+                if db.backend().get_account_meta(&kind_key)?.as_deref() != Some(kind) {
                     let ts = now_ms();
-                    db.write_tx(|tx| tx.put_account_meta(&kind_key, "group", ts))?;
+                    db.write_tx(|tx| tx.put_account_meta(&kind_key, kind, ts))?;
                 }
             }
             let me = state["participants"]

@@ -850,7 +850,7 @@ pub fn validate_synced_direct_request_acceptance_target(
     actor_did: Option<&str>,
     body_request_id: Option<&str>,
 ) -> Result<(), &'static str> {
-    if conversation_kind == Some("group") {
+    if matches!(conversation_kind, Some("group" | "channel")) {
         return Err("directRequestAcceptanceEntry rejected on group conversation");
     }
     if let Some(roster_obj) = stored_roster.and_then(Value::as_object) {
@@ -1383,7 +1383,7 @@ pub enum LocalLeaveDecisionError {
     LastAdminCannotLeave,
     /// Verified local roster does not list `own_did` as an active or pending participant.
     NotActiveParticipant,
-    /// Local `conversation_kind:{cid}` is neither `"direct"` nor `"group"`.
+    /// Local `conversation_kind:{cid}` is not `"direct"`, `"group"`, or `"channel"`.
     UnsupportedConversationKind(String),
 }
 
@@ -1410,7 +1410,7 @@ pub fn decide_local_leave_action(
     let kind = local_conversation_kind.ok_or(LocalLeaveDecisionError::MissingVerifiedState(
         "verified local conversation_kind missing",
     ))?;
-    if !matches!(kind, "direct" | "group") {
+    if !matches!(kind, "direct" | "group" | "channel") {
         return Err(LocalLeaveDecisionError::UnsupportedConversationKind(
             kind.to_owned(),
         ));
@@ -1436,7 +1436,7 @@ pub fn decide_local_leave_action(
         .filter(|row| matches!(row["status"].as_str(), Some("active" | "pending")))
         .count();
     let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
-    if kind == "group" && !close && active_admin {
+    if matches!(kind, "group" | "channel") && !close && active_admin {
         let another_active_admin = roster.iter().any(|(did, row)| {
             did != own_did
                 && row["status"].as_str() == Some("active")
@@ -1491,9 +1491,10 @@ pub fn validate_outbound_leave_fulfillment(
     verified_record: Option<&VerifiedLeaveRequestRecord>,
     canonical_record_prior: Option<&Value>,
 ) -> Result<(), CommitAuthError> {
-    if local_conversation_kind != Some("group") {
+    if !matches!(local_conversation_kind, Some("group" | "channel")) {
         return Err(CommitAuthError::Rejected(
-            "outbound leave fulfillment requires verified local group conversation_kind".into(),
+            "outbound leave fulfillment requires verified local group or channel conversation_kind"
+                .into(),
         ));
     }
     let coords = local_coords.ok_or_else(|| {

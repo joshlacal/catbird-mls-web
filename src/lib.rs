@@ -56,6 +56,8 @@ mod wasm_client_mutations;
 mod wasm_client_sync;
 #[cfg(target_arch = "wasm32")]
 mod wasm_util;
+#[cfg(target_arch = "wasm32")]
+mod wasm_workspaces;
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
@@ -87,6 +89,11 @@ pub use wasm_auth::WasmAuthClient;
 pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client_invite_links::parse_invite_link_url_js;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_workspaces::{
+    channels_space_uri_js, require_personal_mls_identity_js, resolve_mls_actor_identity_js,
+    validate_workspace_binding_js, verify_two_way_workspace_binding_js, workspace_space_uri_js,
+};
 
 // ---------------------------------------------------------------------------
 // Panic hook

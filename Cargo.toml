@@ -34,7 +34,7 @@ serde_json = "1.0.157"
 blake3 = "1"
 
 # OpenMLS — same versions as catbird-mls (Phase 1 unified 0.10.0-rc.1 + 0x0010 renumber fork)
-openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution", "draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution"] }
 openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["draft-ietf-mls-pq-ciphersuites"] }
@@ -75,6 +75,7 @@ atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features 
 labyrinth = { path = "../labyrinth", features = ["space"] }
 petrel = { path = "../Petrel/rust/petrel", default-features = false, features = ["wasm"] }
 petrel-core = { path = "../Petrel/rust/petrel-core", default-features = false, features = ["wasm"] }
+petrel-groups = { path = "../Petrel/rust/petrel-groups", default-features = false, features = ["wasm", "internal"] }
 http = "1"
 # HTTP (uses browser fetch in WASM)
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }

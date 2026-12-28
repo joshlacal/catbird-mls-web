@@ -3,6 +3,8 @@
 //! `mls-ds` fixture.
 #![cfg(target_arch = "wasm32")]
 
+mod common;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -25,14 +27,11 @@ use atproto_spaces::{
     SpaceUri,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use catbird_mls::chat_v2::transcript::{
-    decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
-};
 use catbird_mls::client::{
     chat_wire, DeviceRevocationReport, EnrollmentReceipt, LabyrinthBackupStatus,
     LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
     OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, RegisteredDeviceInfo,
-    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    UploadedConversationAttachment,
 };
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::metadata::{
@@ -43,9 +42,15 @@ use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::MessageRow;
 use catbird_mls::MLSMessagePayload;
 use catbird_mls_web::{SqliteConn, WasmMlsClient};
+use common::client::{
+    account_db_for_device as account_db, device_db_path as db_path_for, did as make_did,
+    enroll_client, open_client_with_db_path,
+};
+use common::fetch::RestoreFetch;
+use common::pds::{derived_p256_key, multikey_did_doc, pds_tid as tid};
+use common::receipt::{receipt_for_with_key, receipt_kid_for};
 use labyrinth::records::EpochPublicDef;
 use labyrinth::recovery_code::RecoveryCode;
-use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -59,11 +64,9 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 let rustDispatch;
 
 export function installWave2Fetch(dispatchFn) {
-  originalFetch = globalThis.fetch;
   rustDispatch = dispatchFn;
   globalThis.fetch = async (input, init) => {
     const req = input instanceof Request ? input : new Request(input, init);
@@ -84,27 +87,13 @@ export function installWave2Fetch(dispatchFn) {
     return resp;
   };
 }
-
-export function restoreWave2Fetch() {
-  if (originalFetch) {
-    globalThis.fetch = originalFetch;
-  }
-}
 "#)]
 extern "C" {
     fn installWave2Fetch(dispatch_fn: &js_sys::Function);
-    fn restoreWave2Fetch();
 }
 
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreWave2Fetch();
-    }
-}
-
-const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
+const CIPHERSUITE: Ciphersuite = common::CIPHERSUITE;
 
 type SpaceRecordKey = (String, String, String, String);
 
@@ -150,6 +139,10 @@ struct Wave2World {
     mailbox_keys: BTreeMap<(String, String), StoredRecord>,
     chat_devices: BTreeMap<(String, String), StoredRecord>,
     chat_device_revocations: BTreeMap<(String, String), StoredRecord>,
+    /// Adversarial PDS duplicate `createRecord` + `getRecord` response for `deviceRevocation`
+    /// that is not listed in `listRecords`, isolating `publish_pds_device_revocation` checks.
+    forged_duplicate_device_revocation: BTreeMap<(String, String), StoredRecord>,
+    omit_from_get_own_devices: BTreeSet<String>,
     chat_declarations: BTreeMap<String, StoredRecord>,
     ds_devices: BTreeMap<String, Vec<EnrolledDevice>>,
     epoch_heads: BTreeMap<String, Vec<EpochPublicDef>>,
@@ -243,31 +236,12 @@ impl SpaceKeyResolver for FixtureKeys {
 }
 
 fn p256_key(did: &str, purpose: &[u8]) -> P256SecretKey {
-    for attempt in 0u32..128 {
-        let mut h = Sha256::new();
-        h.update(b"catbird-wave2-wasm-fixture\0");
-        h.update(purpose);
-        h.update(did.as_bytes());
-        h.update(attempt.to_be_bytes());
-        if let Ok(secret) = P256SecretKey::from_slice(&h.finalize()) {
-            return secret;
-        }
-    }
-    panic!("fixture P-256 key derivation exhausted");
+    derived_p256_key(b"catbird-wave2-wasm-fixture\0", did, purpose)
 }
 
 fn sequencer_signing_key() -> p256::ecdsa::SigningKey {
     // The Spaces crate and this test use different p256 versions; the scalar bytes are common.
     p256::ecdsa::SigningKey::from_slice(&p256_key(SEQUENCER, b"receipt-1").to_bytes()).unwrap()
-}
-
-fn tid(seq: u64) -> String {
-    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-    let v = (1u64 << 62) | seq;
-    (0..13)
-        .rev()
-        .map(|i| ALPHABET[((v >> (5 * i)) & 31) as usize] as char)
-        .collect()
 }
 
 fn canonical_record(value: &Value) -> Result<StoredRecord, String> {
@@ -292,40 +266,23 @@ fn complete_sync<F: Future>(future: F) -> F::Output {
 }
 
 fn build_did_doc(did: &str, base_endpoint: &str) -> Value {
-    let sign_mb = encode_p256_did_key(&p256_key(did, b"sign").public_key());
-    let kem_mb = encode_p256_did_key(&p256_key(did, b"kem").public_key());
-    let mut methods = vec![
-        json!({
-            "id": format!("{did}#atproto"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": sign_mb.strip_prefix("did:key:").unwrap(),
-        }),
-        json!({
-            "id": format!("{did}#atproto_kem"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": kem_mb.strip_prefix("did:key:").unwrap(),
-        }),
-    ];
+    let mut extra = Vec::new();
     if did == SEQUENCER {
         let receipt_mb = encode_p256_did_key(&p256_key(did, b"receipt-1").public_key());
-        methods.push(json!({
-            "id": format!("{did}#mls-receipt-1"),
+        extra.push(json!({
+            "id": receipt_kid_for(did, 1),
             "controller": did,
             "type": "Multikey",
             "publicKeyMultibase": receipt_mb.strip_prefix("did:key:").unwrap(),
         }));
     }
-    json!({
-        "id": did,
-        "verificationMethod": methods,
-        "service": [{
-            "id": format!("{did}#atproto_pds"),
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": base_endpoint,
-        }],
-    })
+    multikey_did_doc(
+        did,
+        base_endpoint,
+        &p256_key(did, b"sign"),
+        Some(&p256_key(did, b"kem")),
+        extra,
+    )
 }
 
 fn mint_i13_receipt(
@@ -334,70 +291,9 @@ fn mint_i13_receipt(
     entry_id_override: Option<&str>,
     control: bool,
 ) -> Value {
-    let coordinate = if control {
-        body.get("next")
-            .or_else(|| body.get("successor"))
-            .or_else(|| body.get("retired"))
-            .or_else(|| body.get("prior"))
-            .expect("control coordinate")
-    } else {
-        &body["prior"]
-    };
-    let (entry_id, archive_commitment) = if control {
-        let kind = body["$type"]
-            .as_str()
-            .and_then(SignedMutationKind::from_type_id)
-            .expect("SignedMutationKind");
-        let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
-        let projected = project_signed_body(kind, &strict).unwrap();
-        let transcript = SigningTranscript::build_for(kind, &projected).unwrap();
-        let eid = entry_id_override
-            .or_else(|| body["transitionId"].as_str())
-            .or_else(|| body["leaveRequestId"].as_str())
-            .unwrap()
-            .to_owned();
-        (eid, *transcript.request_digest())
-    } else {
-        (
-            body["messageId"].as_str().unwrap().to_owned(),
-            chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-    };
-    let payload = SequencerReceiptPayload {
-        sequencer_did: SEQUENCER.into(),
-        conversation_id: coordinate["conversationId"].as_str().unwrap().into(),
-        group_id: chat_wire::json_bytes(&coordinate["groupId"]).unwrap(),
-        epoch: coordinate["epoch"].as_u64().unwrap(),
-        sender_device_did_url: format!(
-            "{}#{}",
-            body["actorDid"].as_str().unwrap(),
-            body["actorDeviceId"].as_str().unwrap()
-        ),
-        entry_id,
-        archive_commitment,
-        seq,
-        issued_at_ms: js_sys::Date::now() as i64,
-    };
-    let kid = format!("{SEQUENCER}#mls-receipt-1");
-    let signed = sign_sequencer_receipt(&sequencer_signing_key(), &kid, &payload).unwrap();
-    json!({
-        "sequencerDid": payload.sequencer_did,
-        "conversationId": payload.conversation_id,
-        "generation": coordinate["generation"],
-        "groupId": STANDARD.encode(&payload.group_id),
-        "epoch": payload.epoch,
-        "senderDid": body["actorDid"],
-        "senderDeviceId": body["actorDeviceId"],
-        "entryId": payload.entry_id,
-        "archiveCommitment": STANDARD.encode(payload.archive_commitment),
-        "seq": payload.seq,
-        "issuedAtMs": payload.issued_at_ms,
-        "kid": signed.key_id,
-        "signature": STANDARD.encode(signed.signature),
-    })
+    let key = sequencer_signing_key();
+    let kid = receipt_kid_for(SEQUENCER, 1);
+    receipt_for_with_key(body, SEQUENCER, seq, entry_id_override, control, &key, &kid)
 }
 
 fn decode_pct(s: &str) -> String {
@@ -1026,6 +922,7 @@ fn dispatch_fetch_inner(
                         w.chat_devices.contains_key(&key)
                     } else if collection == "blue.catbird.chat.deviceRevocation" {
                         w.chat_device_revocations.contains_key(&key)
+                            || w.forged_duplicate_device_revocation.contains_key(&key)
                     } else if collection == "blue.catbird.chat.declaration" {
                         w.chat_declarations.contains_key(repo)
                     } else {
@@ -1130,7 +1027,9 @@ fn dispatch_fetch_inner(
                 } else if collection == "blue.catbird.chat.device" {
                     w.chat_devices.get(&(repo.clone(), rkey.clone()))
                 } else if collection == "blue.catbird.chat.deviceRevocation" {
-                    w.chat_device_revocations.get(&(repo.clone(), rkey.clone()))
+                    w.forged_duplicate_device_revocation
+                        .get(&(repo.clone(), rkey.clone()))
+                        .or_else(|| w.chat_device_revocations.get(&(repo.clone(), rkey.clone())))
                 } else {
                     None
                 };
@@ -1707,22 +1606,25 @@ fn dispatch_fetch_inner(
                     .get(&account)
                     .into_iter()
                     .flatten()
+                    .filter(|d| !w.omit_from_get_own_devices.contains(&d.device_id))
                     .map(|d| {
-                        let mut item = json!({
-                            "device": {
-                                "deviceId": d.device_id,
-                                "keyId": d.key_id,
-                                "signaturePublicKey": { "$bytes": d.signature_public_key_b64 },
-                                "authGeneration": d.auth_generation,
-                                "status": d.status,
-                                "verificationTier": "verified",
-                                "availablePackageCount": d.key_packages.len(),
-                                "reservedPackageCount": 0,
-                                "createdAt": "2026-11-14T00:00:00.000Z",
-                                "updatedAt": "2026-11-14T00:00:00.000Z",
-                                "isCurrentDevice": d.device_id == caller_dev,
-                            }
+                        let mut device_json = json!({
+                            "deviceId": d.device_id,
+                            "keyId": d.key_id,
+                            "authGeneration": d.auth_generation,
+                            "status": d.status,
+                            "verificationTier": "verified",
+                            "availablePackageCount": d.key_packages.len(),
+                            "reservedPackageCount": 0,
+                            "createdAt": "2026-11-14T00:00:00.000Z",
+                            "updatedAt": "2026-11-14T00:00:00.000Z",
+                            "isCurrentDevice": d.device_id == caller_dev,
                         });
+                        if !d.signature_public_key_b64.is_empty() {
+                            device_json["signaturePublicKey"] =
+                                json!({ "$bytes": d.signature_public_key_b64 });
+                        }
+                        let mut item = json!({ "device": device_json });
                         if d.device_id == caller_dev && d.dr_revision > 0 {
                             item["directRequestKeyPool"] = json!({
                                 "enabled": true,
@@ -2272,49 +2174,39 @@ fn dispatch_fetch_inner(
         "blue.catbird.chat.getConversations" | "blue.catbird.chat.getPendingWelcomes" => {
             WireResponse::json(200, json!({ "items": [], "hasMore": false }))
         }
+        "blue.catbird.chat.requestLeafRecovery" => WireResponse::json(
+            400,
+            json!({ "error": "LeafRecoveryAlreadyOpen", "message": "already open" }),
+        ),
         other => panic!("unexpected XRPC in Wave-2 WASM test fixture: {method} {other} ({url})"),
     }
 }
 
 fn install_fixture() -> RestoreFetch {
+    let guard = RestoreFetch::capture();
     WORLD.with(|cell| *cell.borrow_mut() = Wave2World::default());
     let cb = Closure::<dyn Fn(String, String, String, Vec<u8>) -> String>::new(dispatch_fetch);
     installWave2Fetch(cb.as_ref().unchecked_ref());
     cb.forget();
-    RestoreFetch
-}
-
-fn make_did(tag: &str) -> String {
-    format!("did:plc:{tag:a<24}")
-}
-
-fn db_path_for(did: &str, device_id: &str) -> String {
-    format!(
-        "catbird-mls/{}-{device_id}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    )
+    guard
 }
 
 async fn open_client(did: &str, device_id: &str) -> WasmMlsClient {
     let db_path = db_path_for(did, device_id);
-    let client = WasmMlsClient::open_with_db_path_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
+    open_client_with_db_path(
+        did,
+        device_id,
+        SEQUENCER,
+        common::DEFAULT_DS_URL,
+        common::DEFAULT_PDS_URL,
+        &format!("session:{did}"),
         &db_path,
     )
     .await
-    .unwrap();
-    client.set_auth_token(Some(format!("session:{did}")));
-    client
 }
 
 async fn enroll(client: &WasmMlsClient) -> EnrollmentReceipt {
-    let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-    let val = client.enroll_device(true, scopes).await.unwrap();
+    let val = enroll_client(client).await;
     serde_wasm_bindgen::from_value(val).unwrap()
 }
 
@@ -2944,12 +2836,6 @@ async fn labyrinth_only_revoke_returns_replacement_code_and_durable_attention() 
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
 }
 
-fn account_db(did: &str, device_id: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    WasmAccountDb::new(Rc::new(
-        SqliteConn::open(&db_path_for(did, device_id), &"ab".repeat(32)).unwrap(),
-    ))
-}
-
 /// Move the last background attempt far into the past, as if its retry delay had run out.
 /// Returns the consecutive failures recorded so far. No client may hold the database.
 fn expire_upkeep_delay(did: &str, device_id: &str) -> u32 {
@@ -3422,6 +3308,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
                 None,
                 JsValue::NULL,
                 None,
+                None,
             )
             .await
             .unwrap(),
@@ -3454,12 +3341,46 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
                 Some(2_400),
                 waveform_js,
                 Some("hello from web audio".into()),
+                None,
             )
             .await
             .unwrap(),
     )
     .unwrap();
     assert!(voice_row.plaintext_json.contains(&uploaded_voice.locator));
+
+    // 2b. Disallowed MIME types must be rejected on both upload and audio embed send.
+    for bad_mime in ["text/html", "image/svg+xml", "application/javascript"] {
+        assert!(
+            alice_client
+                .upload_conversation_attachment(cid.into(), opus_bytes, bad_mime.into())
+                .await
+                .is_err(),
+            "upload_conversation_attachment must reject disallowed MIME `{bad_mime}`"
+        );
+        let mut forged_upload = uploaded_voice.clone();
+        forged_upload.mime_type = bad_mime.into();
+        let forged_js = serde_wasm_bindgen::to_value(&forged_upload).unwrap();
+        assert!(
+            alice_client
+                .send_media_attachment_message(
+                    cid.into(),
+                    "00000000-0000-4000-8000-0000000d0409".into(),
+                    String::new(),
+                    forged_js,
+                    None,
+                    None,
+                    None,
+                    Some(1_000),
+                    JsValue::NULL,
+                    None,
+                    None,
+                )
+                .await
+                .is_err(),
+            "send_media_attachment_message must reject disallowed audio MIME `{bad_mime}`"
+        );
+    }
 
     // A joined-room poll with no new entries still flushes old debt. The server can only
     // acknowledge this sequence after its batch is durable; no external flush is required.
@@ -4194,6 +4115,170 @@ fn add_bob_leaf_to_local_group(alice: &str, alice_dev: &str, bob: &str, bob_dev:
     .unwrap();
 }
 
+/// Restore-then-sync regression test for media whose sanitized display differs from the original
+/// authenticated archive frame: `verify_and_reindex_history` must store sanitized display JSON in
+/// `messages`, preserve the unmodified canonical source bytes in `labyrinth_frame_json`, retain
+/// the matching sanitized display value in `WasmArchiveEvidence.plaintext_json`, and allow the
+/// subsequent live `sync()` cached-entry replay to succeed without an `I13` binding mismatch.
+#[wasm_bindgen_test]
+async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
+    let _fx = install_fixture();
+    let alice = make_did("wave2restoresynca");
+    let bob = make_did("wave2restoresyncb");
+    let alice_dev = "00000000-0000-4000-8000-000000000451";
+    let bob_dev = "00000000-0000-4000-8000-000000000452";
+
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    let _ = bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let _ = enroll(&alice_client).await;
+    let _ = alice_client.enable_labyrinth_live().await.unwrap();
+
+    let cid = "00000000-0000-4000-8000-0000000c0451";
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid.into(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Restore-then-sync sanitized media".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Send a canonical audio media payload containing an unsafe `data:` blob_id and disallowed
+    // `text/html` MIME type so inbound sanitization changes the display JSON relative to the
+    // authenticated archive frame bytes.
+    let crafted_embed = catbird_mls::payload_types::MLSEmbedData::audio(
+        catbird_mls::payload_types::MLSAudioEmbed {
+            blob_id: "data:text/html,<script>alert(1)</script>".into(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "aa".repeat(32),
+            content_type: "text/html".into(),
+            size: 42,
+            duration_ms: 1_500,
+            waveform: vec![0.2, 0.8],
+            transcript: Some("crafted voice".into()),
+        },
+    )
+    .unwrap();
+    let crafted_payload = MLSMessagePayload::text_with_embed("crafted media", crafted_embed);
+    let crafted_json = serde_json::to_string(&crafted_payload).unwrap();
+
+    let mid = "00000000-0000-4000-8000-0000000d0451";
+    let sent_row: MessageRow = serde_wasm_bindgen::from_value(
+        alice_client
+            .send_message(cid.into(), mid.into(), crafted_json.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent_row.seq, 2);
+
+    // Flush the archived batch to Space so `verify_and_reindex_history` can restore it.
+    assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
+    drop(alice_client);
+
+    // Simulate a device that has not yet synced seq 2 and has no local copy of `mid`,
+    // then restores from the archive before live sync replays seq 2.
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            tx.exec_with_text_params("DELETE FROM messages WHERE message_id = ?1", &[(1, mid)])
+                .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+            tx.delete_labyrinth_state_key(&format!("native.message:{cid}:{mid}"))?;
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 1;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+    }
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let reindexed = alice_client
+        .verify_and_reindex_history(cid.into())
+        .await
+        .unwrap();
+    assert_eq!(reindexed, 1);
+
+    let restored_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(restored_msgs.len(), 1);
+    assert_eq!(restored_msgs[0].message_id, mid);
+    let restored_val: Value = serde_json::from_str(&restored_msgs[0].plaintext_json).unwrap();
+    assert_eq!(restored_val["embed"]["data"]["blob_id"], "");
+    assert_eq!(
+        restored_val["embed"]["data"]["content_type"],
+        "audio/webm;codecs=opus"
+    );
+    drop(alice_client);
+
+    // Verify retained archive evidence keeps the unmodified authenticated source bytes alongside
+    // the matching sanitized display value.
+    let expected_sanitized = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let raw = db
+            .backend()
+            .get_labyrinth_state(&format!("native.message:{cid}:{mid}"))
+            .unwrap()
+            .expect("restored archive evidence");
+        let evidence: Value = serde_json::from_slice(&raw).unwrap();
+        let source_frame = evidence["labyrinth_frame_json"].as_str().unwrap();
+        let expected_sanitized =
+            catbird_mls_web::security_policy::sanitize_inbound_media_embed_json(source_frame)
+                .into_owned();
+        assert_ne!(
+            source_frame, expected_sanitized,
+            "test fixture must exercise a media frame whose sanitized display differs from raw source"
+        );
+        assert_eq!(restored_msgs[0].plaintext_json, expected_sanitized);
+        assert_eq!(
+            evidence["plaintext_json"].as_str(),
+            Some(expected_sanitized.as_str())
+        );
+        let source_val: Value = serde_json::from_str(source_frame).unwrap();
+        assert_eq!(
+            source_val["embed"]["data"]["blob_id"],
+            "data:text/html,<script>alert(1)</script>"
+        );
+        assert_eq!(source_val["embed"]["data"]["content_type"], "text/html");
+        expected_sanitized
+    };
+
+    // Live sync replays the already-restored seq 2 entry through cached-entry verification
+    // (`wasm_client_sync.rs`); it must succeed without an `I13` binding mismatch and advance
+    // `last_seq` to 2 while preserving the sanitized display JSON.
+    let alice_client = open_client(&alice, alice_dev).await;
+    alice_client.sync().await.unwrap();
+    let synced_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(synced_msgs.len(), 1);
+    assert_eq!(synced_msgs[0].plaintext_json, expected_sanitized);
+    drop(alice_client);
+
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let convo = db.backend().get_conversation(cid).unwrap().unwrap();
+        assert_eq!(convo.last_seq, 2);
+    }
+
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, alice_dev));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
+}
+
 #[wasm_bindgen_test]
 async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipts() {
     let _fx = install_fixture();
@@ -4644,6 +4729,616 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
     );
 }
 
+/// Browser coverage for `restoreArchivedConversations` and `restoreConversationFromOwnerMailbox`:
+/// 1. `pending_approval` gating returns an actionable approval error and skips `sync`.
+/// 2. Restoring a previously absent conversation (both via automatic post-recovery restore and
+///    explicit `restoreArchivedConversations`) materializes local `ConversationRow` metadata and
+///    decrypts archived messages.
+/// 3. Existing local messages are preserved additively while missing archived messages are restored.
+/// 4. Retrying both single-conversation and account-wide restore is idempotent (0 newly restored,
+///    no duplicate rows).
+#[wasm_bindgen_test]
+async fn owner_mailbox_archive_restore_covers_pending_approval_absent_convo_preservation_and_idempotent_retry(
+) {
+    use catbird_mls::storage::ConversationRow;
+    use catbird_mls_web::protocol::LabyrinthArchiveRestoreSummary;
+
+    let _fx = install_fixture();
+    let alice = make_did("wave2restorealice");
+    let bob = make_did("wave2restorebob");
+    let dev1_id = "00000000-0000-4000-8000-000000000501";
+    let dev2_id = "00000000-0000-4000-8000-000000000502";
+    let bob_dev = "00000000-0000-4000-8000-000000000503";
+
+    // Enroll Bob and enable Labyrinth so Alice's archive MEKs include Bob.
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    let _ = bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    // 1. Alice's primary device enrolls, enables Labyrinth, creates a recovery code, creates `cid1`,
+    //    sends two messages, flushes them to the conversation Space, and records a read state so
+    //    `OwnerMailbox` advertises `cid1`.
+    let dev1 = open_client(&alice, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    let _ = dev1.enable_labyrinth_live().await.unwrap();
+    let recovery_code = dev1.create_recovery_code_live().await.unwrap();
+
+    let cid1 = "00000000-0000-4000-8000-0000000c0501";
+    let mid1 = "00000000-0000-4000-8000-0000000d0501";
+    let mid2 = "00000000-0000-4000-8000-0000000d0502";
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = dev1
+        .create_group(
+            cid1.into(),
+            SEQUENCER.into(),
+            peers_js.clone(),
+            Some("Archive Restore Group 1".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid1.into(), mid1.into(), "first archived message".into())
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid1.into(), mid2.into(), "second archived message".into())
+        .await
+        .unwrap();
+    let _ = dev1.flush_labyrinth_queue().await.unwrap();
+    let _ = dev1.advance_read_state(cid1.into(), 2).await.unwrap();
+
+    // 2. Pending approval gating: `dev2` enrolls as `pending_approval` with an empty local DB.
+    //    `restoreArchivedConversations` must surface the actionable approval error, skip `sync`,
+    //    and report zero restored conversations/messages.
+    let dev2 = open_client(&alice, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    assert!(
+        dev2.is_device_pending_approval().unwrap(),
+        "second device must enter pending_approval"
+    );
+    let get_convos_before = device_call_count("blue.catbird.chat.getConversations", dev2_id);
+    let pending_summary: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(dev2.is_device_pending_approval().unwrap());
+    assert_eq!(pending_summary.conversations_discovered, 0);
+    assert_eq!(pending_summary.conversations_restored, 0);
+    assert_eq!(pending_summary.messages_restored, 0);
+    assert!(
+        pending_summary
+            .errors
+            .iter()
+            .any(|err| err.contains("waiting for approval") && err.contains(dev2_id)),
+        "pending_approval restore must report actionable approval error: {:?}",
+        pending_summary.errors
+    );
+    assert_eq!(
+        device_call_count("blue.catbird.chat.getConversations", dev2_id),
+        get_convos_before,
+        "pending_approval restore must not run live sync"
+    );
+
+    // 3. Recovery promotes `dev2` to active and automatically restores the previously absent
+    //    conversation `cid1` (materializing `ConversationRow` + both archived messages).
+    let _ = dev2
+        .restore_with_recovery_code_live(recovery_code)
+        .await
+        .unwrap();
+    assert!(
+        !dev2.is_device_pending_approval().unwrap(),
+        "recovery must promote pending_approval device"
+    );
+    let convos_after_recovery: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(
+        convos_after_recovery
+            .iter()
+            .any(|c| c.conversation_id == cid1),
+        "previously absent conversation {cid1} must be materialized locally after recovery"
+    );
+    let msgs_after_recovery: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(msgs_after_recovery.len(), 2);
+    let texts: BTreeMap<String, String> = msgs_after_recovery
+        .iter()
+        .map(|row| {
+            let payload = MLSMessagePayload::decode(row.plaintext_json.as_bytes()).unwrap();
+            (row.message_id.clone(), payload.text.unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        texts.get(mid1).map(String::as_str),
+        Some("first archived message")
+    );
+    assert_eq!(
+        texts.get(mid2).map(String::as_str),
+        Some("second archived message")
+    );
+
+    // 4. Retrying single-conversation and account-wide restore must be idempotent (0 newly
+    //    restored, no duplicate rows).
+    assert_eq!(
+        dev2.restore_conversation_from_owner_mailbox(cid1.into())
+            .await
+            .unwrap(),
+        0,
+        "retrying single-conversation restore must report 0 newly inserted rows"
+    );
+    let msgs_after_retry: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(
+        msgs_after_retry.len(),
+        2,
+        "retrying restore must not create duplicate rows"
+    );
+
+    // 5. Preserving existing messages: insert a local-only message alongside `mid1`, remove `mid2`
+    //    locally, then run `restoreConversationFromOwnerMailbox(cid1)`. It must restore only `mid2`
+    //    (count == 1) while preserving both `mid1` and the local-only message.
+    let local_only_mid = "00000000-0000-4000-8000-0000000d0599";
+    let local_only_json =
+        serde_json::to_string(&MLSMessagePayload::text("local-only message")).unwrap();
+    drop(dev2);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, dev2_id), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            let mut template = tx.get_message(mid1)?.expect("mid1 exists locally");
+            tx.exec_with_text_params("DELETE FROM messages WHERE message_id = ?1", &[(1, mid2)])
+                .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+            template.message_id = local_only_mid.into();
+            template.seq = 99;
+            template.plaintext_json = local_only_json.clone();
+            tx.insert_message(&template)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let dev2 = open_client(&alice, dev2_id).await;
+    let msgs_before_step5: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let before_ids: Vec<String> = msgs_before_step5
+        .iter()
+        .map(|row| row.message_id.clone())
+        .collect();
+    assert_eq!(
+        msgs_before_step5.len(),
+        2,
+        "expected mid1 + local_only_mid before additive restore, got {before_ids:?}"
+    );
+    assert!(
+        !before_ids.iter().any(|id| id == mid2),
+        "mid2 must be absent locally before additive restore: {before_ids:?}"
+    );
+    let restored_step5 = dev2
+        .restore_conversation_from_owner_mailbox(cid1.into())
+        .await
+        .unwrap();
+    let msgs_preserved: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let preserved_ids: BTreeSet<String> = msgs_preserved
+        .iter()
+        .map(|row| row.message_id.clone())
+        .collect();
+    assert_eq!(
+        restored_step5, 1,
+        "additive restore must insert only the missing archived message; before={before_ids:?}, after={preserved_ids:?}"
+    );
+    assert_eq!(msgs_preserved.len(), 3);
+    assert!(preserved_ids.contains(mid1));
+    assert!(preserved_ids.contains(mid2));
+    assert!(
+        preserved_ids.contains(local_only_mid),
+        "existing local-only message must be preserved during archive restore"
+    );
+    assert_eq!(
+        dev2.restore_conversation_from_owner_mailbox(cid1.into())
+            .await
+            .unwrap(),
+        0,
+        "subsequent retry must remain idempotent with preserved local-only message"
+    );
+    let msgs_preserved_retry: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(msgs_preserved_retry.len(), 3);
+
+    // 6. Explicit `restoreArchivedConversations` discovers and restores a second previously absent
+    //    conversation (`cid2`) created on `dev1`, and retrying it again produces zero duplicates.
+    let cid2 = "00000000-0000-4000-8000-0000000c0502";
+    let mid3 = "00000000-0000-4000-8000-0000000d0503";
+    let _ = dev1
+        .create_group(
+            cid2.into(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Archive Restore Group 2".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid2.into(), mid3.into(), "second convo archived msg".into())
+        .await
+        .unwrap();
+    let _ = dev1.flush_labyrinth_queue().await.unwrap();
+    let _ = dev1.advance_read_state(cid2.into(), 1).await.unwrap();
+
+    let convos_before_cid2: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(
+        !convos_before_cid2.iter().any(|c| c.conversation_id == cid2),
+        "{cid2} must be absent locally before explicit restoreArchivedConversations"
+    );
+
+    let summary_cid2: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(
+        summary_cid2.errors.is_empty(),
+        "unexpected restore errors: {:?}",
+        summary_cid2.errors
+    );
+    assert!(summary_cid2.conversations_discovered >= 2);
+    assert_eq!(summary_cid2.conversations_restored, 1);
+    assert_eq!(summary_cid2.messages_restored, 1);
+
+    let convos_after_cid2: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(convos_after_cid2.iter().any(|c| c.conversation_id == cid1));
+    assert!(convos_after_cid2.iter().any(|c| c.conversation_id == cid2));
+    let cid2_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid2.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(cid2_msgs.len(), 1);
+    assert_eq!(cid2_msgs[0].message_id, mid3);
+
+    let summary_retry: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(
+        summary_retry.errors.is_empty(),
+        "unexpected retry errors: {:?}",
+        summary_retry.errors
+    );
+    assert!(summary_retry.conversations_discovered >= 2);
+    assert_eq!(summary_retry.conversations_restored, 0);
+    assert_eq!(summary_retry.messages_restored, 0);
+    let cid1_final: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let cid2_final: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid2.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(cid1_final.len(), 3);
+    assert_eq!(cid2_final.len(), 1);
+
+    drop(dev1);
+    drop(dev2);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, dev2_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
+}
+
+/// Pending-approval devices must be rejected before any network or archive mutation on both
+/// `revokeDevice` and `revokeLabyrinthDevice`.
+#[wasm_bindgen_test]
+async fn pending_device_cannot_revoke_device_or_labyrinth_device() {
+    let _fx = install_fixture();
+    let did = make_did("wave2pendingrev");
+    let dev1_id = "00000000-0000-4000-8000-000000000501";
+    let dev2_id = "00000000-0000-4000-8000-000000000502";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+
+    let dev2 = open_client(&did, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    assert!(dev2.is_device_pending_approval().unwrap());
+
+    let calls_before = WORLD.with(|c| c.borrow().calls.clone());
+    let revoke_err = dev2
+        .revoke_device(dev1_id.into())
+        .await
+        .expect_err("pending device must not revokeDevice")
+        .as_string()
+        .unwrap();
+    assert!(
+        revoke_err.contains("DevicePendingApproval"),
+        "unexpected revokeDevice error: {revoke_err}"
+    );
+    WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
+
+    let lab_err = dev2
+        .revoke_labyrinth_device("11".repeat(32))
+        .await
+        .expect_err("pending device must not revokeLabyrinthDevice")
+        .as_string()
+        .unwrap();
+    assert!(
+        lab_err.contains("DevicePendingApproval"),
+        "unexpected revokeLabyrinthDevice error: {lab_err}"
+    );
+    WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
+
+    drop(dev1);
+    drop(dev2);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
+/// `revokeDevice` must verify target keys against CAR-proof-verified PDS `blue.catbird.chat.device`
+/// records, failing closed when `getOwnDevices` tampers with or omits the key, when the PDS record
+/// is missing, or when a retry entry in `web.unfinished_device_removals` mismatches PDS.
+#[wasm_bindgen_test]
+async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
+    let _fx = install_fixture();
+    let did = make_did("wave2revpdsverify");
+    let dev1_id = "00000000-0000-4000-8000-000000000511";
+    let dev2_id = "00000000-0000-4000-8000-000000000512";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    add_archive_sibling(&dev1, &did, dev2_id).await;
+    // Sync so `dev1` anchors `dev2`'s epoch before we simulate an interrupted retry where
+    // `getOwnDevices` omits `dev2`.
+    dev1.enable_labyrinth_live().await.unwrap();
+    let epoch_before = archive_status(&dev1).epoch_seq;
+
+    let (real_b64, real_hex) = WORLD.with(|c| {
+        let w = c.borrow();
+        let d = w.ds_devices[&did]
+            .iter()
+            .find(|d| d.device_id == dev2_id)
+            .expect("dev2 in ds_devices");
+        (
+            d.signature_public_key_b64.clone(),
+            hex::encode(&d.signature_public_key),
+        )
+    });
+
+    // 1. Tampered `getOwnDevices` key fails closed before DS revocation or archive rotation.
+    let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64 = STANDARD.encode([0xAAu8; 32]);
+    });
+    let tamper_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("tampered getOwnDevices key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        tamper_err.contains("mismatched with verified PDS record"),
+        "unexpected tamper error: {tamper_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+    assert!(!WORLD.with(|c| c
+        .borrow()
+        .chat_device_revocations
+        .contains_key(&(did.clone(), dev2_id.to_owned()))));
+
+    // 2. Omitted `getOwnDevices` key fails closed instead of skipping Labyrinth rotation.
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64.clear();
+    });
+    let omitted_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("omitted getOwnDevices key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        omitted_err.contains("missing or mismatched with verified PDS record"),
+        "unexpected omitted-key error: {omitted_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+
+    // 3. Missing PDS `blue.catbird.chat.device` record fails closed.
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64 = real_b64.clone();
+    });
+    let saved_pds_record = WORLD.with(|c| {
+        c.borrow_mut()
+            .chat_devices
+            .remove(&(did.clone(), dev2_id.to_owned()))
+            .expect("dev2 PDS device record")
+    });
+    let missing_pds_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("missing PDS device record must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        missing_pds_err.contains("missing verified PDS blue.catbird.chat.device record"),
+        "unexpected missing-PDS error: {missing_pds_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .chat_devices
+            .insert((did.clone(), dev2_id.to_owned()), saved_pds_record);
+    });
+
+    // 4. Retry path when `getOwnDevices` omits the target: `web.unfinished_device_removals` is
+    //    cross-checked against PDS (tampered fails closed, matching succeeds).
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .omit_from_get_own_devices
+            .insert(dev2_id.to_owned());
+    });
+    drop(dev1);
+    account_db(&did, dev1_id)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                "web.unfinished_device_removals",
+                &json!({ dev2_id: "bb".repeat(32) }).to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    let dev1 = open_client(&did, dev1_id).await;
+    let retry_mismatch_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("tampered unfinished_device_removals key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        retry_mismatch_err.contains("mismatched with verified PDS record"),
+        "unexpected retry mismatch error: {retry_mismatch_err}"
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+    drop(dev1);
+
+    account_db(&did, dev1_id)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                "web.unfinished_device_removals",
+                &json!({ dev2_id: real_hex }).to_string(),
+                2,
+            )
+        })
+        .unwrap();
+    let dev1 = open_client(&did, dev1_id).await;
+    let retry_report: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(retry_report.ds_revoked);
+    assert!(retry_report.pds_record_deleted);
+    assert!(retry_report.labyrinth_rotated);
+    assert!(archive_status(&dev1).epoch_seq > epoch_before);
+
+    drop(dev1);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
+/// A pre-existing duplicate `blue.catbird.chat.deviceRevocation` record on the PDS signed by an
+/// unverified DS-only key must be rejected (`pds_record_deleted == false`), whereas a duplicate
+/// record signed by a PDS-verified sibling key is accepted on retry.
+#[wasm_bindgen_test]
+async fn revoke_device_rejects_forged_duplicate_pds_revocation_signed_by_unverified_ds_key() {
+    let _fx = install_fixture();
+    let did = make_did("wave2forgedrev");
+    let dev1_id = "00000000-0000-4000-8000-000000000521";
+    let dev2_id = "00000000-0000-4000-8000-000000000522";
+    let rogue_dev_id = "00000000-0000-4000-8000-000000000529";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    let _bootstrap = dev1.create_recovery_code_live().await.unwrap();
+    let dev2 = open_client(&did, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    dev1.approve_device(dev2_id.into()).await.unwrap();
+    let _ = enroll(&dev2).await;
+    drop(dev2);
+
+    // Inject an unverified DS-only device (present in `getOwnDevices`, absent from PDS
+    // `blue.catbird.chat.device`) and plant a duplicate `deviceRevocation` signed by that key.
+    let rogue_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    let rogue_pk = rogue_signer.public().to_vec();
+    let forged_create = chat_wire::build_pds_device_revocation_create_record_body_at(
+        &did,
+        rogue_dev_id,
+        dev2_id,
+        "2026-11-16T00:00:00.000Z",
+        &rogue_signer,
+        Some("revoked_by_sibling"),
+    )
+    .unwrap();
+    let forged_create_json: Value = serde_json::from_slice(&forged_create).unwrap();
+    let forged_record = canonical_record(&forged_create_json["record"]).unwrap();
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        w.ds_devices
+            .entry(did.clone())
+            .or_default()
+            .push(EnrolledDevice {
+                device_id: rogue_dev_id.to_owned(),
+                key_id: hex::encode(&Sha256::digest(&rogue_pk)[..16]),
+                signature_public_key_b64: STANDARD.encode(&rogue_pk),
+                signature_public_key: rogue_pk,
+                auth_generation: 1,
+                status: "active".to_owned(),
+                dr_revision: 0,
+                key_packages: Vec::new(),
+                joined_seq: 1,
+                removed_seq: None,
+                revoked_at: None,
+            });
+        w.forged_duplicate_device_revocation
+            .insert((did.clone(), dev2_id.to_owned()), forged_record);
+    });
+
+    // DS revocation completes, but the forged duplicate PDS record must NOT be accepted as
+    // verified (`pds_record_deleted == false`).
+    let forged_report: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(forged_report.ds_revoked);
+    assert!(
+        !forged_report.pds_record_deleted,
+        "duplicate PDS deviceRevocation signed by unverified DS key must not be accepted"
+    );
+
+    // Removing the forged record and retrying publishes a valid PDS revocation signed by `dev1`,
+    // and a subsequent retry accepts the duplicate signed by the PDS-verified `dev1` key even
+    // though `dev2` is now already revoked on both DS and PDS.
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .forged_duplicate_device_revocation
+            .remove(&(did.clone(), dev2_id.to_owned()));
+    });
+    let published: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(published.pds_record_deleted);
+
+    let retry: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(retry.pds_record_deleted);
+
+    drop(dev1);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
 // The transcript is in catbird-sim, which is not published, so a clean checkout cannot build this.
 // With that repository beside this one, run it with `--features catbird-sim-fixtures`.
 #[cfg(feature = "catbird-sim-fixtures")]
@@ -4670,4 +5365,86 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .as_string()
         .unwrap_or_default()
         .contains("wire_digest_blake3 mismatch"));
+}
+
+#[wasm_bindgen_test]
+fn wave2_serde_json_raw_value_regressions() {
+    use catbird_mls_web::verify_golden_transcript_json;
+
+    // 1. Deeply nested `$serde_json::private::RawValue` payload must be rejected gracefully
+    //    without overflowing the WASM stack (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+    let depth = 512;
+    let mut nested_raw_value = String::with_capacity(depth * 40);
+    for _ in 0..depth {
+        nested_raw_value.push_str(r#"{"$serde_json::private::RawValue":"#);
+    }
+    nested_raw_value.push_str("null");
+    for _ in 0..depth {
+        nested_raw_value.push('}');
+    }
+    assert!(
+        verify_golden_transcript_json(&nested_raw_value).is_err(),
+        "nested $serde_json::private::RawValue payload must fail closed"
+    );
+
+    // 2. `verify_golden_transcript_json` must preserve exact non-alphabetical key order in
+    //    `wire_frames` when computing `wire_digest_blake3` without `serde_json/raw_value`.
+    let wire_frames_raw = concat!(
+        r#"[{"url":"https://ds.example/xrpc/test","status":200,"seq":1,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let wire_digest = blake3::hash(wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let post_state_bytes = serde_json::to_vec(&json!({
+        "conversations": [],
+        "devices": [],
+        "assertions": {},
+    }))
+    .unwrap();
+    let post_state_digest = blake3::hash(&post_state_bytes).to_hex().to_string();
+    let synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"raw-order","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        wire_frames_raw, wire_digest, post_state_digest
+    );
+    let report_js =
+        verify_golden_transcript_json(&synthetic).expect("verify synthetic golden transcript");
+    let report: Value = serde_wasm_bindgen::from_value(report_js).unwrap();
+    assert_eq!(report["index"], 1);
+    assert_eq!(report["wireFrameCount"], 1);
+    assert_eq!(report["wireDigestBlake3"], wire_digest);
+
+    // 3. Duplicate fields inside a `wire_frames` entry (e.g. two `seq` entries) must still be
+    //    rejected by the typed `GoldenWireFrameView` decoder rather than silently deduplicated
+    //    through `serde_json::Value`.
+    let dup_wire_frames_raw = concat!(
+        r#"[{"seq":1,"seq":2,"url":"https://ds.example/xrpc/test","status":200,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let dup_wire_digest = blake3::hash(dup_wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let dup_synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"dup-frame-field","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        dup_wire_frames_raw, dup_wire_digest, post_state_digest
+    );
+    let dup_err = verify_golden_transcript_json(&dup_synthetic)
+        .expect_err("duplicate frame field in wire_frames must fail closed");
+    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    assert!(
+        dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
+        "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
 }

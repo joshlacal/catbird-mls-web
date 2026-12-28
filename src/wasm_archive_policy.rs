@@ -793,6 +793,7 @@ pub(crate) fn observe_frame_parsed(
         tx,
         &payload.conversation_id,
         payload.seq,
+        &payload.sender_did,
         frame,
         payload.created_at_ms,
     )
@@ -802,17 +803,19 @@ pub(crate) fn observe_verified_frame(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
     seq: i64,
+    sender_did: &str,
     frame_json: &str,
     created_at_ms: i64,
 ) -> Result<(), MLSError> {
     let frame = ParsedArchiveFrame::parse(frame_json);
-    observe_verified_frame_parsed(tx, conversation_id, seq, &frame, created_at_ms)
+    observe_verified_frame_parsed(tx, conversation_id, seq, sender_did, &frame, created_at_ms)
 }
 
 pub(crate) fn observe_verified_frame_parsed(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
     seq: i64,
+    sender_did: &str,
     frame: &ParsedArchiveFrame,
     created_at_ms: i64,
 ) -> Result<(), MLSError> {
@@ -821,6 +824,30 @@ pub(crate) fn observe_verified_frame_parsed(
         None if frame.no_backup() => false,
         None => return Ok(()),
     };
+    if requested {
+        let roster = match crate::wasm_client_sync::stored_roster(tx, conversation_id) {
+            Ok(roster) => roster,
+            Err(error) => {
+                tracing::warn!(
+                    conversation_id,
+                    seq,
+                    sender_did,
+                    %error,
+                    "ignoring historyBackupChange: true frame because stored_roster could not be read or parsed"
+                );
+                return Ok(());
+            }
+        };
+        if !crate::security_policy::is_verified_active_admin(roster.as_ref(), sender_did) {
+            tracing::warn!(
+                conversation_id,
+                seq,
+                sender_did,
+                "ignoring historyBackupChange: true frame from non-admin or without verified roster"
+            );
+            return Ok(());
+        }
+    }
     if requested != enabled_at_seq(tx, conversation_id, seq)? {
         record_flip(tx, conversation_id, seq, requested, created_at_ms)?;
     }

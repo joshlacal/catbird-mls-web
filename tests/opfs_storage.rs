@@ -635,6 +635,540 @@ async fn opfs_lock_fails_fast_when_held_and_releases_on_error_and_handoff() {
 }
 
 #[wasm_bindgen_test]
+async fn statement_cache_reuses_resets_on_error_and_closes_cleanly_for_reopen() {
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("stmt-cache-{}.db", uuid::Uuid::new_v4());
+    let key = "34".repeat(32);
+
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+
+        // Verify OPFS memory PRAGMAs alongside canonical durability PRAGMAs.
+        assert_eq!(
+            conn.query_text("PRAGMA temp_store;", &[], 1).unwrap(),
+            vec![vec![Some("2".into())]],
+            "PRAGMA temp_store must be MEMORY (2)"
+        );
+        assert_eq!(
+            conn.query_text("PRAGMA cache_size;", &[], 1).unwrap(),
+            vec![vec![Some("-16384".into())]],
+            "PRAGMA cache_size must be -16384 (16 MiB)"
+        );
+        assert_eq!(
+            conn.query_text("PRAGMA journal_mode;", &[], 1).unwrap(),
+            vec![vec![Some("delete".into())]]
+        );
+        assert_eq!(
+            conn.query_text("PRAGMA synchronous;", &[], 1).unwrap(),
+            vec![vec![Some("2".into())]]
+        );
+
+        // Warm up put/get statements, then verify repeated calls hit the cache without
+        // growing the cached statement count.
+        conn.put(b"k0", b"v0").unwrap();
+        assert_eq!(conn.get(b"k0").unwrap().as_deref(), Some(b"v0".as_slice()));
+        let (size_after_warmup, hits_before, misses_before) = conn.stmt_cache_stats_for_test();
+        assert!(size_after_warmup > 0);
+
+        for i in 1..=20u32 {
+            let k = format!("k{i}");
+            let v = format!("v{i}");
+            conn.put(k.as_bytes(), v.as_bytes()).unwrap();
+            assert_eq!(
+                conn.get(k.as_bytes()).unwrap().as_deref(),
+                Some(v.as_bytes())
+            );
+        }
+        let (size_after_loop, hits_after, misses_after) = conn.stmt_cache_stats_for_test();
+        assert_eq!(
+            size_after_loop, size_after_warmup,
+            "repeated queries must reuse cached statements without growing cache size"
+        );
+        assert!(
+            hits_after >= hits_before + 40,
+            "expected at least 40 cache hits, got {} -> {}",
+            hits_before,
+            hits_after
+        );
+        assert_eq!(
+            misses_after, misses_before,
+            "repeated queries must not incur additional cache misses"
+        );
+
+        // Trigger a SQLITE_CONSTRAINT error on a cached statement and verify the guard
+        // resets and clears bindings so subsequent calls with the same SQL succeed.
+        let strict_insert =
+            "INSERT INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, ?2, 0)";
+        conn.exec_with_text_params(strict_insert, &[(1, "dup-key"), (2, "\"first\"")])
+            .unwrap();
+        let dup_err = conn
+            .exec_with_text_params(strict_insert, &[(1, "dup-key"), (2, "\"second\"")])
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, WasmSqliteError::Sqlite { .. }),
+            "duplicate primary key must return a SQLite error, got: {dup_err:?}"
+        );
+        conn.exec_with_text_params(strict_insert, &[(1, "fresh-key"), (2, "\"ok\"")])
+            .unwrap();
+        assert_eq!(
+            conn.query_text(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                &[(1, "fresh-key")],
+                1,
+            )
+            .unwrap(),
+            vec![vec![Some("\"ok\"".into())]]
+        );
+    }
+
+    // Dropping `conn` must finalize every cached statement before `sqlite3_close`,
+    // removing `path` from `OPEN_DATABASES` so an immediate reopen succeeds.
+    {
+        let reopened = SqliteConn::open(&path, &key).unwrap();
+        assert_eq!(
+            reopened.get(b"k20").unwrap().as_deref(),
+            Some(b"v20".as_slice())
+        );
+    }
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn reopen_skips_rewrite_transaction_and_ddl_when_markers_present() {
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("skip-rewrite-{}.db", uuid::Uuid::new_v4());
+    let key = "56".repeat(32);
+
+    // First open initializes the schema and stamps all markers.
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        assert!(
+            conn.total_changes_for_test() > 0,
+            "initial open must stamp generation and migration markers"
+        );
+    }
+
+    // Second open sees existing unified tables + markers and performs zero writes.
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        assert_eq!(
+            conn.total_changes_for_test(),
+            0,
+            "reopening an already-marked database must not perform write transactions"
+        );
+        // Even with query_only = ON, calling rewrite_legacy_space_uris when marked is a no-op.
+        conn.exec_raw("PRAGMA query_only = ON;").unwrap();
+        conn.rewrite_legacy_space_uris(0).unwrap();
+    }
+
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn labyrinth_state_prefix_bounds_and_index_range_scan() {
+    use catbird_mls_web::sqlite_conn::{prefix_upper_bound_bytes, prefix_upper_bound_str};
+
+    // Byte-level prefix upper bound edge cases (including trailing 0xFF carry and all-0xFF).
+    assert_eq!(prefix_upper_bound_bytes(b"abc"), Some(b"abd".to_vec()));
+    assert_eq!(prefix_upper_bound_bytes(b"a\xFF"), Some(b"b".to_vec()));
+    assert_eq!(prefix_upper_bound_bytes(b"a\xFF\xFF"), Some(b"b".to_vec()));
+    assert_eq!(prefix_upper_bound_bytes(b"\xFF\xFF"), None);
+    assert_eq!(prefix_upper_bound_bytes(b""), None);
+
+    // UTF-8 prefix upper bound edge cases (including surrogate skip and char::MAX carry).
+    assert_eq!(
+        prefix_upper_bound_str("native.message:cid:"),
+        Some("native.message:cid;".to_string())
+    );
+    assert_eq!(prefix_upper_bound_str("a\u{10FFFF}"), Some("b".to_string()));
+    assert_eq!(
+        prefix_upper_bound_str("a\u{D7FF}"),
+        Some("a\u{E000}".to_string())
+    );
+    assert_eq!(prefix_upper_bound_str("\u{10FFFF}\u{10FFFF}"), None);
+    assert_eq!(prefix_upper_bound_str(""), None);
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("prefix-scan-{}.db", uuid::Uuid::new_v4());
+    let key = "78".repeat(32);
+
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        let prefix = "native.message:c1:";
+        let upper = prefix_upper_bound_str(prefix).unwrap();
+
+        conn.put_labyrinth_state("native.message:c1:m1", b"one", 1)
+            .unwrap();
+        conn.put_labyrinth_state("native.message:c1:m2", b"two", 1)
+            .unwrap();
+        // Adjacent keys outside the prefix must not match.
+        conn.put_labyrinth_state("native.message:c1;", b"upper-bound", 1)
+            .unwrap();
+        conn.put_labyrinth_state("native.message:c2:m1", b"other-convo", 1)
+            .unwrap();
+
+        let matched = conn
+            .query_text(
+                "SELECT state_key FROM labyrinth_state WHERE state_key >= ?1 AND state_key < ?2 ORDER BY state_key ASC",
+                &[(1, prefix), (2, &upper)],
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            matched,
+            vec![
+                vec![Some("native.message:c1:m1".into())],
+                vec![Some("native.message:c1:m2".into())],
+            ]
+        );
+
+        let plan = conn
+            .query_text(
+                "EXPLAIN QUERY PLAN SELECT state_key, value_bytes FROM labyrinth_state WHERE state_key >= ?1 AND state_key < ?2",
+                &[(1, prefix), (2, &upper)],
+                4,
+            )
+            .unwrap();
+        let detail = plan
+            .iter()
+            .filter_map(|r| r.get(3).and_then(|c| c.as_deref()))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            detail.contains("SEARCH labyrinth_state USING INDEX")
+                || detail.contains("SEARCH labyrinth_state USING PRIMARY KEY"),
+            "expected index range SEARCH for labyrinth_state prefix scan, got: {detail}"
+        );
+    }
+
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn labyrinth_queue_clamps_negative_seq_migrates_legacy_rows_and_uses_order_index() {
+    use catbird_mls::storage::LabyrinthQueueRow;
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("queue-order-{}.db", uuid::Uuid::new_v4());
+    let key = "9a".repeat(32);
+
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        for (item_id, cid, seq, created_at_ms) in [
+            ("item-b", "c1", -5, 200),
+            ("item-a", "c1", 0, 200),
+            ("item-early", "c1", -1, 100),
+            ("item-s2", "c1", 2, 50),
+            ("item-s1", "c1", 1, 300),
+            ("other-c2", "c2", -3, 150),
+        ] {
+            conn.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: item_id.into(),
+                conversation_id: cid.into(),
+                group_id_hex: "00".into(),
+                seq,
+                payload_bytes: b"{}".to_vec(),
+                created_at_ms,
+            })
+            .unwrap();
+        }
+
+        // Per-conversation order: negative seq clamped to 0, tie-broken by created_at_ms then item_id.
+        let c1_rows = conn.list_labyrinth_queue(Some("c1"), 100).unwrap();
+        assert_eq!(
+            c1_rows
+                .iter()
+                .map(|r| (r.item_id.as_str(), r.seq))
+                .collect::<Vec<_>>(),
+            vec![
+                ("item-early", 0),
+                ("item-a", 0),
+                ("item-b", 0),
+                ("item-s1", 1),
+                ("item-s2", 2),
+            ]
+        );
+
+        // Global order across conversations.
+        let all_rows = conn.list_labyrinth_queue(None, 100).unwrap();
+        assert_eq!(
+            all_rows
+                .iter()
+                .map(|r| (r.item_id.as_str(), r.seq))
+                .collect::<Vec<_>>(),
+            vec![
+                ("item-early", 0),
+                ("other-c2", 0),
+                ("item-a", 0),
+                ("item-b", 0),
+                ("item-s1", 1),
+                ("item-s2", 2),
+            ]
+        );
+
+        // Verify EXPLAIN QUERY PLAN uses the ordering indexes without a temp B-tree sort.
+        for (sql, params) in [
+            (
+                "EXPLAIN QUERY PLAN SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
+                 FROM labyrinth_queue WHERE conversation_id = ?1 ORDER BY seq ASC, created_at_ms ASC, item_id ASC LIMIT ?2",
+                vec![(1, "c1"), (2, "10")],
+            ),
+            (
+                "EXPLAIN QUERY PLAN SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
+                 FROM labyrinth_queue ORDER BY seq ASC, created_at_ms ASC, item_id ASC LIMIT ?1",
+                vec![(1, "10")],
+            ),
+        ] {
+            let plan = conn.query_text(sql, &params, 4).unwrap();
+            let detail = plan
+                .iter()
+                .filter_map(|r| r.get(3).and_then(|c| c.as_deref()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                !detail.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "queue query must avoid temp B-tree sort, got: {detail}"
+            );
+            assert!(
+                detail.contains("idx_labyrinth_queue_convo_order")
+                    || detail.contains("idx_labyrinth_queue_global_order"),
+                "queue query must use ordering index, got: {detail}"
+            );
+        }
+
+        // Simulate a legacy pre-index DB with a negative seq row and no migration marker.
+        conn.exec_raw(
+            "DELETE FROM account_meta WHERE key = 'browser.labyrinth_queue_order_indexes_v1'; \
+             DROP INDEX IF EXISTS idx_labyrinth_queue_convo_order; \
+             DROP INDEX IF EXISTS idx_labyrinth_queue_global_order; \
+             INSERT INTO labyrinth_queue(item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms) \
+             VALUES('legacy-neg', 'c1', '00', -7, X'7b7d', 50);",
+        )
+        .unwrap();
+    }
+
+    // Reopening must normalize legacy seq < 0 to 0 and recreate the ordering indexes.
+    {
+        let conn = SqliteConn::open(&path, &key).unwrap();
+        let c1_rows = conn.list_labyrinth_queue(Some("c1"), 100).unwrap();
+        assert_eq!(c1_rows[0].item_id, "legacy-neg");
+        assert_eq!(c1_rows[0].seq, 0);
+    }
+
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn batched_erasure_deletes_over_500_rows_without_polluting_stmt_cache() {
+    use catbird_mls::client::deletion_authority::{AppliedAccountDeletion, StoredAccountDeletion};
+    use catbird_mls::storage::{LabyrinthQueueRow, MessageRow};
+    use serde_json::json;
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("batched-erasure-{}.db", uuid::Uuid::new_v4());
+    let key = "bc".repeat(32);
+
+    {
+        let db = WasmAccountDb::new(SqliteConn::open(&path, &key).unwrap());
+        let sender = "did:plc:bulkerasure";
+        let cid = "bulk-convo";
+        let covered_count: i64 = 550;
+        let uncovered_count: i64 = 5;
+
+        let applied = AppliedAccountDeletion {
+            seq: covered_count + 1,
+            signed_at_ms: 1_000_000,
+            operation_id: "bulk-op".into(),
+            actor_device_id: Some("phone".into()),
+        };
+        let cutoff = applied.purge_bound_ms();
+        let marker = StoredAccountDeletion::Signed(applied);
+
+        // Warm up the static queries used by purge_covered_account_data on an empty convo.
+        db.write_tx(|tx| tx.purge_covered_account_data("empty-convo", sender, &marker))
+            .unwrap();
+
+        db.write_tx(|tx| -> Result<(), MLSError> {
+            for seq in 1..=(covered_count + uncovered_count) {
+                let id = format!("msg-{seq:04}");
+                let issued = if seq <= covered_count {
+                    cutoff
+                } else {
+                    cutoff + 10
+                };
+                let receipt = json!({
+                    "sender_device_did_url": format!("{sender}#phone"),
+                    "seq": seq,
+                    "issued_at_ms": issued,
+                })
+                .to_string();
+                let evidence = json!({
+                    "labyrinth_frame_json": "frame",
+                    "sequencer_receipt_json": receipt,
+                    "sender_did": sender,
+                    "created_at_ms": 1,
+                });
+                let evidence_bytes = serde_json::to_vec(&evidence)?;
+                tx.insert_message(&MessageRow {
+                    message_id: id.clone(),
+                    conversation_id: cid.into(),
+                    group_id: vec![1, 2, 3],
+                    epoch: 1,
+                    seq,
+                    sender_did: sender.into(),
+                    sender_device_id: "phone".into(),
+                    plaintext_json: "hi".into(),
+                    created_at_ms: 1,
+                    is_own: false,
+                })?;
+                tx.put_labyrinth_state(&format!("native.message:{cid}:{id}"), &evidence_bytes, 1)?;
+                tx.put_labyrinth_state(
+                    &catbird_mls::client::chat_wire::unavailable_message_key(cid, &id),
+                    b"{}",
+                    1,
+                )?;
+                tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                    item_id: id,
+                    conversation_id: cid.into(),
+                    group_id_hex: "010203".into(),
+                    seq,
+                    payload_bytes: evidence_bytes,
+                    created_at_ms: 1,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let (cache_size_before, _, _) = db.backend().stmt_cache_stats_for_test();
+        db.write_tx(|tx| tx.purge_covered_account_data(cid, sender, &marker))
+            .unwrap();
+
+        let (cache_size_after, _, _) = db.backend().stmt_cache_stats_for_test();
+        assert_eq!(
+            cache_size_after, cache_size_before,
+            "dynamic IN (...) batch deletes must bypass stmt_cache"
+        );
+
+        let conn = db.backend();
+        let remaining_messages = conn.list_messages(cid, None, 1000).unwrap();
+        assert_eq!(remaining_messages.len(), uncovered_count as usize);
+        assert!(remaining_messages.iter().all(|m| m.seq > covered_count));
+
+        let remaining_queue = conn.list_labyrinth_queue(Some(cid), 1000).unwrap();
+        assert_eq!(remaining_queue.len(), uncovered_count as usize);
+        assert!(remaining_queue.iter().all(|q| q.seq > covered_count));
+
+        for seq in 1..=covered_count {
+            let id = format!("msg-{seq:04}");
+            assert!(
+                conn.get_labyrinth_state(&format!("native.message:{cid}:{id}"))
+                    .unwrap()
+                    .is_none(),
+                "covered evidence {id} must be deleted"
+            );
+            assert!(
+                conn.get_labyrinth_state(&catbird_mls::client::chat_wire::unavailable_message_key(
+                    cid, &id
+                ))
+                .unwrap()
+                .is_none(),
+                "covered unavailable marker {id} must be deleted"
+            );
+        }
+        for seq in (covered_count + 1)..=(covered_count + uncovered_count) {
+            let id = format!("msg-{seq:04}");
+            assert!(
+                conn.get_labyrinth_state(&format!("native.message:{cid}:{id}"))
+                    .unwrap()
+                    .is_some(),
+                "uncovered evidence {id} must be retained"
+            );
+        }
+    }
+
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn close_clears_auth_public_api_and_allows_clean_reopen() {
+    use catbird_mls_web::{catbird_mls_check_opt_in_status, WasmMlsClient};
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let db_path = format!("logout-close-{}.db", uuid::Uuid::new_v4());
+    let key = "ef".repeat(32);
+    let account_did = "did:plc:logoutclosetestabcdefg23";
+    let device_id = uuid::Uuid::new_v4().to_string();
+    let home_ds_did = "did:web:chat.catbird.blue";
+    let home_ds_endpoint = "https://chat.catbird.blue";
+    let pds_endpoint = "https://pds.example";
+
+    let mut client = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id.clone(),
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key.clone(),
+        &db_path,
+    )
+    .await
+    .unwrap();
+
+    // Inject and rotate bearer token while keeping the active session open.
+    client.set_auth_token(Some("initial-session-token".into()));
+    client.set_auth_token(Some("rotated-session-token".into()));
+    client.list_conversations(None, 10).unwrap();
+
+    // Closing the client must clear auth_token, petrel_auth, OTC state, PUBLIC_API_STATE, and DB.
+    client.close();
+
+    // Closed handle rejects DB operations.
+    let closed_err = client
+        .list_conversations(None, 10)
+        .expect_err("closed client must reject DB reads");
+    assert!(
+        closed_err
+            .as_string()
+            .unwrap_or_default()
+            .contains("closed"),
+        "expected closed error, got: {closed_err:?}"
+    );
+
+    // Public API state was also cleared by `close()`.
+    let dids = js_sys::Array::new();
+    dids.push(&"did:plc:bob".into());
+    let opt_in_err = catbird_mls_check_opt_in_status(dids)
+        .await
+        .expect_err("expected Not authenticated after WasmMlsClient::close");
+    assert!(
+        opt_in_err
+            .as_string()
+            .unwrap_or_default()
+            .contains("Not authenticated"),
+        "expected Not authenticated error, got: {opt_in_err:?}"
+    );
+
+    // Reopening the exact same DB path succeeds immediately (OPEN_DATABASES entry was removed).
+    let mut reopened = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id,
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key,
+        &db_path,
+    )
+    .await
+    .unwrap();
+    reopened.set_auth_token(Some("fresh-login-token".into()));
+    reopened.list_conversations(None, 10).unwrap();
+    reopened.close();
+
+    SqliteConn::delete_opfs_database(&db_path).unwrap();
+}
+
+#[wasm_bindgen_test]
 fn sqlite_conn_exec_and_query_helpers_cover_bindings_blobs_and_errors() {
     let conn = SqliteConn::open_in_memory(&"bc".repeat(32)).unwrap();
     conn.exec_raw(

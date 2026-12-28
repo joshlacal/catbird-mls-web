@@ -8,7 +8,7 @@
 //! answers a coordinator-signed acceptance proof, and `submitTransition` echoes the signed
 //! transition it sequences.
 #![cfg(target_arch = "wasm32")]
-use std::rc::Rc;
+mod common;
 
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
@@ -18,17 +18,20 @@ use catbird_mls::chat_v2::transcript::direct_request::{
     direct_request_acceptance_entry_hash, direct_request_receipt_key_id_for_authority,
     direct_request_signing_bytes, DirectRequestKind,
 };
-use catbird_mls::chat_v2::transcript::{
-    decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
-};
 use catbird_mls::client::chat_wire::{self, StoredArchivedReceipt};
-use catbird_mls::client::{QueuedLabyrinthArchivePayload, REQUIRED_LABYRINTH_OAUTH_SCOPES};
+use catbird_mls::client::QueuedLabyrinthArchivePayload;
 use catbird_mls::direct_request_bootstrap;
-use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
+use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
 use catbird_mls::storage::{
     ConversationRow, MessageRow, OpenMlsKvProvider, OpenMlsKvStorage, RequestRow,
 };
-use catbird_mls_web::{SqliteConn, WasmMlsClient};
+use catbird_mls_web::WasmMlsClient;
+use common::client::{
+    account_db, device_signer as db_device_signer, did, enroll_client, open_client_with,
+};
+use common::fetch::RestoreFetch;
+use common::pds::pds_repo_op_closure;
+use common::receipt::{control_mutation_digest_opt, receipt_kid_for, sign_i13_receipt_json};
 use labyrinth_protocol::receipt::{
     expected_receipt_key_id, sign_sequencer_receipt, SequencerReceiptPayload,
 };
@@ -44,9 +47,8 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch, ds, publishResponse, acceptResponse, controlReceipt, pdsRepo;
+let ds, publishResponse, acceptResponse, controlReceipt, pdsRepo;
 export function installDs(respond, accept, receipt, repoOp, didDocs, preparation) {
-  originalFetch = globalThis.fetch;
   publishResponse = respond;
   acceptResponse = accept;
   controlReceipt = receipt;
@@ -55,16 +57,12 @@ export function installDs(respond, accept, receipt, repoOp, didDocs, preparation
   ds = {records: {}, keys: {}, prepares: [], publishes: [], lose: 0, reply: 'signed', accept: 'signed',
     inventory: {}, welcomes: {}, entries: {}, calls: {}, accepts: [], transitions: [], transition: 'echo',
     closes: [], close: 'echo', also: []};
+  const { jsonReply, handlePlcDidDoc, handlePdsRepoOp } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
-    const reply = (body, status = 200) => {
-      const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
+    const reply = (body, status = 200) => jsonReply(request.url, body, status);
     const url = new URL(request.url);
     if (url.hostname === 'plc.directory') {
-      const did = decodeURIComponent(url.pathname.slice(1));
-      return reply(JSON.parse(pdsRepo('doc', did, 'https://pds.catbird.blue', '', '')));
+      return handlePlcDidDoc(request, url, pdsRepo, 'https://pds.catbird.blue');
     }
     // Every did:web host serves its own document.
     if (url.pathname === '/.well-known/did.json')
@@ -73,37 +71,11 @@ export function installDs(respond, accept, receipt, repoOp, didDocs, preparation
     const nsid = url.pathname.replace('/xrpc/', '');
     ds.calls[nsid] = (ds.calls[nsid] || 0) + 1;
     const text = request.method === 'POST' ? await request.clone().text() : '';
+    const pdsResp = handlePdsRepoOp(nsid, request, url, text, ds.records, pdsRepo);
+    if (pdsResp) return pdsResp;
     const b = text ? JSON.parse(text).signedRequest?.body : undefined;
     switch (nsid) {
       case 'com.atproto.server.getServiceAuth': return reply({token: 'service-auth'});
-      case 'com.atproto.repo.createRecord':
-      case 'com.atproto.repo.putRecord': {
-        const r = JSON.parse(text);
-        const uri = `at://${r.repo}/${r.collection}/${r.rkey}`;
-        ds.records[uri] = r.record;
-        return reply({uri, cid: pdsRepo('cid', JSON.stringify(r.record), '', '', '')});
-      }
-      case 'com.atproto.repo.listRecords': {
-        const prefix = `at://${param('repo')}/${param('collection')}/`;
-        return reply({records: Object.entries(ds.records).filter(([uri]) => uri.startsWith(prefix))
-          .map(([uri, value]) => ({uri, cid: pdsRepo('cid', JSON.stringify(value), '', '', ''), value}))});
-      }
-      case 'com.atproto.repo.getRecord': {
-        const uri = `at://${param('repo')}/${param('collection')}/${param('rkey')}`;
-        return uri in ds.records
-          ? reply({uri, cid: pdsRepo('cid', JSON.stringify(ds.records[uri]), '', '', ''), value: ds.records[uri]})
-          : reply({error: 'RecordNotFound', message: uri}, 400);
-      }
-      case 'com.atproto.sync.getRecord': {
-        const did = param('did'), col = param('collection'), rkey = param('rkey');
-        const uri = `at://${did}/${col}/${rkey}`;
-        if (!(uri in ds.records)) return reply({error: 'RecordNotFound'}, 404);
-        const b64 = pdsRepo('car', did, col, rkey, JSON.stringify(ds.records[uri]));
-        const car = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
-        const rc = new Response(car, {status: 200, headers: {'content-type': 'application/vnd.ipld.car'}});
-        Object.defineProperty(rc, 'url', {value: request.url});
-        return rc;
-      }
       case 'blue.catbird.chat.enrollDevice':
         return reply({device: {deviceId: b.deviceId, keyId: b.keyId, signaturePublicKey: b.signaturePublicKey,
           authGeneration: 1, status: 'active', availablePackageCount: 2, reservedPackageCount: 0,
@@ -205,7 +177,6 @@ export function dsPublishes() { return JSON.stringify(ds.publishes); }
 export function dsAccepts() { return JSON.stringify(ds.accepts); }
 export function dsTransitions() { return JSON.stringify(ds.transitions); }
 export function dsCloses() { return JSON.stringify(ds.closes); }
-export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
 extern "C" {
     fn installDs(
@@ -234,13 +205,6 @@ extern "C" {
     fn dsAccepts() -> String;
     fn dsTransitions() -> String;
     fn dsCloses() -> String;
-    fn restoreFetch();
-}
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreFetch();
-    }
 }
 
 /// Both accounts' home DS, hence the `C33` coordinator and the conversation sequencer. A
@@ -250,10 +214,6 @@ const SEQUENCER: &str = "did:web:chat.catbird.blue";
 const ATTACKER: &str = "did:web:attacker.catbird.blue";
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
-
-fn did(name: &str) -> String {
-    format!("did:plc:{name:a<24}")
-}
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_slice(&[seed; 32]).unwrap()
@@ -293,7 +253,7 @@ fn receipt_method() -> String {
 
 /// `authority`'s `I13` receipt method of `generation`.
 fn receipt_kid(authority: &str, generation: u32) -> String {
-    format!("{authority}#mls-receipt-{generation}")
+    receipt_kid_for(authority, u64::from(generation))
 }
 
 fn did_document(authority: &str, methods: &[(String, SigningKey)]) -> Value {
@@ -494,15 +454,8 @@ fn accept_response(request: String, kind: String) -> String {
 }
 
 fn control_request_digest(body: &Value) -> [u8; 32] {
-    if let Some(kind) = body["$type"]
-        .as_str()
-        .and_then(SignedMutationKind::from_type_id)
-    {
-        let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
-        let projected = project_signed_body(kind, &strict).unwrap();
-        return *SigningTranscript::build_for(kind, &projected)
-            .unwrap()
-            .request_digest();
+    if let Some(digest) = control_mutation_digest_opt(body) {
+        return digest;
     }
     assert_eq!(
         body["$type"],
@@ -526,30 +479,16 @@ fn signed_control_receipt(
     receipt_signer: (&str, &SigningKey, &str),
 ) -> Value {
     let (sequencer_did, signer, kid) = receipt_signer;
-    let payload = SequencerReceiptPayload {
-        sequencer_did: sequencer_did.into(),
-        conversation_id: coordinate["conversationId"].as_str().unwrap().into(),
-        group_id: chat_wire::json_bytes(&coordinate["groupId"]).unwrap(),
-        epoch: coordinate["epoch"].as_u64().unwrap(),
-        sender_device_did_url: format!(
-            "{}#{}",
-            body["actorDid"].as_str().unwrap(),
-            body["actorDeviceId"].as_str().unwrap()
-        ),
-        entry_id: body["transitionId"].as_str().unwrap().into(),
-        archive_commitment: request_digest,
+    sign_i13_receipt_json(
+        body,
+        coordinate,
+        sequencer_did,
         seq,
-        issued_at_ms: js_sys::Date::now() as i64,
-    };
-    let signed = sign_sequencer_receipt(signer, kid, &payload).unwrap();
-    json!({
-        "sequencerDid": sequencer_did, "conversationId": payload.conversation_id,
-        "generation": coordinate["generation"], "groupId": STANDARD.encode(payload.group_id),
-        "epoch": payload.epoch, "senderDid": body["actorDid"], "senderDeviceId": body["actorDeviceId"],
-        "entryId": payload.entry_id, "archiveCommitment": STANDARD.encode(payload.archive_commitment),
-        "seq": payload.seq, "issuedAtMs": payload.issued_at_ms, "kid": kid,
-        "signature": STANDARD.encode(signed.signature),
-    })
+        body["transitionId"].as_str().unwrap().into(),
+        request_digest,
+        signer,
+        kid,
+    )
 }
 
 /// `I13` receipt for a normal control transition sequenced by the fixture.
@@ -568,76 +507,12 @@ fn control_receipt(request: String) -> String {
     .to_string()
 }
 
-fn pds_repo_key(did: &str) -> atproto_spaces::kem::P256SecretKey {
-    let mut h = Sha256::new();
-    h.update(b"test-pds-repo-key:");
-    h.update(did.as_bytes());
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&h.finalize());
-    seed[0] = (seed[0] & 0x7f) | 1;
-    atproto_spaces::kem::P256SecretKey::from_slice(&seed).unwrap()
-}
-
-fn pds_tid(seq: u64) -> String {
-    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-    let v = (1u64 << 62) | seq;
-    (0..13)
-        .rev()
-        .map(|i| ALPHABET[((v >> (5 * i)) & 31) as usize] as char)
-        .collect()
-}
-
-fn pds_repo_op(op: String, a: String, b: String, c: String, d: String) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static REV_SEQ: AtomicU64 = AtomicU64::new(1);
-    use atproto_spaces::kem::encode_p256_did_key;
-    use atproto_spaces::tokens::SpaceSigningKey;
-    use catbird_mls::labyrinth::repo_proof::{
-        build_repo_proof_car_v1, encode_atproto_json_record_dagcbor,
-    };
-    match op.as_str() {
-        "doc" => {
-            let sign_mb = encode_p256_did_key(&pds_repo_key(&a).public_key());
-            json!({
-                "id": a,
-                "verificationMethod": [{
-                    "id": format!("{a}#atproto"),
-                    "controller": a,
-                    "type": "Multikey",
-                    "publicKeyMultibase": sign_mb.strip_prefix("did:key:").unwrap(),
-                }],
-                "service": [{
-                    "id": format!("{a}#atproto_pds"),
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": b,
-                }],
-            })
-            .to_string()
-        }
-        "cid" => {
-            let v: Value = serde_json::from_str(&a).unwrap();
-            let (cid, _) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            cid.to_string()
-        }
-        "car" => {
-            let v: Value = serde_json::from_str(&d).unwrap();
-            let (_, dagcbor) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            let sk = SpaceSigningKey::from_p256_secret(&pds_repo_key(&a), "#atproto");
-            let rev = pds_tid(REV_SEQ.fetch_add(1, Ordering::Relaxed));
-            let (_, car) =
-                build_repo_proof_car_v1(&a, &rev, &[(format!("{b}/{c}"), dagcbor)], &sk).unwrap();
-            STANDARD.encode(car)
-        }
-        other => panic!("unknown pds_repo_op: {other}"),
-    }
-}
-
 fn install_ds() -> RestoreFetch {
+    let guard = RestoreFetch::capture();
     let respond = Closure::<dyn Fn(String, String) -> String>::new(publish_response);
     let accept = Closure::<dyn Fn(String, String) -> String>::new(accept_response);
     let receipt = Closure::<dyn Fn(String) -> String>::new(control_receipt);
-    let repo_op =
-        Closure::<dyn Fn(String, String, String, String, String) -> String>::new(pds_repo_op);
+    let repo_op = pds_repo_op_closure();
     installDs(
         respond.as_ref().unchecked_ref(),
         accept.as_ref().unchecked_ref(),
@@ -650,29 +525,25 @@ fn install_ds() -> RestoreFetch {
     accept.forget();
     receipt.forget();
     repo_op.forget();
-    RestoreFetch
+    guard
 }
 
 async fn open(did: &str, device_id: &str) -> WasmMlsClient {
-    let client = WasmMlsClient::open_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://chat.catbird.blue".into(),
-        "https://pds.catbird.blue".into(),
-        "ab".repeat(32),
+    open_client_with(
+        did,
+        device_id,
+        SEQUENCER,
+        "https://chat.catbird.blue",
+        "https://pds.catbird.blue",
+        "session",
     )
     .await
-    .unwrap();
-    client.set_auth_token(Some("session".into()));
-    client
 }
 
 /// An enrolled client: PDS device record and declaration, `mls-ds` device and request keys.
 async fn enrolled(did: &str, device_id: &str) -> WasmMlsClient {
     let client = open(did, device_id).await;
-    let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-    client.enroll_device(true, scopes).await.unwrap();
+    enroll_client(&client).await;
     client
 }
 
@@ -734,15 +605,6 @@ fn request(client: &WasmMlsClient, cid: &str) -> RequestRow {
 
 fn messages(client: &WasmMlsClient, cid: &str) -> Vec<MessageRow> {
     serde_wasm_bindgen::from_value(client.list_messages(cid.into(), None, 10).unwrap()).unwrap()
-}
-
-/// The account database a closed client left behind.
-fn account_db(did: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    let path = format!(
-        "catbird-mls/{}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    );
-    WasmAccountDb::new(Rc::new(SqliteConn::open(&path, &"ab".repeat(32)).unwrap()))
 }
 
 fn cached_metadata_snapshot(account: &str, cid: &str) -> Value {
@@ -914,12 +776,7 @@ fn stored_coords(account: &str, cid: &str) -> Value {
 
 /// `account`'s enrolled device signer, from its closed database.
 fn device_signer(account: &str) -> SignatureKeyPair {
-    let raw = account_db(account)
-        .backend()
-        .get_labyrinth_state("device_signer_json")
-        .unwrap()
-        .expect("enrolled signer");
-    serde_json::from_slice(&raw).unwrap()
+    db_device_signer(&account_db(account))
 }
 
 /// The signed acceptance in `acceptConversation` request `raw` (`{"directRequest": ...}`).

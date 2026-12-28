@@ -2,39 +2,35 @@
 //! Runs inside a real Dedicated Worker (`wasm_bindgen_test`) backed by encrypted SQLite over OPFS.
 #![cfg(target_arch = "wasm32")]
 
+mod common;
+
 use std::rc::Rc;
 
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine as _,
-};
-use catbird_mls::chat_v2::transcript::{
-    decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
-};
-use catbird_mls::client::{chat_wire, REQUIRED_LABYRINTH_OAUTH_SCOPES};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use catbird_mls::client::chat_wire;
 use catbird_mls::metadata::derive_metadata_key_from_group;
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::ConversationRow;
-use catbird_mls_web::{SqliteConn, WasmMlsClient};
-use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
+use catbird_mls_web::SqliteConn;
+use common::client::{account_db, capabilities, credential, device_signer, enroll, open_client};
+use common::fetch::RestoreFetch;
+use common::pds::pds_repo_op_closure;
+use common::receipt::{jwk_did_doc_for, receipt_for_closure};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
-const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
+const CIPHERSUITE: Ciphersuite = common::CIPHERSUITE;
 const ALICE_DEVICE: &str = "11111111-1111-4111-8111-111111111111";
 const BOB_DEVICE: &str = "22222222-2222-4222-8222-222222222222";
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 const originalNow = Date.now;
 let receiptFor;
 let pdsRepo;
@@ -85,7 +81,6 @@ function sequence(text) {
 }
 
 export function installPerfDs(receipt, repoOp, didDoc) {
-  originalFetch = globalThis.fetch;
   Date.now = originalNow;
   receiptFor = receipt;
   pdsRepo = repoOp;
@@ -94,18 +89,14 @@ export function installPerfDs(receipt, repoOp, didDoc) {
     kps: {}, coords: {}, recoveries: {}, acked: {},
     counts: {}, jtiSeq: 0, usedJtis: new Set(), omitInlineState: false, entriesPageLimit: 0
   };
+  const { jsonReply, handlePlcDidDoc, handlePdsRepoOp } = globalThis.__catbirdTestFetch;
   const bump = (k) => { ds.counts[k] = (ds.counts[k] || 0) + 1; };
   globalThis.fetch = async (request) => {
-    const reply = (body, status = 200) => {
-      const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
+    const reply = (body, status = 200) => jsonReply(request.url, body, status);
     const url = new URL(request.url);
     if (url.hostname === 'plc.directory') {
       bump('plc.did_doc');
-      const did = decodeURIComponent(url.pathname.slice(1));
-      return reply(JSON.parse(pdsRepo('doc', did, 'https://pds.catbird.test', '', '')));
+      return handlePlcDidDoc(request, url, pdsRepo, 'https://pds.catbird.test');
     }
     if (url.pathname === '/.well-known/did.json') {
       bump('web.did_doc');
@@ -123,6 +114,8 @@ export function installPerfDs(receipt, repoOp, didDoc) {
       }
     }
     const text = request.method === 'POST' ? await request.clone().text() : '';
+    const pdsResp = handlePdsRepoOp(nsid, request, url, text, ds.records, pdsRepo);
+    if (pdsResp) return pdsResp;
     const b = text ? JSON.parse(text).signedRequest?.body : undefined;
     switch (nsid) {
       case 'com.atproto.server.getServiceAuth': {
@@ -134,34 +127,6 @@ export function installPerfDs(receipt, repoOp, didDoc) {
         bump(`getServiceAuth:${lxm}`);
         ds.jtiSeq += 1;
         return reply({token: `service-auth-${ds.jtiSeq}`});
-      }
-      case 'com.atproto.repo.createRecord':
-      case 'com.atproto.repo.putRecord': {
-        const r = JSON.parse(text);
-        const uri = `at://${r.repo}/${r.collection}/${r.rkey}`;
-        ds.records[uri] = r.record;
-        return reply({uri, cid: pdsRepo('cid', JSON.stringify(r.record), '', '', '')});
-      }
-      case 'com.atproto.repo.getRecord': {
-        const uri = `at://${url.searchParams.get('repo')}/${url.searchParams.get('collection')}/${url.searchParams.get('rkey')}`;
-        return uri in ds.records
-          ? reply({uri, cid: pdsRepo('cid', JSON.stringify(ds.records[uri]), '', '', ''), value: ds.records[uri]})
-          : reply({error: 'RecordNotFound', message: uri}, 400);
-      }
-      case 'com.atproto.repo.listRecords': {
-        const prefix = `at://${url.searchParams.get('repo')}/${url.searchParams.get('collection')}/`;
-        return reply({records: Object.entries(ds.records).filter(([uri]) => uri.startsWith(prefix))
-          .map(([uri, value]) => ({uri, cid: pdsRepo('cid', JSON.stringify(value), '', '', ''), value}))});
-      }
-      case 'com.atproto.sync.getRecord': {
-        const did = url.searchParams.get('did'), col = url.searchParams.get('collection'), rkey = url.searchParams.get('rkey');
-        const uri = `at://${did}/${col}/${rkey}`;
-        if (!(uri in ds.records)) return reply({error: 'RecordNotFound'}, 404);
-        const b64 = pdsRepo('car', did, col, rkey, JSON.stringify(ds.records[uri]));
-        const car = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
-        const rc = new Response(car, {status: 200, headers: {'content-type': 'application/vnd.ipld.car'}});
-        Object.defineProperty(rc, 'url', {value: request.url});
-        return rc;
       }
       case 'blue.catbird.chat.enrollDevice':
         ds.kps[b.deviceId] = b.keyPackages.slice();
@@ -236,8 +201,7 @@ export function installPerfDs(receipt, repoOp, didDoc) {
   };
 }
 
-export function restorePerfDs() {
-  if (originalFetch) globalThis.fetch = originalFetch;
+export function restorePerfClock() {
   Date.now = originalNow;
 }
 
@@ -294,7 +258,7 @@ export function plainRoundtrip(v) {
 "#)]
 extern "C" {
     fn installPerfDs(receipt: &js_sys::Function, repo_op: &js_sys::Function, did_doc: &str);
-    fn restorePerfDs();
+    fn restorePerfClock();
     fn openPerfConvo(cid: &str, coords_json: &str);
     fn resetPerfCounts();
     fn getPerfCountsJson() -> String;
@@ -309,181 +273,11 @@ extern "C" {
     fn plainRoundtrip(v: JsValue) -> JsValue;
 }
 
-struct RestoreGuard;
-impl Drop for RestoreGuard {
-    fn drop(&mut self) {
-        restorePerfDs();
-    }
-}
-
-fn sequencer_key(generation: u64) -> p256::ecdsa::SigningKey {
-    p256::ecdsa::SigningKey::from_slice(&[18 + generation as u8; 32]).unwrap()
-}
-
-fn receipt_kid_for(sequencer_did: &str, generation: u64) -> String {
-    format!("{sequencer_did}#mls-receipt-{generation}")
-}
-
-fn receipt_for(request: String) -> String {
-    let request: Value = serde_json::from_str(&request).unwrap();
-    let sequencer_did = request["sequencerDid"].as_str().unwrap_or(SEQUENCER);
-    let body = &request["body"];
-    let generation = request["keyGeneration"].as_u64().unwrap();
-    let control = request["control"].as_bool().unwrap_or(false);
-    let coordinate = if control {
-        body.get("next")
-            .or_else(|| body.get("successor"))
-            .or_else(|| body.get("retired"))
-            .or_else(|| body.get("prior"))
-            .unwrap()
-    } else {
-        &body["prior"]
-    };
-    let text = |v: &Value| v.as_str().unwrap().to_owned();
-    let (entry_id, archive_commitment) = if control {
-        let kind = body["$type"]
-            .as_str()
-            .and_then(SignedMutationKind::from_type_id)
-            .unwrap();
-        let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
-        let projected = project_signed_body(kind, &strict).unwrap();
-        let transcript = SigningTranscript::build_for(kind, &projected).unwrap();
-        (text(&request["entryId"]), *transcript.request_digest())
-    } else {
-        (
-            text(&body["messageId"]),
-            chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-    };
-    let payload = SequencerReceiptPayload {
-        sequencer_did: sequencer_did.into(),
-        conversation_id: text(&coordinate["conversationId"]),
-        group_id: chat_wire::json_bytes(&coordinate["groupId"]).unwrap(),
-        epoch: coordinate["epoch"].as_u64().unwrap(),
-        sender_device_did_url: format!(
-            "{}#{}",
-            text(&body["actorDid"]),
-            text(&body["actorDeviceId"])
-        ),
-        entry_id,
-        archive_commitment,
-        seq: request["seq"].as_u64().unwrap(),
-        issued_at_ms: js_sys::Date::now() as i64,
-    };
-    let signed = sign_sequencer_receipt(
-        &sequencer_key(generation),
-        &receipt_kid_for(sequencer_did, generation),
-        &payload,
-    )
-    .unwrap();
-    json!({
-        "sequencerDid": payload.sequencer_did,
-        "conversationId": payload.conversation_id,
-        "generation": coordinate["generation"],
-        "groupId": STANDARD.encode(&payload.group_id),
-        "epoch": payload.epoch,
-        "senderDid": body["actorDid"],
-        "senderDeviceId": body["actorDeviceId"],
-        "entryId": payload.entry_id,
-        "archiveCommitment": STANDARD.encode(payload.archive_commitment),
-        "seq": payload.seq,
-        "issuedAtMs": payload.issued_at_ms,
-        "kid": signed.key_id,
-        "signature": STANDARD.encode(signed.signature),
-    })
-    .to_string()
-}
-
-fn pds_repo_key(did: &str) -> atproto_spaces::kem::P256SecretKey {
-    let mut h = Sha256::new();
-    h.update(b"test-pds-repo-key:");
-    h.update(did.as_bytes());
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&h.finalize());
-    seed[0] = (seed[0] & 0x7f) | 1;
-    atproto_spaces::kem::P256SecretKey::from_slice(&seed).unwrap()
-}
-
-fn pds_tid(seq: u64) -> String {
-    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-    let v = (1u64 << 62) | seq;
-    (0..13)
-        .rev()
-        .map(|i| ALPHABET[((v >> (5 * i)) & 31) as usize] as char)
-        .collect()
-}
-
-fn pds_repo_op(op: String, a: String, b: String, c: String, d: String) -> String {
-    use atproto_spaces::kem::encode_p256_did_key;
-    use atproto_spaces::tokens::SpaceSigningKey;
-    use catbird_mls::labyrinth::repo_proof::{
-        build_repo_proof_car_v1, encode_atproto_json_record_dagcbor,
-    };
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static REV_SEQ: AtomicU64 = AtomicU64::new(1);
-    match op.as_str() {
-        "doc" => {
-            let sign_mb = encode_p256_did_key(&pds_repo_key(&a).public_key());
-            json!({
-                "id": a,
-                "verificationMethod": [{
-                    "id": format!("{a}#atproto"),
-                    "controller": a,
-                    "type": "Multikey",
-                    "publicKeyMultibase": sign_mb.strip_prefix("did:key:").unwrap(),
-                }],
-                "service": [{
-                    "id": format!("{a}#atproto_pds"),
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": b,
-                }],
-            })
-            .to_string()
-        }
-        "cid" => {
-            let v: Value = serde_json::from_str(&a).unwrap();
-            let (cid, _) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            cid.to_string()
-        }
-        "car" => {
-            let v: Value = serde_json::from_str(&d).unwrap();
-            let (_, dagcbor) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            let sk = SpaceSigningKey::from_p256_secret(&pds_repo_key(&a), "#atproto");
-            let rev = pds_tid(REV_SEQ.fetch_add(1, Ordering::Relaxed));
-            let (_, car) =
-                build_repo_proof_car_v1(&a, &rev, &[(format!("{b}/{c}"), dagcbor)], &sk).unwrap();
-            STANDARD.encode(car)
-        }
-        other => panic!("unknown op: {other}"),
-    }
-}
-
-fn install_perf_ds() -> RestoreGuard {
-    let methods: Vec<Value> = (1..=2)
-        .map(|generation| {
-            let point = sequencer_key(generation)
-                .verifying_key()
-                .to_encoded_point(false);
-            json!({
-                "id": receipt_kid_for(SEQUENCER, generation),
-                "type": "JsonWebKey2020",
-                "controller": SEQUENCER,
-                "publicKeyJwk": {
-                    "kty": "EC",
-                    "crv": "P-256",
-                    "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
-                    "y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
-                },
-            })
-        })
-        .collect();
-    let did_doc = json!({"id": SEQUENCER, "verificationMethod": methods}).to_string();
-    let receipt = Closure::<dyn Fn(String) -> String>::new(receipt_for);
-    let repo_op =
-        Closure::<dyn Fn(String, String, String, String, String) -> String>::new(pds_repo_op);
+fn install_perf_ds() -> RestoreFetch {
+    let guard = RestoreFetch::capture_with_cleanup(restorePerfClock);
+    let did_doc = jwk_did_doc_for(SEQUENCER, 1..=2).to_string();
+    let receipt = receipt_for_closure();
+    let repo_op = pds_repo_op_closure();
     installPerfDs(
         receipt.as_ref().unchecked_ref(),
         repo_op.as_ref().unchecked_ref(),
@@ -491,61 +285,7 @@ fn install_perf_ds() -> RestoreGuard {
     );
     receipt.forget();
     repo_op.forget();
-    RestoreGuard
-}
-
-async fn open_client(did: &str, device_id: &str) -> WasmMlsClient {
-    let client = WasmMlsClient::open_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
-    )
-    .await
-    .unwrap();
-    client.set_auth_token(Some("session".into()));
-    client
-}
-
-fn account_db(did: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    let path = format!(
-        "catbird-mls/{}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    );
-    WasmAccountDb::new(Rc::new(SqliteConn::open(&path, &"ab".repeat(32)).unwrap()))
-}
-
-fn device_signer(db: &WasmAccountDb<Rc<SqliteConn>>) -> SignatureKeyPair {
-    let raw = db
-        .backend()
-        .get_labyrinth_state("device_signer_json")
-        .unwrap();
-    serde_json::from_slice(&raw.expect("enrolled signer")).unwrap()
-}
-
-fn credential(did: &str, device_id: &str, signer: &SignatureKeyPair) -> CredentialWithKey {
-    CredentialWithKey {
-        credential: BasicCredential::new(format!("{did}#{device_id}").into_bytes()).into(),
-        signature_key: signer.public().into(),
-    }
-}
-
-fn capabilities() -> Capabilities {
-    Capabilities::new(
-        Some(&[ProtocolVersion::Mls10]),
-        Some(&[CIPHERSUITE]),
-        Some(&[]),
-        Some(&[]),
-        Some(&[CredentialType::Basic]),
-    )
-}
-
-async fn enroll(did: &str, device_id: &str) {
-    let client = open_client(did, device_id).await;
-    let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-    client.enroll_device(true, scopes).await.unwrap();
+    guard
 }
 
 fn seed_one_group(
@@ -1371,7 +1111,10 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     );
     assert_eq!(getPerfCountsJson(), "{}");
 
-    // 4b. `bob.send_message` (WP-3) must ALSO clamp piggybacked `acknowledge` strictly below unflushed seq=7!
+    // 4b. `bob.send_message` (WP-3 + WP-4) must complete in 1 WAN RTT without awaiting Spaces
+    // archive uploads AND must clamp piggybacked `acknowledge` strictly below unflushed seq=7!
+    assert!(bob.warm_send_service_auth().await.unwrap());
+    resetPerfCounts();
     bob.send_message(
         cid.clone(),
         uuid::Uuid::new_v4().to_string(),
@@ -1379,10 +1122,41 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     )
     .await
     .unwrap();
+    let send_with_backup_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        send_with_backup_counts["blue.catbird.chat.sendMessage"].as_u64(),
+        Some(1),
+        "sendMessage with warm auth and Labyrinth backup enabled must execute in 1 WAN RTT: {send_with_backup_counts}"
+    );
+    assert_eq!(
+        send_with_backup_counts
+            .get("com.atproto.space.applyWrites")
+            .and_then(Value::as_u64),
+        None,
+        "sendMessage must not await Spaces archive uploads when queue is within capacity: {send_with_backup_counts}"
+    );
     assert_eq!(
         getAckedSeq(&cid, BOB_DEVICE),
         6,
         "I14: WP-3 piggybacked sendMessage.acknowledge must never advance acked_seq past unflushed seq=7"
+    );
+
+    // 4c. `bob.sync_conversation` must return immediately without awaiting archive flushes,
+    // while keeping unflushed seq=7 clamped out of `acknowledgeEntries`.
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 0);
+    let sync_with_backup_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        sync_with_backup_counts
+            .get("com.atproto.space.applyWrites")
+            .and_then(Value::as_u64),
+        None,
+        "syncConversation must not await Spaces archive uploads: {sync_with_backup_counts}"
+    );
+    assert_eq!(
+        getAckedSeq(&cid, BOB_DEVICE),
+        6,
+        "I14: syncConversation must keep unflushed seq=7 clamped out of acknowledgeEntries"
     );
 
     // A legacy service accepts the signed send but ignores its optional acknowledgement.

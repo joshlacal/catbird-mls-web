@@ -72,6 +72,14 @@ const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
 pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
 
+struct VerifiedPdsDeviceRecords {
+    pds_endpoint: String,
+    atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
+    allow_test_fallback: bool,
+    entries: Vec<(String, Vec<u8>, Value)>,
+    enrolled_map: BTreeMap<String, Vec<u8>>,
+}
+
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
     let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
         .as_array()
@@ -1192,8 +1200,10 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         };
         let app_bytes = app_msg.into_bytes();
         let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
-        let (_display_body, json_str, verified_commitment_opt, original_sender_attestation) =
+        let (_display_body, raw_json_str, verified_commitment_opt, original_sender_attestation) =
             extract_plaintext_body_and_verify_aad(&app_bytes, &aad_bytes)?;
+        let json_str =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_json_str).into_owned();
         let verified_commitment = verified_commitment_opt.ok_or_else(|| {
             MLSError::Cryptography(
                 "I13: applicationEntry missing verified AAD archiveCommitment".into(),
@@ -1245,6 +1255,9 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             Some(dids) => dids.to_vec(),
             None => crate::wasm_client_mutations::member_root_dids(group)?,
         };
+        let labyrinth_frame_json = String::from_utf8(inner.canonical_payload_bytes)
+            .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?;
+        let plaintext_json = received_plaintext_json(&labyrinth_frame_json, json_str);
         let evidence_key = format!("native.message:{}:{}", lookup.cid, entry.msg_id);
         let archive = QueuedLabyrinthArchivePayload {
             version: 1,
@@ -1258,9 +1271,8 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             sender_device_id: sender_dev_id.clone(),
             sequencer_did: convo.sequencer_did.clone(),
             space_uri: convo.space_uri.clone(),
-            plaintext_json: json_str.clone(),
-            labyrinth_frame_json: String::from_utf8(inner.canonical_payload_bytes)
-                .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?,
+            plaintext_json: plaintext_json.clone(),
+            labyrinth_frame_json,
             mls_ciphertext_b64: STANDARD.encode(entry.ct_bytes),
             frame_nonce_b64: Some(STANDARD.encode(inner.frame_nonce)),
             sequencer_receipt_json: Some(stored_receipt),
@@ -1290,7 +1302,7 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             seq: entry.entry_seq,
             sender_did: sender_did.clone(),
             sender_device_id: sender_dev_id,
-            plaintext_json: json_str,
+            plaintext_json,
             created_at_ms: entry.ts,
             is_own: sender_did == lookup.account_did,
         })?;
@@ -1316,10 +1328,29 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
     result.map_err(|err| (err, undecryptable))
 }
 
+/// Preserve an authenticated, schema-valid structured `MLSMessagePayload::reaction` frame on the
+/// receive path when pinned `catbird-mls::messaging::receive::parse_canonical_message_body` wraps
+/// JSON without top-level `text`/`content` as `{"text": ...}`. Normal text (including JSON-looking
+/// text) remains wrapped as text.
+fn received_plaintext_json(labyrinth_frame_json: &str, parsed_json: String) -> String {
+    if let Ok(payload) = MLSMessagePayload::decode(labyrinth_frame_json.as_bytes()) {
+        if payload.version == 1
+            && payload.message_type == catbird_mls::MLSMessageType::Reaction
+            && payload.text.is_none()
+            && payload.reaction.as_ref().is_some_and(|reaction| {
+                !reaction.message_id.trim().is_empty() && !reaction.emoji.trim().is_empty()
+            })
+        {
+            return labyrinth_frame_json.to_string();
+        }
+    }
+    parsed_json
+}
+
 impl WasmMlsClient {
-    pub(crate) fn effective_auth_token(&self) -> Option<String> {
+    pub(crate) fn effective_auth_token(&self) -> Option<zeroize::Zeroizing<String>> {
         if self.petrel_auth.borrow().is_some() {
-            return Some("__petrel_oauth__".to_string());
+            return Some(zeroize::Zeroizing::new("__petrel_oauth__".to_string()));
         }
         if let Some(tok) = self
             .auth_token
@@ -1340,7 +1371,7 @@ impl WasmMlsClient {
         Some(uuid.hyphenated().to_string())
     }
 
-    pub(crate) fn live_session(&self) -> Option<(String, String)> {
+    pub(crate) fn live_session(&self) -> Option<(zeroize::Zeroizing<String>, String)> {
         Some((
             self.effective_auth_token()?,
             self.canonical_uuid_v4_device_id()?,
@@ -1348,7 +1379,9 @@ impl WasmMlsClient {
     }
 
     /// Live session for sends and group creation; there is no local-only fallback.
-    pub(crate) fn require_live_session(&self) -> Result<(String, String), MLSError> {
+    pub(crate) fn require_live_session(
+        &self,
+    ) -> Result<(zeroize::Zeroizing<String>, String), MLSError> {
         let device = self
             .canonical_uuid_v4_device_id()
             .ok_or_else(|| MLSError::invalid_input("device_id must be a UUIDv4"))?;
@@ -1975,6 +2008,7 @@ impl WasmMlsClient {
                     let meta_json = serde_json::to_string(&meta).map_err(|e| {
                         MLSError::Internal(format!("serialize DID document cache meta: {e}"))
                     })?;
+                    let mut identity_changed = false;
                     db.write_tx(|tx| {
                         let previous = tx
                             .get_account_meta(&did_doc_meta_key(clean_did))?
@@ -1983,10 +2017,18 @@ impl WasmMlsClient {
                             .and_then(|meta| meta.atproto_key);
                         if previous.is_some() && previous != current_atproto_key {
                             tx.put_account_meta(&did_identity_changed_key(clean_did), "1", now)?;
+                            identity_changed = true;
                         }
                         tx.put_account_meta(&did_doc_cache_key(clean_did), doc_text, now)?;
                         tx.put_account_meta(&did_doc_meta_key(clean_did), &meta_json, now)
                     })?;
+                    if identity_changed {
+                        self.notify_platform_change(
+                            catbird_mls::client::traits::PlatformChangeEvent::PeerIdentityKeyChanged {
+                                peer_did: clean_did.to_owned(),
+                            },
+                        );
+                    }
                 }
                 return Ok(Some(doc_bytes));
             }
@@ -2405,12 +2447,11 @@ impl WasmMlsClient {
         }
     }
 
-    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
+    async fn fetch_verified_pds_device_entries_or_tombstone_via_pds(
         &self,
         session_token: &str,
         did: &str,
-        persist: bool,
-    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+    ) -> Result<(Option<VerifiedPdsDeviceRecords>, bool), MLSError> {
         let require_repo_proof = did != self.account_did;
         let resolved_doc = self
             .resolve_did_document(session_token, did)
@@ -2476,6 +2517,59 @@ impl WasmMlsClient {
         for (device_id, pk, _) in &entries {
             enrolled_map.insert(device_id.clone(), pk.clone());
         }
+        Ok((
+            Some(VerifiedPdsDeviceRecords {
+                pds_endpoint,
+                atproto_key,
+                allow_test_fallback,
+                entries,
+                enrolled_map,
+            }),
+            false,
+        ))
+    }
+
+    /// Return the CAR-proof-verified `device_id -> signature_public_key` map for all of this
+    /// account's `blue.catbird.chat.device` records on its PDS, including already-revoked devices.
+    pub(crate) async fn fetch_verified_own_pds_device_keys(
+        &self,
+        session_token: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        match self
+            .fetch_verified_pds_device_entries_or_tombstone_via_pds(
+                session_token,
+                &self.account_did,
+            )
+            .await?
+        {
+            (Some(verified), _) => Ok(verified.enrolled_map),
+            (None, _) => Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{}`",
+                self.account_did
+            ))),
+        }
+    }
+
+    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
+        &self,
+        session_token: &str,
+        did: &str,
+        persist: bool,
+    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+        let require_repo_proof = did != self.account_did;
+        let (verified, tombstoned) = self
+            .fetch_verified_pds_device_entries_or_tombstone_via_pds(session_token, did)
+            .await?;
+        let Some(VerifiedPdsDeviceRecords {
+            pds_endpoint,
+            atproto_key,
+            allow_test_fallback,
+            entries,
+            enrolled_map,
+        }) = verified
+        else {
+            return Ok((None, tombstoned));
+        };
         let raw_revocation_records = self
             .paginate_pds_collection_or_tombstone_wasm(
                 &pds_endpoint,
@@ -3770,7 +3864,7 @@ impl WasmMlsClient {
             }
             return Ok(());
         }
-        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+        if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
@@ -3850,12 +3944,6 @@ impl WasmMlsClient {
             .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
         drop(guard);
-        let mut failures = Vec::new();
-        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
-            .await?;
-        if !failures.is_empty() {
-            return Err(MLSError::SyncIncomplete { applied, failures });
-        }
         Ok(applied)
     }
 
@@ -7473,7 +7561,12 @@ impl WasmMlsClient {
                 ));
             }
             wasm_archive_policy::observe_verified_frame(
-                tx, cid, entry_seq, &evidence.labyrinth_frame_json, evidence.created_at_ms,
+                tx,
+                cid,
+                entry_seq,
+                &message.sender_did,
+                &evidence.labyrinth_frame_json,
+                evidence.created_at_ms,
             )?;
             if let Some(marker) = tx.applied_deletion_marker(cid, &message.sender_did)? {
                 if marker.covers(entry_seq, Some(prior.issued_at_ms)) {
@@ -8090,7 +8183,8 @@ impl WasmMlsClient {
             }
         }
         let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
+        let mut leaf_events: Vec<catbird_mls::client::traits::PlatformChangeEvent> = Vec::new();
+        let kicked = self.require_db_mls()?.write_tx(|tx| {
             let mut c = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -8247,6 +8341,42 @@ impl WasmMlsClient {
                                 && member.credential.serialized_content() == own_leaf.as_slice()
                         })
                     });
+                if !kicked {
+                    for add_prop in staged.add_proposals() {
+                        let leaf_node = add_prop.add_proposal().key_package().leaf_node();
+                        if let Ok((added_did, added_dev)) =
+                            crate::security_policy::split_leaf_credential(
+                                leaf_node.credential().serialized_content(),
+                            )
+                        {
+                            if added_did == self.account_did {
+                                if added_dev != canonical_dev_id {
+                                    let expected_hex =
+                                        hex::encode(leaf_node.signature_key().as_slice());
+                                    let recognized = tx.get_account_meta(&format!(
+                                        "recognized_own_device:{added_dev}"
+                                    ))?;
+                                    if recognized.as_deref() != Some(expected_hex.as_str()) {
+                                        leaf_events.push(
+                                            catbird_mls::client::traits::PlatformChangeEvent::UnexpectedOwnLeafAdded {
+                                                conversation_id: cid.to_owned(),
+                                                device_id: added_dev,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                leaf_events.push(
+                                    catbird_mls::client::traits::PlatformChangeEvent::PeerDeviceAdded {
+                                        conversation_id: cid.to_owned(),
+                                        peer_did: added_did,
+                                        device_id: added_dev,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 group
                     .merge_staged_commit(&provider, *staged)
                     .map_err(|e| refused(&format!("merge: {e:?}")))?;
@@ -8352,7 +8482,11 @@ impl WasmMlsClient {
             c.updated_at_ms = ts;
             tx.upsert_conversation(&c)?;
             Ok(kicked)
-        })
+        })?;
+        for event in leaf_events {
+            self.notify_platform_change(event);
+        }
+        Ok(kicked)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11184,6 +11318,75 @@ mod tests {
                     "Internal error: POST blue.catbird.chat.test returned HTTP {status}: refused"
                 )
             );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn received_plaintext_json_preserves_structured_reactions_and_keeps_json_text_as_text() {
+        let target_id = "00000000-0000-4000-8000-000000000001";
+        for action in ["add", "remove"] {
+            let (_display, frame_json) =
+                crate::wasm_client_mutations::canonical_reaction_frame(target_id, "🐦", action)
+                    .expect("canonical reaction frame");
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                frame_json.as_bytes(),
+            )
+            .expect("core parser wraps reaction");
+            assert!(
+                serde_json::from_str::<Value>(&wrapped)
+                    .unwrap()
+                    .get("text")
+                    .is_some(),
+                "pinned core wraps non-text JSON as text"
+            );
+
+            let preserved = received_plaintext_json(&frame_json, wrapped);
+            assert_eq!(preserved, frame_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "reaction");
+            assert!(parsed.get("text").is_none());
+            assert_eq!(parsed["reaction"]["messageId"], target_id);
+            assert_eq!(parsed["reaction"]["emoji"], "🐦");
+            assert_eq!(parsed["reaction"]["action"], action);
+        }
+
+        // Normal text that looks like JSON (sent via canonical_labyrinth_frame_for_text) stays text.
+        let reaction_looking = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#;
+        for raw_text in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            reaction_looking,
+        ] {
+            let (_display, text_frame) =
+                crate::wasm_client_mutations::canonical_labyrinth_frame_for_text(raw_text);
+            let (_body, parsed_json) =
+                catbird_mls::messaging::receive::parse_canonical_message_body(
+                    text_frame.as_bytes(),
+                )
+                .expect("text frame parses");
+            let preserved = received_plaintext_json(&text_frame, parsed_json.clone());
+            assert_eq!(preserved, parsed_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "text");
+            assert_eq!(parsed["text"], raw_text);
+            assert!(parsed.get("reaction").is_none());
+        }
+
+        // Unversioned or arbitrary raw JSON payloads remain wrapped as text.
+        for raw_unwrapped in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"   ","emoji":"🐦","action":"add"}}"#,
+        ] {
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                raw_unwrapped.as_bytes(),
+            )
+            .expect("raw json wraps");
+            let preserved = received_plaintext_json(raw_unwrapped, wrapped.clone());
+            assert_eq!(preserved, wrapped);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["text"], raw_unwrapped);
+            assert!(parsed.get("messageType").is_none());
         }
     }
 }

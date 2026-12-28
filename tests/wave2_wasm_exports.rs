@@ -5448,3 +5448,210 @@ fn wave2_serde_json_raw_value_regressions() {
         "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
     );
 }
+
+#[wasm_bindgen_test]
+async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
+    use catbird_mls::storage::{ConversationRow, GroupMetadataRow};
+
+    let alice = make_did("search-opfs");
+    let dev = "dev-search-opfs";
+    let key_hex = "ab".repeat(32);
+    let db_path = db_path_for(&alice, dev);
+
+    // Open once so the OPFS SQLite schema is initialized, then seed conversations and
+    // messages directly in OPFS without opening any room via listMessages.
+    let client = open_client(&alice, dev).await;
+    drop(client);
+
+    let room_meta = "00000000-0000-4000-8000-00000000a001";
+    let room_history = "00000000-0000-4000-8000-00000000a002";
+    let room_cap = "00000000-0000-4000-8000-00000000a003";
+    let peer = "did:plc:peer-search-1";
+
+    {
+        let db = WasmAccountDb::new(Rc::new(SqliteConn::open(&db_path, &key_hex).unwrap()));
+        db.write_tx(|tx| {
+            // Room 1: metadata title overrides row title; includes malformed JSON and control rows.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                generation: 1,
+                epoch: 1,
+                last_seq: 4,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Old Row Title".into()),
+                unread_count: 0,
+                updated_at_ms: 5_000,
+            })?;
+            tx.upsert_group_metadata(&GroupMetadataRow {
+                conversation_id: room_meta.into(),
+                metadata_version: 1,
+                epoch: 1,
+                title: Some("Secret Lab".into()),
+                description: None,
+                avatar_setter_did: None,
+                avatar_blob_cid: None,
+                avatar_sym_key: None,
+                avatar_sha256: None,
+                avatar_mime_type: None,
+                metadata_json: "{}".into(),
+                updated_at_ms: 5_000,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-meta-1".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 1,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: serde_json::to_string(&MLSMessagePayload::text(
+                    "Launch the QUASAR Beacon at dawn",
+                ))
+                .unwrap(),
+                created_at_ms: 10_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-malformed".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 2,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: "{not valid json quasar fallback".into(),
+                created_at_ms: 12_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-removed-reaction".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 3,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"action":"remove","emoji":"🔥","messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 13_000,
+                is_own: false,
+            })?;
+
+            // Room 2: no title or metadata (falls back to member DIDs); 80 messages with match
+            // buried at seq 5 (beyond the 50-message initial UI page).
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_history.into(),
+                group_id: vec![2, 2, 2],
+                generation: 1,
+                epoch: 1,
+                last_seq: 80,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 6_000,
+            })?;
+            for seq in 1..=80_i64 {
+                let body = if seq == 5 {
+                    "Deep archive Quasar hit beyond page one".to_string()
+                } else {
+                    format!("Routine chatter #{seq}")
+                };
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-hist-{seq:03}"),
+                    conversation_id: room_history.into(),
+                    group_id: vec![2, 2, 2],
+                    epoch: 1,
+                    seq,
+                    sender_did: peer.into(),
+                    sender_device_id: "peer-dev".into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&body)).unwrap(),
+                    created_at_ms: 20_000 + seq,
+                    is_own: false,
+                })?;
+            }
+
+            // Room 3: 115 matching messages to verify newest-first sorting and the 100-hit cap.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_cap.into(),
+                group_id: vec![3, 3, 3],
+                generation: 1,
+                epoch: 1,
+                last_seq: 115,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Cap Room".into()),
+                unread_count: 0,
+                updated_at_ms: 7_000,
+            })?;
+            for seq in 1..=115_i64 {
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-cap-{seq:03}"),
+                    conversation_id: room_cap.into(),
+                    group_id: vec![3, 3, 3],
+                    epoch: 1,
+                    seq,
+                    sender_did: alice.clone(),
+                    sender_device_id: dev.into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&format!(
+                        "OverflowNeedle item {seq}"
+                    )))
+                    .unwrap(),
+                    created_at_ms: 100_000 + seq * 10,
+                    is_own: true,
+                })?;
+            }
+            Ok(())
+        })
+        .expect("seed OPFS search fixtures");
+    }
+
+    let client = open_client(&alice, dev).await;
+
+    // 1. Blank and whitespace queries return empty.
+    let empty_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("   ".into()).unwrap()).unwrap();
+    assert!(empty_hits.is_empty(), "blank query should return no hits");
+
+    // 2. Case-insensitive search finds hits in unopened rooms, beyond the first 50 messages,
+    //    and malformed JSON rows without throwing, sorted newest first.
+    let quasar_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("qUaSaR".into()).unwrap()).unwrap();
+    assert_eq!(quasar_hits.len(), 3);
+    assert_eq!(quasar_hits[0]["messageId"], "msg-hist-005");
+    assert_eq!(quasar_hits[0]["conversationId"], room_history);
+    let hist_name = quasar_hits[0]["conversationName"].as_str().unwrap_or("");
+    assert!(
+        hist_name.contains(peer),
+        "untitled room should fall back to member DIDs, got: {hist_name}"
+    );
+    assert_eq!(quasar_hits[1]["messageId"], "msg-malformed");
+    assert_eq!(quasar_hits[1]["conversationName"], "Secret Lab");
+    assert_eq!(quasar_hits[2]["messageId"], "msg-meta-1");
+    assert_eq!(quasar_hits[2]["conversationName"], "Secret Lab");
+    assert_eq!(
+        quasar_hits[2]["content"],
+        "Launch the QUASAR Beacon at dawn"
+    );
+
+    // 3. Removed-reaction control payload does not match raw JSON keys.
+    let control_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("reaction".into()).unwrap()).unwrap();
+    assert!(
+        control_hits.is_empty(),
+        "removed reaction control row should not match raw JSON text"
+    );
+
+    // 4. Truncates at 100 hits sorted newest first.
+    let cap_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("overflowneedle".into()).unwrap())
+            .unwrap();
+    assert_eq!(cap_hits.len(), 100);
+    assert_eq!(cap_hits[0]["messageId"], "msg-cap-115");
+    assert_eq!(cap_hits[99]["messageId"], "msg-cap-016");
+    assert!(
+        cap_hits[0]["createdAtMs"].as_f64().unwrap()
+            > cap_hits[99]["createdAtMs"].as_f64().unwrap()
+    );
+}

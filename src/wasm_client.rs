@@ -829,6 +829,119 @@ impl WasmMlsClient {
         to_js_val(&rows)
     }
 
+    /// Search decrypted message history stored in local OPFS SQLite across up to 200
+    /// conversations and 500 messages per room, matching case-insensitively, sorted newest
+    /// first, and truncated to 100 hits.
+    #[wasm_bindgen(js_name = searchMessages)]
+    pub fn search_messages(&self, query: String) -> Result<JsValue, JsValue> {
+        const SEARCH_CONVERSATIONS_LIMIT: usize = 200;
+        const SEARCH_MESSAGES_PER_CONVO_LIMIT: usize = 500;
+        const SEARCH_MAX_HITS: usize = 100;
+
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchMessageHitView {
+            message_id: String,
+            conversation_id: String,
+            conversation_name: String,
+            sender_did: String,
+            content: String,
+            created_at_ms: f64,
+        }
+
+        if query.trim().is_empty() {
+            return to_js_val(&Vec::<SearchMessageHitView>::new());
+        }
+
+        let db = self.require_db()?;
+        let backend = db.backend();
+        let lower_query = query.to_lowercase();
+        let rows = backend
+            .list_conversations(None, SEARCH_CONVERSATIONS_LIMIT)
+            .map_err(mls_to_js_err)?;
+
+        let mut matched: Vec<(i64, i64, SearchMessageHitView)> = Vec::new();
+        for row in rows {
+            let msgs = match backend.list_messages(
+                &row.conversation_id,
+                None,
+                SEARCH_MESSAGES_PER_CONVO_LIMIT,
+            ) {
+                Ok(msgs) if !msgs.is_empty() => msgs,
+                _ => continue,
+            };
+
+            let mut convo_name: Option<String> = None;
+            let resolve_convo_name = |cached: &mut Option<String>| -> String {
+                if let Some(name) = cached.as_ref() {
+                    return name.clone();
+                }
+                let meta_title = backend
+                    .get_group_metadata(&row.conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.title)
+                    .filter(|t| !t.trim().is_empty());
+                let resolved = meta_title
+                    .or_else(|| row.title.clone().filter(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| {
+                        let mut members = self
+                            .cached_epoch_roster(&row.group_id, row.epoch)
+                            .map(|r| r.member_dids)
+                            .unwrap_or_default();
+                        if members.is_empty() {
+                            let mut seen = BTreeSet::new();
+                            for m in &msgs {
+                                let sender = m.sender_did.trim();
+                                if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                                    members.push(sender.to_owned());
+                                }
+                            }
+                            if !self.account_did.is_empty() && seen.insert(self.account_did.clone())
+                            {
+                                members.push(self.account_did.clone());
+                            }
+                        }
+                        if members.is_empty() {
+                            row.conversation_id.clone()
+                        } else {
+                            members.join(", ")
+                        }
+                    });
+                *cached = Some(resolved.clone());
+                resolved
+            };
+
+            for msg in &msgs {
+                let content = extract_search_message_text(&msg.plaintext_json);
+                if content.to_lowercase().contains(&lower_query) {
+                    let conversation_name = resolve_convo_name(&mut convo_name);
+                    matched.push((
+                        msg.created_at_ms,
+                        msg.seq,
+                        SearchMessageHitView {
+                            message_id: msg.message_id.clone(),
+                            conversation_id: msg.conversation_id.clone(),
+                            conversation_name,
+                            sender_did: msg.sender_did.clone(),
+                            content,
+                            created_at_ms: msg.created_at_ms as f64,
+                        },
+                    ));
+                }
+            }
+        }
+
+        matched.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.message_id.cmp(&a.2.message_id))
+        });
+        matched.truncate(SEARCH_MAX_HITS);
+        let hits: Vec<SearchMessageHitView> = matched.into_iter().map(|(_, _, hit)| hit).collect();
+        to_js_val(&hits)
+    }
+
     #[wasm_bindgen(js_name = listRequests)]
     pub fn list_requests(&self, consent_filter: Option<String>) -> Result<JsValue, JsValue> {
         let rows = self
@@ -2721,6 +2834,121 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
     let parsed = catbird_mls::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)
         .map_err(mls_to_js_err)?;
     to_js_val(&parsed)
+}
+
+fn extract_control_search_text(plaintext_json: &str) -> Option<String> {
+    const MESSAGE_TYPES: [&str; 5] = ["text", "image", "voice", "system", "event"];
+    let trimmed = plaintext_json.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let payload = value.as_object()?;
+    let message_type = payload
+        .get("messageType")
+        .or_else(|| payload.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("text");
+
+    fn non_empty_str(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    if message_type == "reaction" {
+        let content = payload
+            .get("reaction")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|reaction| {
+                let _message_id = non_empty_str(
+                    reaction
+                        .get("messageId")
+                        .or_else(|| reaction.get("message_id")),
+                )?;
+                let emoji = non_empty_str(reaction.get("emoji"))?;
+                let action = reaction
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("add");
+                if action.eq_ignore_ascii_case("remove") {
+                    None
+                } else {
+                    Some(format!("Reacted {emoji} to a message"))
+                }
+            })
+            .unwrap_or_default();
+        return Some(content);
+    }
+    if message_type == "adminRoster" || message_type == "adminAction" {
+        return Some("Group settings updated".to_string());
+    }
+    if message_type == "system" {
+        let flag = |key: &str| payload.get(key).and_then(serde_json::Value::as_bool);
+        if payload
+            .get("backupPolicy")
+            .and_then(serde_json::Value::as_i64)
+            == Some(1)
+            && flag("noBackup") == Some(true)
+        {
+            if let Some(enabled) = flag("historyBackupChange") {
+                return Some(
+                    if enabled {
+                        "History backup turned on"
+                    } else {
+                        "History backup turned off"
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
+            match text {
+                catbird_mls::client::chat_wire::UNDECRYPTABLE_MESSAGE_NOTICE => {
+                    return Some("This message couldn't be decrypted on this device".to_string());
+                }
+                catbird_mls::client::chat_wire::UNAVAILABLE_MESSAGE_NOTICE => {
+                    return Some("This message is no longer available".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    let has_body = non_empty_str(payload.get("text")).is_some()
+        || non_empty_str(payload.get("content")).is_some()
+        || payload
+            .get("embed")
+            .is_some_and(serde_json::Value::is_object);
+    if has_body || MESSAGE_TYPES.contains(&message_type) {
+        return None;
+    }
+    Some(String::new())
+}
+
+fn extract_search_message_text(plaintext_json: &str) -> String {
+    if let Some(control) = extract_control_search_text(plaintext_json) {
+        return control;
+    }
+    if let Ok(payload) = serde_json::from_str::<catbird_mls::MLSMessagePayload>(plaintext_json) {
+        if let Some(embed) = payload.embed.as_ref() {
+            if embed.as_image().is_some() {
+                return payload.text.unwrap_or_default();
+            }
+            if embed.as_audio().is_some() {
+                return payload.text.unwrap_or_else(|| "Voice message".to_string());
+            }
+        }
+        return payload.text.unwrap_or_default();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(plaintext_json) {
+        return val
+            .get("text")
+            .or_else(|| val.get("content"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| plaintext_json.to_string());
+    }
+    plaintext_json.to_string()
 }
 
 #[cfg(test)]

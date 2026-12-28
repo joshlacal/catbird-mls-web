@@ -485,6 +485,8 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        self.service_auth_pool.borrow_mut().clear();
+        self.space_credential_cache.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(
             &self.home_ds_endpoint,
             &self.home_ds_did,
@@ -493,8 +495,6 @@ impl WasmMlsClient {
         if same {
             return;
         }
-        self.service_auth_pool.borrow_mut().clear();
-        self.space_credential_cache.borrow_mut().clear();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
@@ -1079,13 +1079,39 @@ impl WasmMlsClient {
     }
 
     /// Publish an MLS-authenticated policy change. The control message itself never enters
-    /// history backup, while its sequenced setting applies to later messages.
+    /// history backup, while its sequenced setting applies to later messages. Any active
+    /// member (including either peer in a direct conversation) may tighten backup to off;
+    /// loosening backup to on requires a verified active admin in the stored roster.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
     pub async fn set_history_backup_enabled(
         &self,
         conversation_id: String,
         enabled: bool,
     ) -> Result<JsValue, JsValue> {
+        let canonical_cid = uuid_v4(&conversation_id)
+            .ok_or_else(|| {
+                mls_to_js_err(MLSError::invalid_input("conversationId must be a UUIDv4"))
+            })?
+            .to_string();
+        if enabled {
+            let db = self.require_db_mls().map_err(mls_to_js_err)?;
+            let roster = crate::wasm_client_sync::stored_roster(db.backend(), &canonical_cid)
+                .map_err(mls_to_js_err)?;
+            if !crate::security_policy::is_verified_active_admin(roster.as_ref(), &self.account_did)
+            {
+                let err = if roster.is_none() {
+                    MLSError::RosterUnverified {
+                        conversation_id: canonical_cid,
+                    }
+                } else {
+                    MLSError::insufficient_permissions(format!(
+                        "{} is not an active admin of {canonical_cid}",
+                        self.account_did
+                    ))
+                };
+                return Err(mls_to_js_err(err));
+            }
+        }
         let frame = serde_json::json!({
             "version": 1,
             "messageType": "system",
@@ -1096,7 +1122,7 @@ impl WasmMlsClient {
         });
         let row = self
             .send_message_impl(
-                &conversation_id,
+                &canonical_cid,
                 &uuid::Uuid::new_v4().to_string(),
                 &frame.to_string(),
             )
@@ -1995,7 +2021,7 @@ struct GoldenTranscriptRawEnvelope {
     slug: String,
     category: String,
     seed: u64,
-    wire_frames: Box<serde_json::value::RawValue>,
+    wire_frames: serde_json::Value,
     wire_digest_blake3: String,
     conversations: serde_json::Value,
     devices: serde_json::Value,
@@ -2179,7 +2205,10 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_bytes = minify_validated_json_raw(env.wire_frames.get());
+    let wire_frames_raw =
+        crate::security_policy::extract_top_level_json_field_raw(raw_json, "wire_frames")
+            .map_err(|e| JsValue::from_str(&format!("extract wire_frames raw slice: {e}")))?;
+    let wire_bytes = minify_validated_json_raw(wire_frames_raw);
     let computed_wire_blake3 = blake3::hash(&wire_bytes).to_hex().to_string();
     if computed_wire_blake3 != env.wire_digest_blake3 {
         return Err(JsValue::from_str(&format!(
@@ -2202,9 +2231,8 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_frames_val: serde_json::Value = serde_json::from_str(env.wire_frames.get())
-        .map_err(|e| JsValue::from_str(&format!("parse wire_frames value: {e}")))?;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(env.wire_frames.get())
+    let wire_frames_val = env.wire_frames;
+    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(wire_frames_raw)
         .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
     let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
         .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;
@@ -2581,8 +2609,20 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
 
 #[cfg(test)]
 mod tests {
-    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use js_sys::Function;
     use wasm_bindgen_test::wasm_bindgen_test;
+    use zeroize::Zeroizing;
+
+    use super::{
+        CachedSpaceCredential, PooledServiceAuthToken, RoomSyncLocks, ServiceAuthTokenPool,
+        WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+    };
+    use crate::wasm_auth::WasmAuthClient;
+    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
     #[wasm_bindgen_test]
     fn uuid_v4_matching_is_spelling_independent() {
@@ -2621,5 +2661,124 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[wasm_bindgen_test]
+    fn bind_petrel_auth_clears_cached_credentials_even_for_reused_handle() {
+        let dummy_dispatch = Function::new_no_args("return null;");
+        let auth = WasmAuthClient::new(
+            None,
+            None,
+            None,
+            None,
+            dummy_dispatch.clone(),
+            dummy_dispatch,
+        )
+        .expect("construct WasmAuthClient");
+
+        let client = WasmMlsClient {
+            account_did: "did:plc:alice123456789012345678".to_string(),
+            account_did_hash: "0".repeat(64),
+            device_id: "device-test-1".to_string(),
+            home_ds_did: "did:web:chat.catbird.blue".to_string(),
+            home_ds_endpoint: "https://chat.catbird.blue".to_string(),
+            pds_endpoint: "https://bsky.social".to_string(),
+            auth_token: RefCell::new(None),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: None,
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
+            recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            local_state_was_reset: false,
+            pending_erasure_db_path: None,
+        };
+
+        // Initial bind attaches the handle.
+        client.bind_petrel_auth(&auth);
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
+
+        // Populate service_auth_pool (queued + in-flight) and space_credential_cache as would
+        // happen during active chat.
+        let (reserved, gen_before) = client.service_auth_pool.borrow_mut().reserve_warm_slots(
+            "blue.catbird.chat.sendMessage",
+            1,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        );
+        assert_eq!(reserved, 1);
+        assert!(client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("stale-service-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
+        client.space_credential_cache.borrow_mut().insert(
+            (
+                "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
+                    .to_string(),
+                "did:plc:alice123456789012345678".to_string(),
+                true,
+            ),
+            CachedSpaceCredential {
+                jwt: Zeroizing::new("stale-space-jwt".to_string()),
+                key_bytes: Zeroizing::new([0x42; 32]),
+                expires_at: 1_800_000_000,
+            },
+        );
+
+        // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
+        // still invalidate the service auth pool generation and clear space credentials.
+        client.bind_petrel_auth(&auth);
+        assert!(client
+            .service_auth_pool
+            .borrow_mut()
+            .pop_valid(
+                "blue.catbird.chat.sendMessage",
+                "did:web:chat.catbird.blue#atproto_mls",
+                1_700_000_000_000,
+                SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+            )
+            .is_none());
+        assert_eq!(
+            client
+                .service_auth_pool
+                .borrow()
+                .in_flight_for("blue.catbird.chat.sendMessage"),
+            0
+        );
+        assert!(!client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("late-in-flight-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
+        assert!(client.space_credential_cache.borrow().is_empty());
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
     }
 }

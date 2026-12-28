@@ -3,6 +3,8 @@
 //! `mls-ds` fixture.
 #![cfg(target_arch = "wasm32")]
 
+mod common;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -25,14 +27,11 @@ use atproto_spaces::{
     SpaceUri,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use catbird_mls::chat_v2::transcript::{
-    decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
-};
 use catbird_mls::client::{
     chat_wire, DeviceRevocationReport, EnrollmentReceipt, LabyrinthBackupStatus,
     LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
     OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, RegisteredDeviceInfo,
-    UploadedConversationAttachment, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    UploadedConversationAttachment,
 };
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::metadata::{
@@ -43,9 +42,15 @@ use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::MessageRow;
 use catbird_mls::MLSMessagePayload;
 use catbird_mls_web::{SqliteConn, WasmMlsClient};
+use common::client::{
+    account_db_for_device as account_db, device_db_path as db_path_for, did as make_did,
+    enroll_client, open_client_with_db_path,
+};
+use common::fetch::RestoreFetch;
+use common::pds::{derived_p256_key, multikey_did_doc, pds_tid as tid};
+use common::receipt::{receipt_for_with_key, receipt_kid_for};
 use labyrinth::records::EpochPublicDef;
 use labyrinth::recovery_code::RecoveryCode;
-use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -59,11 +64,9 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 let rustDispatch;
 
 export function installWave2Fetch(dispatchFn) {
-  originalFetch = globalThis.fetch;
   rustDispatch = dispatchFn;
   globalThis.fetch = async (input, init) => {
     const req = input instanceof Request ? input : new Request(input, init);
@@ -84,27 +87,13 @@ export function installWave2Fetch(dispatchFn) {
     return resp;
   };
 }
-
-export function restoreWave2Fetch() {
-  if (originalFetch) {
-    globalThis.fetch = originalFetch;
-  }
-}
 "#)]
 extern "C" {
     fn installWave2Fetch(dispatch_fn: &js_sys::Function);
-    fn restoreWave2Fetch();
 }
 
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreWave2Fetch();
-    }
-}
-
-const SEQUENCER: &str = "did:web:ds.catbird.test";
-const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
+const CIPHERSUITE: Ciphersuite = common::CIPHERSUITE;
 
 type SpaceRecordKey = (String, String, String, String);
 
@@ -243,31 +232,12 @@ impl SpaceKeyResolver for FixtureKeys {
 }
 
 fn p256_key(did: &str, purpose: &[u8]) -> P256SecretKey {
-    for attempt in 0u32..128 {
-        let mut h = Sha256::new();
-        h.update(b"catbird-wave2-wasm-fixture\0");
-        h.update(purpose);
-        h.update(did.as_bytes());
-        h.update(attempt.to_be_bytes());
-        if let Ok(secret) = P256SecretKey::from_slice(&h.finalize()) {
-            return secret;
-        }
-    }
-    panic!("fixture P-256 key derivation exhausted");
+    derived_p256_key(b"catbird-wave2-wasm-fixture\0", did, purpose)
 }
 
 fn sequencer_signing_key() -> p256::ecdsa::SigningKey {
     // The Spaces crate and this test use different p256 versions; the scalar bytes are common.
     p256::ecdsa::SigningKey::from_slice(&p256_key(SEQUENCER, b"receipt-1").to_bytes()).unwrap()
-}
-
-fn tid(seq: u64) -> String {
-    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-    let v = (1u64 << 62) | seq;
-    (0..13)
-        .rev()
-        .map(|i| ALPHABET[((v >> (5 * i)) & 31) as usize] as char)
-        .collect()
 }
 
 fn canonical_record(value: &Value) -> Result<StoredRecord, String> {
@@ -292,40 +262,23 @@ fn complete_sync<F: Future>(future: F) -> F::Output {
 }
 
 fn build_did_doc(did: &str, base_endpoint: &str) -> Value {
-    let sign_mb = encode_p256_did_key(&p256_key(did, b"sign").public_key());
-    let kem_mb = encode_p256_did_key(&p256_key(did, b"kem").public_key());
-    let mut methods = vec![
-        json!({
-            "id": format!("{did}#atproto"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": sign_mb.strip_prefix("did:key:").unwrap(),
-        }),
-        json!({
-            "id": format!("{did}#atproto_kem"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": kem_mb.strip_prefix("did:key:").unwrap(),
-        }),
-    ];
+    let mut extra = Vec::new();
     if did == SEQUENCER {
         let receipt_mb = encode_p256_did_key(&p256_key(did, b"receipt-1").public_key());
-        methods.push(json!({
-            "id": format!("{did}#mls-receipt-1"),
+        extra.push(json!({
+            "id": receipt_kid_for(did, 1),
             "controller": did,
             "type": "Multikey",
             "publicKeyMultibase": receipt_mb.strip_prefix("did:key:").unwrap(),
         }));
     }
-    json!({
-        "id": did,
-        "verificationMethod": methods,
-        "service": [{
-            "id": format!("{did}#atproto_pds"),
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": base_endpoint,
-        }],
-    })
+    multikey_did_doc(
+        did,
+        base_endpoint,
+        &p256_key(did, b"sign"),
+        Some(&p256_key(did, b"kem")),
+        extra,
+    )
 }
 
 fn mint_i13_receipt(
@@ -334,70 +287,9 @@ fn mint_i13_receipt(
     entry_id_override: Option<&str>,
     control: bool,
 ) -> Value {
-    let coordinate = if control {
-        body.get("next")
-            .or_else(|| body.get("successor"))
-            .or_else(|| body.get("retired"))
-            .or_else(|| body.get("prior"))
-            .expect("control coordinate")
-    } else {
-        &body["prior"]
-    };
-    let (entry_id, archive_commitment) = if control {
-        let kind = body["$type"]
-            .as_str()
-            .and_then(SignedMutationKind::from_type_id)
-            .expect("SignedMutationKind");
-        let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
-        let projected = project_signed_body(kind, &strict).unwrap();
-        let transcript = SigningTranscript::build_for(kind, &projected).unwrap();
-        let eid = entry_id_override
-            .or_else(|| body["transitionId"].as_str())
-            .or_else(|| body["leaveRequestId"].as_str())
-            .unwrap()
-            .to_owned();
-        (eid, *transcript.request_digest())
-    } else {
-        (
-            body["messageId"].as_str().unwrap().to_owned(),
-            chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-    };
-    let payload = SequencerReceiptPayload {
-        sequencer_did: SEQUENCER.into(),
-        conversation_id: coordinate["conversationId"].as_str().unwrap().into(),
-        group_id: chat_wire::json_bytes(&coordinate["groupId"]).unwrap(),
-        epoch: coordinate["epoch"].as_u64().unwrap(),
-        sender_device_did_url: format!(
-            "{}#{}",
-            body["actorDid"].as_str().unwrap(),
-            body["actorDeviceId"].as_str().unwrap()
-        ),
-        entry_id,
-        archive_commitment,
-        seq,
-        issued_at_ms: js_sys::Date::now() as i64,
-    };
-    let kid = format!("{SEQUENCER}#mls-receipt-1");
-    let signed = sign_sequencer_receipt(&sequencer_signing_key(), &kid, &payload).unwrap();
-    json!({
-        "sequencerDid": payload.sequencer_did,
-        "conversationId": payload.conversation_id,
-        "generation": coordinate["generation"],
-        "groupId": STANDARD.encode(&payload.group_id),
-        "epoch": payload.epoch,
-        "senderDid": body["actorDid"],
-        "senderDeviceId": body["actorDeviceId"],
-        "entryId": payload.entry_id,
-        "archiveCommitment": STANDARD.encode(payload.archive_commitment),
-        "seq": payload.seq,
-        "issuedAtMs": payload.issued_at_ms,
-        "kid": signed.key_id,
-        "signature": STANDARD.encode(signed.signature),
-    })
+    let key = sequencer_signing_key();
+    let kid = receipt_kid_for(SEQUENCER, 1);
+    receipt_for_with_key(body, SEQUENCER, seq, entry_id_override, control, &key, &kid)
 }
 
 fn decode_pct(s: &str) -> String {
@@ -2277,44 +2169,30 @@ fn dispatch_fetch_inner(
 }
 
 fn install_fixture() -> RestoreFetch {
+    let guard = RestoreFetch::capture();
     WORLD.with(|cell| *cell.borrow_mut() = Wave2World::default());
     let cb = Closure::<dyn Fn(String, String, String, Vec<u8>) -> String>::new(dispatch_fetch);
     installWave2Fetch(cb.as_ref().unchecked_ref());
     cb.forget();
-    RestoreFetch
-}
-
-fn make_did(tag: &str) -> String {
-    format!("did:plc:{tag:a<24}")
-}
-
-fn db_path_for(did: &str, device_id: &str) -> String {
-    format!(
-        "catbird-mls/{}-{device_id}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    )
+    guard
 }
 
 async fn open_client(did: &str, device_id: &str) -> WasmMlsClient {
     let db_path = db_path_for(did, device_id);
-    let client = WasmMlsClient::open_with_db_path_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
+    open_client_with_db_path(
+        did,
+        device_id,
+        SEQUENCER,
+        common::DEFAULT_DS_URL,
+        common::DEFAULT_PDS_URL,
+        &format!("session:{did}"),
         &db_path,
     )
     .await
-    .unwrap();
-    client.set_auth_token(Some(format!("session:{did}")));
-    client
 }
 
 async fn enroll(client: &WasmMlsClient) -> EnrollmentReceipt {
-    let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-    let val = client.enroll_device(true, scopes).await.unwrap();
+    let val = enroll_client(client).await;
     serde_wasm_bindgen::from_value(val).unwrap()
 }
 
@@ -2942,12 +2820,6 @@ async fn labyrinth_only_revoke_returns_replacement_code_and_durable_attention() 
     drop(dev2);
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
-}
-
-fn account_db(did: &str, device_id: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    WasmAccountDb::new(Rc::new(
-        SqliteConn::open(&db_path_for(did, device_id), &"ab".repeat(32)).unwrap(),
-    ))
 }
 
 /// Move the last background attempt far into the past, as if its retry delay had run out.
@@ -4672,4 +4544,86 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .as_string()
         .unwrap_or_default()
         .contains("wire_digest_blake3 mismatch"));
+}
+
+#[wasm_bindgen_test]
+fn wave2_serde_json_raw_value_regressions() {
+    use catbird_mls_web::verify_golden_transcript_json;
+
+    // 1. Deeply nested `$serde_json::private::RawValue` payload must be rejected gracefully
+    //    without overflowing the WASM stack (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+    let depth = 512;
+    let mut nested_raw_value = String::with_capacity(depth * 40);
+    for _ in 0..depth {
+        nested_raw_value.push_str(r#"{"$serde_json::private::RawValue":"#);
+    }
+    nested_raw_value.push_str("null");
+    for _ in 0..depth {
+        nested_raw_value.push('}');
+    }
+    assert!(
+        verify_golden_transcript_json(&nested_raw_value).is_err(),
+        "nested $serde_json::private::RawValue payload must fail closed"
+    );
+
+    // 2. `verify_golden_transcript_json` must preserve exact non-alphabetical key order in
+    //    `wire_frames` when computing `wire_digest_blake3` without `serde_json/raw_value`.
+    let wire_frames_raw = concat!(
+        r#"[{"url":"https://ds.example/xrpc/test","status":200,"seq":1,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let wire_digest = blake3::hash(wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let post_state_bytes = serde_json::to_vec(&json!({
+        "conversations": [],
+        "devices": [],
+        "assertions": {},
+    }))
+    .unwrap();
+    let post_state_digest = blake3::hash(&post_state_bytes).to_hex().to_string();
+    let synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"raw-order","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        wire_frames_raw, wire_digest, post_state_digest
+    );
+    let report_js =
+        verify_golden_transcript_json(&synthetic).expect("verify synthetic golden transcript");
+    let report: Value = serde_wasm_bindgen::from_value(report_js).unwrap();
+    assert_eq!(report["index"], 1);
+    assert_eq!(report["wireFrameCount"], 1);
+    assert_eq!(report["wireDigestBlake3"], wire_digest);
+
+    // 3. Duplicate fields inside a `wire_frames` entry (e.g. two `seq` entries) must still be
+    //    rejected by the typed `GoldenWireFrameView` decoder rather than silently deduplicated
+    //    through `serde_json::Value`.
+    let dup_wire_frames_raw = concat!(
+        r#"[{"seq":1,"seq":2,"url":"https://ds.example/xrpc/test","status":200,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let dup_wire_digest = blake3::hash(dup_wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let dup_synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"dup-frame-field","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        dup_wire_frames_raw, dup_wire_digest, post_state_digest
+    );
+    let dup_err = verify_golden_transcript_json(&dup_synthetic)
+        .expect_err("duplicate frame field in wire_frames must fail closed");
+    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    assert!(
+        dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
+        "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
 }

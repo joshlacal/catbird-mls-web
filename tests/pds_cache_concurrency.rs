@@ -492,7 +492,7 @@ async fn single_flight_coalescing_negative_miss_and_ttl_expiry() {
     let _guard = install_world(Rc::clone(&world));
     let (client, _db_path) = open_test_client("sf1").await;
 
-    // 4 concurrent cold verifications for the same DID must coalesce into 1 live PDS sequence.
+    // 4 concurrent fresh verifications for the same DID must coalesce into 1 live PDS sequence.
     let results = futures_util::future::join_all(
         (0..4).map(|_| client.test_verify_peer_device_keys_via_pds(peer)),
     )
@@ -514,13 +514,13 @@ async fn single_flight_coalescing_negative_miss_and_ttl_expiry() {
         "expected exactly 1 DID doc fetch: {counts:?}"
     );
 
-    // Warm pds_device_key hit for dev1 -> 0 extra HTTP calls.
+    // Warm cached pds_device_key hit for dev1 -> 0 extra HTTP calls.
     resetCacheTestCounts();
-    let k1 = client.test_pds_device_key(peer, dev1).await.unwrap();
+    let k1 = client.test_pds_device_key_cached(peer, dev1).await.unwrap();
     assert_eq!(k1, signer1.public());
     assert!(
         fetch_counts().is_empty(),
-        "expected 0 HTTP calls on warm hit"
+        "expected 0 HTTP calls on warm cached hit"
     );
 
     // Negative miss: dev2 is enrolled on PDS while dev1 is cached -> evicts and fetches once.
@@ -531,7 +531,7 @@ async fn single_flight_coalescing_negative_miss_and_ttl_expiry() {
         make_device_record(peer, dev2, &signer2),
         12,
     );
-    let k2 = client.test_pds_device_key(peer, dev2).await.unwrap();
+    let k2 = client.test_pds_device_key_cached(peer, dev2).await.unwrap();
     assert_eq!(k2, signer2.public());
     assert_eq!(
         fetch_counts()
@@ -541,14 +541,139 @@ async fn single_flight_coalescing_negative_miss_and_ttl_expiry() {
         2
     );
 
-    // Advance past 60s PDS_DEVICE_KEY_CACHE_TTL_MS -> triggers live refresh.
+    // Advance past 60s PDS_DEVICE_KEY_CACHE_TTL_MS -> cached read triggers live refresh.
     resetCacheTestCounts();
     advanceCacheTestClock(60_001);
     let pairs = client
-        .test_verify_peer_device_keys_via_pds(peer)
+        .test_verify_peer_device_keys_cached(peer)
         .await
         .unwrap();
     assert_eq!(pairs.len(), 2);
+    assert_eq!(
+        fetch_counts()
+            .get("com.atproto.repo.listRecords")
+            .copied()
+            .unwrap_or(0),
+        2
+    );
+}
+
+#[wasm_bindgen_test]
+async fn revocation_after_cached_read_is_observed_by_fresh_membership_and_recovery_checks() {
+    let world = Rc::new(RefCell::new(MockPdsWorld::default()));
+    let peer1 = test_plc_did("peerrevf1");
+    let peer2 = test_plc_did("peerrevf2");
+    let peer3 = test_plc_did("peerrevf3");
+    let dev_a = "55555555-5555-4555-8555-555555555501";
+    let dev_b = "55555555-5555-4555-8555-555555555502";
+
+    let mut signers = BTreeMap::new();
+    for peer in [&peer1, &peer2, &peer3] {
+        let sa = SignatureKeyPair::new(catbird_mls_web::CIPHERSUITE.signature_algorithm()).unwrap();
+        let sb = SignatureKeyPair::new(catbird_mls_web::CIPHERSUITE.signature_algorithm()).unwrap();
+        {
+            let mut w = world.borrow_mut();
+            w.put_record(
+                peer,
+                "blue.catbird.chat.device",
+                dev_a,
+                make_device_record(peer, dev_a, &sa),
+                10,
+            );
+            w.put_record(
+                peer,
+                "blue.catbird.chat.device",
+                dev_b,
+                make_device_record(peer, dev_b, &sb),
+                11,
+            );
+        }
+        signers.insert(peer.clone(), (sa, sb));
+    }
+
+    let _guard = install_world(Rc::clone(&world));
+    let (client, _db_path) = open_test_client("revfresh1").await;
+
+    // 1. Warm the device-key cache via ordinary cached reads for all three peers.
+    for peer in [&peer1, &peer2, &peer3] {
+        let cached = client
+            .test_verify_peer_device_keys_cached(peer)
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), 2);
+    }
+    resetCacheTestCounts();
+    assert_eq!(
+        client
+            .test_verify_peer_device_keys_cached(&peer1)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        fetch_counts().is_empty(),
+        "expected warm cached read to hit pds_device_key_cache without HTTP"
+    );
+
+    // 2. Revoke dev_b on all three peers' PDSes WITHOUT advancing the clock (still within 60s TTL).
+    for peer in [&peer1, &peer2, &peer3] {
+        let (sa, _) = &signers[peer];
+        let (rev_rkey, rev_rec) =
+            make_revocation_record(peer, dev_a, dev_b, "2026-12-05T00:00:00.000Z", sa, None);
+        world.borrow_mut().put_record(
+            peer,
+            "blue.catbird.chat.deviceRevocation",
+            &rev_rkey,
+            rev_rec,
+            20,
+        );
+    }
+
+    // 3a. Fresh single-peer check (`verify_peer_device_keys_via_pds`) observes revocation immediately.
+    resetCacheTestCounts();
+    let fresh1 = client
+        .test_verify_peer_device_keys_via_pds(&peer1)
+        .await
+        .unwrap();
+    assert_eq!(fresh1.len(), 1);
+    assert_eq!(fresh1[0].0, dev_a);
+    assert_eq!(
+        fetch_counts()
+            .get("com.atproto.repo.listRecords")
+            .copied()
+            .unwrap_or(0),
+        2
+    );
+
+    // 3b. Fresh batch check (`verify_peer_device_keys_batch`, used by create_group / add_group_members /
+    //     join_recovery_welcome / prepare_c33_publication) observes revocation immediately.
+    resetCacheTestCounts();
+    let fresh_batch = client
+        .test_verify_peer_device_keys_batch(vec![peer2.clone()])
+        .await
+        .unwrap();
+    assert_eq!(fresh_batch[&peer2].len(), 1);
+    assert_eq!(fresh_batch[&peer2][0].0, dev_a);
+    assert_eq!(
+        fetch_counts()
+            .get("com.atproto.repo.listRecords")
+            .copied()
+            .unwrap_or(0),
+        2
+    );
+
+    // 3c. Fresh per-device check (`pds_device_key`, used by leaf recovery & control entries)
+    //     rejects the revoked device immediately even though it was previously cached.
+    resetCacheTestCounts();
+    let err = client
+        .test_pds_device_key(&peer3, dev_b)
+        .await
+        .expect_err("revoked device must fail closed on fresh pds_device_key check");
+    assert!(
+        err.contains("not a PDS-authorized device"),
+        "unexpected error: {err}"
+    );
     assert_eq!(
         fetch_counts()
             .get("com.atproto.repo.listRecords")
@@ -723,14 +848,29 @@ async fn bounded_concurrent_peer_batch_matches_sequential_results() {
         assert_eq!(verified[did].len(), 1);
     }
 
-    // Second batch call hits cache -> 0 extra HTTP requests.
+    // Second cached batch call hits cache -> 0 extra HTTP requests.
     resetCacheTestCounts();
-    let verified2 = client
+    let verified_cached = client
+        .test_verify_peer_device_keys_batch_cached(dids.clone())
+        .await
+        .unwrap();
+    assert_eq!(verified, verified_cached);
+    assert!(fetch_counts().is_empty());
+
+    // Second fresh batch call ALWAYS queries PDS live (2 listRecords per peer = 12).
+    resetCacheTestCounts();
+    let verified_fresh = client
         .test_verify_peer_device_keys_batch(dids.clone())
         .await
         .unwrap();
-    assert_eq!(verified, verified2);
-    assert!(fetch_counts().is_empty());
+    assert_eq!(verified, verified_fresh);
+    assert_eq!(
+        fetch_counts()
+            .get("com.atproto.repo.listRecords")
+            .copied()
+            .unwrap_or(0),
+        12
+    );
 
     // Batch with an unenrolled peer fails closed.
     let mut with_missing = dids;

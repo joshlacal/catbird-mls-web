@@ -112,24 +112,91 @@ impl RoomSyncLocks {
     }
 }
 
+type VerifiedDevicePairs = Vec<(String, Vec<u8>)>;
+
+pub(crate) struct InFlightDidVerify {
+    lock: std::sync::Arc<futures_util::lock::Mutex<()>>,
+    persist: bool,
+    force_did_refresh: bool,
+    pairs: Rc<RefCell<Option<VerifiedDevicePairs>>>,
+}
+
+pub(crate) struct DidVerifyLeader {
+    map: Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>,
+    key: String,
+    slot: Rc<InFlightDidVerify>,
+    _guard: futures_util::lock::OwnedMutexGuard<()>,
+}
+
+impl DidVerifyLeader {
+    pub(crate) fn publish_pairs(&self, pairs: &VerifiedDevicePairs) {
+        if !pairs.is_empty() {
+            *self.slot.pairs.borrow_mut() = Some(pairs.clone());
+        }
+    }
+}
+
+impl Drop for DidVerifyLeader {
+    fn drop(&mut self) {
+        let mut map = self.map.borrow_mut();
+        if map
+            .get(&self.key)
+            .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) enum DidVerifyTurn {
+    Leader(DidVerifyLeader),
+    Wait {
+        lock: futures_util::lock::OwnedMutexLockFuture<()>,
+        shared_pairs: Option<Rc<RefCell<Option<VerifiedDevicePairs>>>>,
+    },
+}
+
 /// Per-DID single-flight coalescer for live PDS device-key verification passes.
-/// Drops the `RefCell` borrow before returning the lock future so borrows are never held across `.await`.
+/// Concurrent callers for the same DID share an in-flight live fetch; once that fetch finishes,
+/// its slot is removed on drop so subsequent fresh verifications always query the PDS live.
+/// Drops all `RefCell` borrows before returning any lock future so borrows are never held across `.await`.
 #[derive(Clone, Default)]
-pub(crate) struct DidVerifyLocks(
-    Rc<RefCell<HashMap<String, std::sync::Weak<futures_util::lock::Mutex<()>>>>>,
-);
+pub(crate) struct DidVerifyLocks(Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>);
 
 impl DidVerifyLocks {
-    pub(crate) fn acquire(&self, did: &str) -> futures_util::lock::OwnedMutexLockFuture<()> {
+    pub(crate) fn begin_or_join(
+        &self,
+        did: &str,
+        persist: bool,
+        force_did_refresh: bool,
+    ) -> DidVerifyTurn {
+        let key = did.to_ascii_lowercase();
         let mut dids = self.0.borrow_mut();
-        dids.retain(|_, lock| lock.strong_count() != 0);
-        let slot = dids.entry(did.to_ascii_lowercase()).or_default();
-        let lock = slot.upgrade().unwrap_or_else(|| {
-            let lock = std::sync::Arc::new(futures_util::lock::Mutex::new(()));
-            *slot = std::sync::Arc::downgrade(&lock);
-            lock
+        if let Some(existing) = dids.get(&key).cloned() {
+            let compatible = (!persist || existing.persist)
+                && (!force_did_refresh || existing.force_did_refresh);
+            let shared_pairs = compatible.then(|| Rc::clone(&existing.pairs));
+            let lock = existing.lock.clone().lock_owned();
+            return DidVerifyTurn::Wait { lock, shared_pairs };
+        }
+        let lock = std::sync::Arc::new(futures_util::lock::Mutex::new(()));
+        let guard = lock
+            .clone()
+            .try_lock_owned()
+            .expect("fresh per-DID verify mutex must lock immediately");
+        let slot = Rc::new(InFlightDidVerify {
+            lock,
+            persist,
+            force_did_refresh,
+            pairs: Rc::new(RefCell::new(None)),
         });
-        lock.lock_owned()
+        dids.insert(key.clone(), Rc::clone(&slot));
+        DidVerifyTurn::Leader(DidVerifyLeader {
+            map: Rc::clone(&self.0),
+            key,
+            slot,
+            _guard: guard,
+        })
     }
 }
 
@@ -1686,9 +1753,31 @@ impl WasmMlsClient {
     }
 
     #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_cached(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.verify_peer_device_keys_cached("test-session", did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
     pub async fn test_pds_device_key(&self, did: &str, device: &str) -> Result<Vec<u8>, String> {
         let mut peer_map = std::collections::BTreeMap::new();
         self.pds_device_key("test-session", &mut peer_map, did, device)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_pds_device_key_cached(
+        &self,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut peer_map = std::collections::BTreeMap::new();
+        self.pds_device_key_cached("test-session", &mut peer_map, did, device)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1699,6 +1788,16 @@ impl WasmMlsClient {
         dids: Vec<String>,
     ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
         self.verify_peer_device_keys_batch("test-session", dids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_batch_cached(
+        &self,
+        dids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
+        self.verify_peer_device_keys_batch_cached("test-session", dids)
             .await
             .map_err(|e| e.to_string())
     }

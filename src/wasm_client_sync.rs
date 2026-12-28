@@ -2518,14 +2518,26 @@ impl WasmMlsClient {
         did: &str,
         persist: bool,
     ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
-        let _guard = self.did_verify_locks.acquire(did).await;
-        self.fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
-            session_token,
-            did,
-            persist,
-            false,
-        )
-        .await
+        let leader = loop {
+            match self.did_verify_locks.begin_or_join(did, persist, false) {
+                crate::wasm_client::DidVerifyTurn::Leader(leader) => break leader,
+                crate::wasm_client::DidVerifyTurn::Wait { lock, .. } => {
+                    let _wait = lock.await;
+                }
+            }
+        };
+        let res = self
+            .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+                session_token,
+                did,
+                persist,
+                false,
+            )
+            .await;
+        if let Ok((Some((ref pairs, _)), _)) = res {
+            leader.publish_pairs(pairs);
+        }
+        res
     }
 
     async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
@@ -2892,41 +2904,69 @@ impl WasmMlsClient {
                 }
             }
         }
-        let _guard = self.did_verify_locks.acquire(did).await;
-        if allow_cache {
-            if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
-                if !pairs.is_empty() {
-                    return Ok(pairs);
+        loop {
+            let leader = match self
+                .did_verify_locks
+                .begin_or_join(did, persist, force_did_refresh)
+            {
+                crate::wasm_client::DidVerifyTurn::Leader(leader) => leader,
+                crate::wasm_client::DidVerifyTurn::Wait { lock, shared_pairs } => {
+                    let _wait = lock.await;
+                    if let Some(shared) = shared_pairs {
+                        let maybe_pairs = shared.borrow().clone();
+                        if let Some(pairs) = maybe_pairs {
+                            if !pairs.is_empty() {
+                                return Ok(pairs);
+                            }
+                        }
+                    }
+                    if allow_cache {
+                        if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                            if !pairs.is_empty() {
+                                return Ok(pairs);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if allow_cache {
+                if let Some(pairs) = self.fresh_cached_pds_device_keys(did) {
+                    if !pairs.is_empty() {
+                        leader.publish_pairs(&pairs);
+                        return Ok(pairs);
+                    }
                 }
             }
-        }
-        let (pairs, _) = match self
-            .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
-                session_token,
-                did,
-                persist,
-                force_did_refresh,
-            )
-            .await
-        {
-            Ok((Some(found), _)) => found,
-            Ok((None, _)) => {
-                self.pds_device_key_cache.borrow_mut().remove(did);
+            let (pairs, _) = match self
+                .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds_live(
+                    session_token,
+                    did,
+                    persist,
+                    force_did_refresh,
+                )
+                .await
+            {
+                Ok((Some(found), _)) => found,
+                Ok((None, _)) => {
+                    self.pds_device_key_cache.borrow_mut().remove(did);
+                    return Err(MLSError::insufficient_permissions(format!(
+                        "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+                    )));
+                }
+                Err(err) => {
+                    self.pds_device_key_cache.borrow_mut().remove(did);
+                    return Err(err);
+                }
+            };
+            if pairs.is_empty() {
                 return Err(MLSError::insufficient_permissions(format!(
-                    "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
+                    "I4: all blue.catbird.chat.device records on PDS for `{did}` are revoked"
                 )));
             }
-            Err(err) => {
-                self.pds_device_key_cache.borrow_mut().remove(did);
-                return Err(err);
-            }
-        };
-        if pairs.is_empty() {
-            return Err(MLSError::insufficient_permissions(format!(
-                "I4: all blue.catbird.chat.device records on PDS for `{did}` are revoked"
-            )));
+            leader.publish_pairs(&pairs);
+            return Ok(pairs);
         }
-        Ok(pairs)
     }
 
     async fn fetch_peer_device_keys_via_pds(
@@ -2959,7 +2999,23 @@ impl WasmMlsClient {
             .await
     }
 
+    /// Freshly verify `did`'s current PDS device and revocation records (never reading
+    /// `pds_device_key_cache`, while coalescing concurrently in-flight requests for the same DID).
+    /// Required for authorization-critical paths: conversation creation, membership changes,
+    /// device approval, leaf recovery, and archive MEK attestation.
     pub(crate) async fn verify_peer_device_keys_via_pds(
+        &self,
+        session_token: &str,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, MLSError> {
+        self.fetch_peer_device_keys_via_pds_with_options(session_token, did, true, false, false)
+            .await
+    }
+
+    /// Ordinary cached read of `did`'s PDS-authorized device keys within
+    /// `PDS_DEVICE_KEY_CACHE_TTL_MS`, coalescing concurrent misses per DID.
+    /// Must not be used where fresh revocation checks are required.
+    pub(crate) async fn verify_peer_device_keys_cached(
         &self,
         session_token: &str,
         did: &str,
@@ -2968,6 +3024,8 @@ impl WasmMlsClient {
             .await
     }
 
+    /// Freshly verify a batch of peer DIDs with bounded concurrency (`MAX_CONCURRENT_PEER_VERIFICATIONS`)
+    /// and per-DID in-flight coalescing. Never serves from `pds_device_key_cache`.
     pub(crate) async fn verify_peer_device_keys_batch(
         &self,
         session_token: &str,
@@ -2979,6 +3037,31 @@ impl WasmMlsClient {
             .map(|did| async move {
                 let pairs = self
                     .verify_peer_device_keys_via_pds(session_token, &did)
+                    .await?;
+                Ok::<(String, Vec<(String, Vec<u8>)>), MLSError>((did, pairs))
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some(res) = results.next().await {
+            let (did, pairs) = res?;
+            peer_map.insert(did, pairs);
+        }
+        Ok(peer_map)
+    }
+
+    /// Cached batch read of peer DIDs with bounded concurrency (`MAX_CONCURRENT_PEER_VERIFICATIONS`)
+    /// and per-DID single-flight coalescing for ordinary read paths.
+    #[allow(dead_code)]
+    pub(crate) async fn verify_peer_device_keys_batch_cached(
+        &self,
+        session_token: &str,
+        dids: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>, MLSError> {
+        let unique_dids: BTreeSet<String> = dids.into_iter().collect();
+        let mut peer_map = BTreeMap::new();
+        let mut results = stream::iter(unique_dids)
+            .map(|did| async move {
+                let pairs = self
+                    .verify_peer_device_keys_cached(session_token, &did)
                     .await?;
                 Ok::<(String, Vec<(String, Vec<u8>)>), MLSError>((did, pairs))
             })
@@ -8084,10 +8167,40 @@ impl WasmMlsClient {
         )
     }
 
-    /// The PDS-authorized key of exactly `(did, device)`, reading `did`'s device records once.
+    /// The PDS-authorized key of exactly `(did, device)`, fetching `did`'s current device and
+    /// revocation records live when `did` is not already in `peer_map`.
+    /// Required for membership, control, and leaf-recovery authorization checks.
+    pub(crate) async fn pds_device_key(
+        &self,
+        session_token: &str,
+        peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, MLSError> {
+        let had_in_peer_map = peer_map.contains_key(did);
+        if !had_in_peer_map {
+            let pairs = self
+                .verify_peer_device_keys_via_pds(session_token, did)
+                .await?;
+            peer_map.insert(did.to_owned(), pairs);
+        }
+        if let Some(key) = chat_wire::authorized_device_key(did, device, peer_map) {
+            return Ok(key.to_vec());
+        }
+        if had_in_peer_map {
+            return self
+                .refresh_pds_device_key(session_token, peer_map, did, device)
+                .await;
+        }
+        Err(MLSError::Cryptography(format!(
+            "I4: {did}#{device} is not a PDS-authorized device"
+        )))
+    }
+
+    /// Cached read of `(did, device)`'s PDS-authorized key for ordinary read paths.
     /// Reads `pds_device_key_cache` first when fresh; on a negative miss for `(did, device)` from
     /// a cached entry, evicts `did` and performs one live PDS fetch before failing.
-    pub(crate) async fn pds_device_key(
+    pub(crate) async fn pds_device_key_cached(
         &self,
         session_token: &str,
         peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
@@ -8105,13 +8218,7 @@ impl WasmMlsClient {
             }
             if !served_from_cache {
                 let pairs = self
-                    .fetch_peer_device_keys_via_pds_with_options(
-                        session_token,
-                        did,
-                        true,
-                        true,
-                        false,
-                    )
+                    .verify_peer_device_keys_cached(session_token, did)
                     .await?;
                 peer_map.insert(did.to_owned(), pairs);
             }

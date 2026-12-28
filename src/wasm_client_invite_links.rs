@@ -1409,29 +1409,15 @@ impl WasmMlsClient {
                 MLSError::Cryptography("O8: signedRedemption missing actorDeviceId".into())
             })?;
         let mut peer_map = BTreeMap::new();
-        let req_was_cached = self.fresh_cached_pds_device_keys(req_did).is_some();
         let req_key = self
             .pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
             .await?;
         let (verified_redemption, redemption_digest) =
-            match chat_wire::verify_signed_mutation_body_and_digest(
+            chat_wire::verify_signed_mutation_body_and_digest(
                 signed_redemption,
                 SignedMutationKind::InviteLinkRedemption,
                 &req_key,
-            ) {
-                Ok(v) => v,
-                Err(_) if req_was_cached => {
-                    let refreshed_key = self
-                        .refresh_pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
-                        .await?;
-                    chat_wire::verify_signed_mutation_body_and_digest(
-                        signed_redemption,
-                        SignedMutationKind::InviteLinkRedemption,
-                        &refreshed_key,
-                    )?
-                }
-                Err(e) => return Err(e),
-            };
+            )?;
         let view_digest =
             chat_wire::json_bytes(target_req.get("redemptionDigest").ok_or_else(|| {
                 MLSError::Cryptography("joinRequestView missing redemptionDigest".into())
@@ -1733,7 +1719,7 @@ impl WasmMlsClient {
             .map(|did| async move {
                 let was_cached = self.fresh_cached_pds_device_keys(&did).is_some();
                 let res = self
-                    .verify_peer_device_keys_via_pds(session_token_ref, &did)
+                    .verify_peer_device_keys_cached(session_token_ref, &did)
                     .await;
                 (did, was_cached, res)
             })
@@ -1761,7 +1747,7 @@ impl WasmMlsClient {
             })() {
                 Some((signed_redemption, req_did, req_dev)) if !failed_dids.contains(req_did) => {
                     if let Ok(req_key) = self
-                        .pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
+                        .pds_device_key_cached(&session_token, &mut peer_map, req_did, req_dev)
                         .await
                     {
                         let sig_res = match chat_wire::verify_signed_mutation_body_and_digest(

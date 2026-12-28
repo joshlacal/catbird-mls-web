@@ -1056,8 +1056,10 @@ fn wasm_restore_copies(
         }
         MLSMessagePayload::decode(&message.frame)
             .map_err(|e| MLSError::Cryptography(format!("invalid canonical archive frame: {e}")))?;
-        let plaintext_json =
+        let raw_frame_json =
             String::from_utf8(message.frame).map_err(|e| MLSError::Cryptography(e.to_string()))?;
+        let plaintext_json =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_frame_json).into_owned();
         let row = MessageRow {
             message_id: message.message_id.clone(),
             conversation_id: conversation_id.into(),
@@ -1095,8 +1097,8 @@ fn wasm_restore_copies(
         let evidence = WasmArchiveEvidence {
             message_id: row.message_id.clone(),
             conversation_id: conversation_id.into(),
-            plaintext_json: None,
-            labyrinth_frame_json: row.plaintext_json.clone(),
+            plaintext_json: Some(row.plaintext_json.clone()),
+            labyrinth_frame_json: raw_frame_json,
             frame_nonce_b64: Some(STANDARD.encode(nonce)),
             sequencer_receipt_json: Some(
                 serde_json::to_string(&stored).map_err(|e| MLSError::Internal(e.to_string()))?,
@@ -3520,15 +3522,19 @@ impl WasmMlsClient {
                 let gap_key =
                     chat_wire::undecryptable_evidence_key(conversation_id, &row.message_id);
                 let gap = existing.is_some() && tx.get_labyrinth_state(&gap_key)?.is_some();
+                let mut evidence = evidence.clone();
                 if existing.is_none() || gap {
                     tx.insert_message(row)?;
+                } else if let Some(ref existing_row) = existing {
+                    evidence.plaintext_json = Some(existing_row.plaintext_json.clone());
                 }
                 if gap {
                     tx.delete_labyrinth_state_key(&gap_key)?;
                 }
                 tx.put_labyrinth_state(
                     &format!("native.message:{conversation_id}:{}", row.message_id),
-                    &serde_json::to_vec(evidence).map_err(|e| MLSError::Internal(e.to_string()))?,
+                    &serde_json::to_vec(&evidence)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?,
                     ts,
                 )?;
                 count = count.saturating_add(1);
@@ -3551,11 +3557,13 @@ impl WasmMlsClient {
                 "attachment plaintext must not be empty",
             ));
         }
+        let canonical_mime = crate::security_policy::validate_media_attachment_mime(&mime_type)
+            .map_err(MLSError::invalid_input)?;
         let encrypted = catbird_mls::blob_crypto::encrypt_blob(plaintext)
             .map_err(|e| MLSError::Cryptography(format!("encrypt attachment: {e}")))?;
         let meta = labyrinth::attachment::AttachmentCiphertextMeta::from_ciphertext(
             &encrypted.ciphertext,
-            (!mime_type.is_empty()).then(|| mime_type.clone()),
+            Some(canonical_mime.clone()),
         )
         .map_err(|e| MLSError::invalid_input(format!("attachment metadata: {e}")))?;
         self.pin_wasm_conversation(conversation_id)?;
@@ -3585,7 +3593,7 @@ impl WasmMlsClient {
             iv: encrypted.iv,
             ciphertext_sha256: meta.sha256.to_vec(),
             ciphertext_size: meta.ciphertext_size,
-            mime_type,
+            mime_type: canonical_mime,
         })
     }
 

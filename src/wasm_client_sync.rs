@@ -1200,8 +1200,10 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         };
         let app_bytes = app_msg.into_bytes();
         let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
-        let (_display_body, json_str, verified_commitment_opt, original_sender_attestation) =
+        let (_display_body, raw_json_str, verified_commitment_opt, original_sender_attestation) =
             extract_plaintext_body_and_verify_aad(&app_bytes, &aad_bytes)?;
+        let json_str =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_json_str).into_owned();
         let verified_commitment = verified_commitment_opt.ok_or_else(|| {
             MLSError::Cryptography(
                 "I13: applicationEntry missing verified AAD archiveCommitment".into(),

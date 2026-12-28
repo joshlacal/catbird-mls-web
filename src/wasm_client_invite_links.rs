@@ -2053,7 +2053,7 @@ mod tests {
     use crate::wasm_client_sync::invite_sync_entry_steps;
     use catbird_mls::storage::driver_wasm::WasmAccountDb;
     use openmls_basic_credential::SignatureKeyPair;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -2169,8 +2169,9 @@ export function restoreInviteFetchMock() {
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(
+                crate::wasm_client::ServiceAuthTokenPool::default(),
+            )),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             local_state_was_reset: false,

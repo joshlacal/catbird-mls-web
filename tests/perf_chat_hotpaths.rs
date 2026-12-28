@@ -690,6 +690,16 @@ fn seed_one_group(
                 &coordinates.to_string(),
                 0,
             )?;
+            tx.put_account_meta(&format!("conversation_kind:{cid}"), "group", 0)?;
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &json!({
+                    alice_did: { "status": "active", "role": "admin" },
+                    bob_did: { "status": "active", "role": "member" },
+                })
+                .to_string(),
+                0,
+            )?;
             tx.put_account_meta(
                 &format!("metadata_snapshot_json:{cid}"),
                 &initial_snapshot.to_string(),

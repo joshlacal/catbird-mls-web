@@ -3943,16 +3943,37 @@ impl WasmMlsClient {
     pub(crate) async fn fulfill_pending_group_leaves_impl(&self) -> Result<u32, MLSError> {
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-        let convos = self
-            .require_db_mls()?
-            .backend()
-            .list_conversations(None, 200)?;
-        let mut open_cids = Vec::with_capacity(convos.len());
-        for convo in convos {
-            if !self.is_conversation_closed(&convo.conversation_id)? {
-                open_cids.push(convo.conversation_id);
+        let open_cids = {
+            let backend = self.require_db_mls()?.backend();
+            let convos = backend.list_conversations(None, 200)?;
+            let mut eligible = Vec::with_capacity(convos.len());
+            for convo in convos {
+                let Ok(convo_uuid) = uuid_v4(&convo.conversation_id, "conversationId") else {
+                    continue;
+                };
+                let canonical_cid = convo_uuid.hyphenated().to_string();
+                if self.is_conversation_closed(&canonical_cid)? {
+                    continue;
+                }
+                let local_kind = backend.get_account_meta(
+                    &crate::security_policy::conversation_kind_key(&canonical_cid),
+                )?;
+                if local_kind.as_deref() != Some("group") {
+                    continue;
+                }
+                let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {
+                    continue;
+                };
+                if local_coords["lifecycle"].as_str() != Some("active") {
+                    continue;
+                }
+                if stored_roster(backend, &canonical_cid)?.is_none() {
+                    continue;
+                }
+                eligible.push(canonical_cid);
             }
-        }
+            eligible
+        };
         const GET_STATE_NSID: &str = "blue.catbird.chat.getConversationState";
         let total_rooms = open_cids.len();
         if total_rooms > 1 {

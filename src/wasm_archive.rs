@@ -3803,6 +3803,15 @@ impl WasmMlsClient {
                 admitted_this_device: false,
             });
         }
+        for dev in &out {
+            let only_unconfirmed_here = dev.predates_this_device || dev.admitted_this_device;
+            if (dev.unrecognized && !only_unconfirmed_here)
+                || dev.status == "pds_only"
+                || dev.status == "pending_approval"
+            {
+                self.notify_unrecognized_own_device(&dev.device_id, &dev.status);
+            }
+        }
         Ok(out)
     }
 
@@ -5563,6 +5572,8 @@ impl WasmMlsClient {
             warming_send_auth: Rc::clone(&self.warming_send_auth),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
+            platform_change_observer: Rc::clone(&self.platform_change_observer),
+            reported_unrecognized_own_devices: Rc::clone(&self.reported_unrecognized_own_devices),
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
         }

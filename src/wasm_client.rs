@@ -1303,6 +1303,28 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = promoteMember)]
+    pub async fn promote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.promote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = demoteMember)]
+    pub async fn demote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.demote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     #[wasm_bindgen(js_name = updateGroupMetadata)]
     pub async fn update_group_metadata(
         &self,

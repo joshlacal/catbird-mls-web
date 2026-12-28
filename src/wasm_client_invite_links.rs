@@ -2224,6 +2224,7 @@ export function restoreInviteFetchMock() {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: Default::default(),
+            did_verify_locks: crate::wasm_client::DidVerifyLocks::default(),
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),

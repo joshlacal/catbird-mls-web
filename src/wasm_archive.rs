@@ -1429,8 +1429,10 @@ impl WasmMlsClient {
         let custodian_did = match recovery_custodian_did {
             Some(did) => did,
             None => {
+                // One-time custodian pin (`CB-48`) must verify the account's live PDS
+                // declaration rather than a cached mismatch or pre-migration entry.
                 let proven = self
-                    .resolve_peer_home_ds_did(&session_token, &self.account_did)
+                    .resolve_peer_home_ds_did_with_options(&session_token, &self.account_did, true)
                     .await?
                     .ok_or_else(|| {
                         MLSError::InvalidState(

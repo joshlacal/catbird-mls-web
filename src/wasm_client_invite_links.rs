@@ -554,7 +554,7 @@ impl WasmMlsClient {
         &self,
     ) -> Result<
         (
-            String,
+            zeroize::Zeroizing<String>,
             String,
             openmls_basic_credential::SignatureKeyPair,
             i64,
@@ -2158,7 +2158,7 @@ export function restoreInviteFetchMock() {
             home_ds_did: "did:web:chat.catbird.blue".to_owned(),
             home_ds_endpoint: home_ds_endpoint.to_owned(),
             pds_endpoint: "https://pds.catbird.test".to_owned(),
-            auth_token: RefCell::new(Some("session-token".to_owned())),
+            auth_token: RefCell::new(Some(zeroize::Zeroizing::new("session-token".to_owned()))),
             petrel_auth: RefCell::new(None),
             http: reqwest::Client::new(),
             db: Some(db),

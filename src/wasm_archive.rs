@@ -15,7 +15,7 @@ use base64::{
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider as _};
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -178,7 +178,7 @@ impl StateVault for WasmArchiveVault {
 pub(crate) struct WebArchiveGateway {
     pub(crate) client: WasmMlsClient,
     pub(crate) db: WasmAccountDb<Rc<SqliteConn>>,
-    pub(crate) session_token: String,
+    pub(crate) session_token: Zeroizing<String>,
     pub(crate) device_id: String,
     pub(crate) signer: Arc<WebArchiveSigner>,
     pub(crate) verified_inventories: RefCell<BTreeMap<String, VerifiedArchiveInventory>>,
@@ -629,7 +629,7 @@ impl PublicRepoBackend for WebArchiveGateway {
 struct WasmLocalConversationAuthority {
     client: WasmMlsClient,
     db: WasmAccountDb<Rc<SqliteConn>>,
-    session_token: String,
+    session_token: Zeroizing<String>,
     tombstoned_pds_dids: std::sync::Mutex<BTreeSet<String>>,
     preverified_deleted_dids: BTreeMap<String, u64>,
 }
@@ -2080,7 +2080,7 @@ impl WasmMlsClient {
     ) -> Result<OtcInitiatedSession, MLSError> {
         let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
             .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
-        let code_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
+        let code_digest = Zeroizing::new(Sha256::digest(parsed.as_str().as_bytes()).into());
         let now_u64 = now_ms().max(0) as u64;
         let (initiator, session_id_hex, expires_at_ms, ek_len) = self
             .wasm_archive_deps()?
@@ -2237,7 +2237,7 @@ impl WasmMlsClient {
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            match pending.finished_reply_digest {
+            match pending.finished_reply_digest.as_ref() {
                 Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
                     *guard = None;
                     return Err(MLSError::InvalidState(
@@ -2245,7 +2245,7 @@ impl WasmMlsClient {
                             .into(),
                     ));
                 }
-                _ => pending.finished_reply_digest = Some(reply_digest),
+                _ => pending.finished_reply_digest = Some(Zeroizing::new(reply_digest)),
             }
             pending.initiator.clone()
         };
@@ -4369,13 +4369,13 @@ impl WasmMlsClient {
     }
 
     /// Publish the PDS record that makes peers stop trusting `target_device_id`. A record that
-    /// already exists counts only if it is a valid revocation signed by one of `own_devices`.
+    /// already exists counts only if it is a valid revocation signed by one of `verified_pds_keys`.
     async fn publish_pds_device_revocation(
         &self,
         session_token: &str,
         own_device_id: &str,
         target_device_id: &str,
-        own_devices: &Value,
+        verified_pds_keys: &BTreeMap<String, Vec<u8>>,
         signer: &SignatureKeyPair,
     ) -> Result<(), MLSError> {
         let body = chat_wire::build_pds_device_revocation_create_record_body_at(
@@ -4404,23 +4404,11 @@ impl WasmMlsClient {
             if get_status == 200 {
                 let existing: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| MLSError::Internal(e.to_string()))?;
-                let mut enrolled: BTreeMap<String, Vec<u8>> =
-                    Self::extract_own_device_views(own_devices)
-                        .into_iter()
-                        .filter_map(|device| {
-                            Some((
-                                device["deviceId"].as_str()?.to_owned(),
-                                Self::decode_device_pubkey_field(&device["signaturePublicKey"]),
-                            ))
-                        })
-                        .filter(|(_, key)| key.len() == 32)
-                        .collect();
-                enrolled.insert(own_device_id.to_owned(), signer.public().to_vec());
                 return chat_wire::verify_pds_device_revocation_record(
                     &self.account_did,
                     target_device_id,
                     &existing["value"],
-                    &enrolled,
+                    verified_pds_keys,
                 )
                 .map(|_| ());
             }
@@ -4434,6 +4422,11 @@ impl WasmMlsClient {
         &self,
         target_device_id: &str,
     ) -> Result<DeviceRevocationReport, MLSError> {
+        if self.is_device_pending_approval_impl()? {
+            return Err(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            });
+        }
         let target_trimmed = target_device_id.trim();
         if target_trimmed.is_empty() {
             return Err(MLSError::invalid_input(
@@ -4456,10 +4449,13 @@ impl WasmMlsClient {
                 &actor_signer,
             )
             .await?;
+        let verified_pds_keys = self
+            .fetch_verified_own_pds_device_keys(&session_token)
+            .await?;
         // Held to the end: a background flush must not finish this removal and swallow the
         // replacement code that belongs in the report.
         let _recovery = self.recovery_changes.lock().await;
-        let (target_auth_gen, target_pubkey, already_revoked) =
+        let (target_auth_gen, candidate_pubkey, already_revoked) =
             match Self::extract_own_device_views(&own_devices)
                 .into_iter()
                 .find(|d| d["deviceId"].as_str() == Some(target_trimmed))
@@ -4473,28 +4469,43 @@ impl WasmMlsClient {
                 None => self
                     .unfinished_device_removals()?
                     .get(target_trimmed)
-                    .and_then(|key| hex::decode(key).ok())
-                    .map(|key| (1, key, true))
+                    .map(|key| {
+                        hex::decode(key)
+                            .map(|decoded| (1, decoded, true))
+                            .map_err(|_| {
+                                MLSError::Cryptography(format!(
+                                    "target device {target_trimmed} has malformed unfinished removal key"
+                                ))
+                            })
+                    })
+                    .transpose()?
                     .ok_or_else(|| {
                         MLSError::invalid_input("target_device_id not found in getOwnDevices")
                     })?,
             };
-        let target_pubkey_opt = <[u8; 32]>::try_from(target_pubkey.as_slice()).ok();
-        let (prior_needs_attention, recovery_generation) = if target_pubkey_opt.is_some() {
-            // No server or live-group mutation may start until v3 removal can reach the
-            // independently proven home service and the replacement-code reminder is durable.
-            self.ensure_recovery_share_home_service_pin().await?;
-            self.begin_recovery_generation()?
-        } else {
-            let raw = self
-                .require_db_mls()?
-                .backend()
-                .get_labyrinth_state("status_json")?
-                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-            let status: LabyrinthBackupStatus =
-                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            (status.recovery_needs_attention, status.recovery_generation)
-        };
+        let target_pubkey: [u8; 32] = verified_pds_keys
+            .get(target_trimmed)
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!(
+                    "target device {target_trimmed} missing verified PDS blue.catbird.chat.device record"
+                ))
+            })
+            .and_then(|key| {
+                <[u8; 32]>::try_from(key.as_slice()).map_err(|_| {
+                    MLSError::Cryptography(format!(
+                        "target device {target_trimmed} has malformed PDS signaturePublicKey"
+                    ))
+                })
+            })?;
+        if candidate_pubkey.as_slice() != target_pubkey.as_slice() {
+            return Err(MLSError::Cryptography(format!(
+                "target device {target_trimmed} signaturePublicKey missing or mismatched with verified PDS record"
+            )));
+        }
+        // No server or live-group mutation may start until v3 removal can reach the
+        // independently proven home service and the replacement-code reminder is durable.
+        self.ensure_recovery_share_home_service_pin().await?;
+        let (prior_needs_attention, recovery_generation) = self.begin_recovery_generation()?;
 
         if !already_revoked {
             let revoke_body = json!({
@@ -4522,11 +4533,9 @@ impl WasmMlsClient {
         }
         let ds_revoked = true;
         // Saved before anything else can fail, so the background upkeep can finish it.
-        if let Some(key) = target_pubkey_opt {
-            self.update_unfinished_device_removals(|removals| {
-                removals.insert(target_trimmed.to_owned(), hex::encode(key));
-            })?;
-        }
+        self.update_unfinished_device_removals(|removals| {
+            removals.insert(target_trimmed.to_owned(), hex::encode(target_pubkey));
+        })?;
         let groups_updated = self
             .remove_specific_device_from_active_groups_impl(target_trimmed)
             .await
@@ -4539,7 +4548,7 @@ impl WasmMlsClient {
                 &session_token,
                 &own_device_id,
                 target_trimmed,
-                &own_devices,
+                &verified_pds_keys,
                 &actor_signer,
             )
             .await
@@ -4557,62 +4566,60 @@ impl WasmMlsClient {
         let mut rekeyed_passkey_ids = Vec::new();
         let mut collected_exclusions = Vec::new();
 
-        if let Some(chat_pubkey) = target_pubkey_opt {
-            let reports = async {
-                let mut session = self
-                    .wasm_archive_deps()?
-                    .enable()
-                    .await
-                    .map_err(wasm_archive_error)?;
-                self.record_epoch_before_removal(&session).await;
-                let reports = session
-                    .revoke_chat_device(chat_pubkey)
-                    .await
-                    .map_err(wasm_archive_error)?;
-                if let Err(error) = self
-                    .save_wasm_archive_status(
-                        &session,
-                        reports
-                            .iter()
-                            .any(|report| report.rekeyed_recovery_code.is_some()),
-                        false,
-                    )
-                    .await
-                {
-                    tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
+        let reports = async {
+            let mut session = self
+                .wasm_archive_deps()?
+                .enable()
+                .await
+                .map_err(wasm_archive_error)?;
+            self.record_epoch_before_removal(&session).await;
+            let reports = session
+                .revoke_chat_device(target_pubkey)
+                .await
+                .map_err(wasm_archive_error)?;
+            if let Err(error) = self
+                .save_wasm_archive_status(
+                    &session,
+                    reports
+                        .iter()
+                        .any(|report| report.rekeyed_recovery_code.is_some()),
+                    false,
+                )
+                .await
+            {
+                tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
+            }
+            Ok::<_, MLSError>(reports)
+        }
+        .await
+        // Start the retry schedule for the background upkeep.
+        .inspect_err(|_| self.record_archive_upkeep(false))?;
+        if let Err(error) = self.update_unfinished_device_removals(|removals| {
+            removals.remove(target_trimmed);
+        }) {
+            tracing::warn!(%error, "finished device removal stays queued for a harmless recheck");
+        }
+        for report in reports {
+            labyrinth_rotated = true;
+            new_epoch_seq = Some(report.new_epoch);
+            if report.rekeyed_recovery_code.is_some() {
+                rekeyed_recovery_code = report.rekeyed_recovery_code;
+            }
+            rekeyed_passkey_ids.extend(
+                report
+                    .rekeyed_passkeys
+                    .into_iter()
+                    .map(|credential_id| credential_id.to_vec()),
+            );
+            collected_exclusions.extend(report.exclusions.into_iter().map(|excluded| {
+                LabyrinthRotationExclusion {
+                    device_key_hex: excluded.device_key.map(hex::encode),
+                    reason: excluded.reason,
+                    recovery_method: excluded
+                        .recovery_method
+                        .map(|method| method.as_str().to_owned()),
                 }
-                Ok::<_, MLSError>(reports)
-            }
-            .await
-            // Start the retry schedule for the background upkeep.
-            .inspect_err(|_| self.record_archive_upkeep(false))?;
-            if let Err(error) = self.update_unfinished_device_removals(|removals| {
-                removals.remove(target_trimmed);
-            }) {
-                tracing::warn!(%error, "finished device removal stays queued for a harmless recheck");
-            }
-            for report in reports {
-                labyrinth_rotated = true;
-                new_epoch_seq = Some(report.new_epoch);
-                if report.rekeyed_recovery_code.is_some() {
-                    rekeyed_recovery_code = report.rekeyed_recovery_code;
-                }
-                rekeyed_passkey_ids.extend(
-                    report
-                        .rekeyed_passkeys
-                        .into_iter()
-                        .map(|credential_id| credential_id.to_vec()),
-                );
-                collected_exclusions.extend(report.exclusions.into_iter().map(|excluded| {
-                    LabyrinthRotationExclusion {
-                        device_key_hex: excluded.device_key.map(hex::encode),
-                        reason: excluded.reason,
-                        recovery_method: excluded
-                            .recovery_method
-                            .map(|method| method.as_str().to_owned()),
-                    }
-                }));
-            }
+            }));
         }
 
         let status_update = self.persist_revocation_status(RevocationStatusUpdate {
@@ -4644,6 +4651,11 @@ impl WasmMlsClient {
         &self,
         target_device_id: &str,
     ) -> Result<LabyrinthRevocationOutcome, MLSError> {
+        if self.is_device_pending_approval_impl()? {
+            return Err(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            });
+        }
         let target = hex::decode(target_device_id.trim())
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
@@ -5499,20 +5511,6 @@ impl WasmMlsClient {
         };
 
         #[derive(serde::Deserialize)]
-        struct SingleApplyWritesBody {
-            #[serde(default)]
-            writes: Vec<Box<RawValue>>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct BatchApplyWritesBody<'a> {
-            space: &'a str,
-            repo: &'a str,
-            validate: bool,
-            writes: Vec<&'a RawValue>,
-        }
-
-        #[derive(serde::Deserialize)]
         struct ApplyWriteRkey {
             #[serde(default)]
             rkey: Option<String>,
@@ -5522,7 +5520,7 @@ impl WasmMlsClient {
             &str,
             &QueuedLabyrinthArchivePayload,
             Vec<u8>,
-            Box<RawValue>,
+            std::ops::Range<usize>,
         )> = Vec::with_capacity(items.len());
         let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
@@ -5542,14 +5540,19 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let parsed_body: SingleApplyWritesBody = serde_json::from_slice(&body)
-                .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
-            let write_item = parsed_body
-                .writes
-                .into_iter()
-                .next()
-                .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
-            prepared_writes.push((item_id.as_str(), payload, body, write_item));
+            let write_range = {
+                let body_str = std::str::from_utf8(&body)
+                    .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let writes_raw =
+                    crate::security_policy::extract_top_level_json_field_raw(body_str, "writes")
+                        .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let write_item_raw =
+                    crate::security_policy::extract_first_json_array_element_raw(writes_raw)
+                        .map_err(|_| MLSError::Internal("applyWrites missing write item".into()))?;
+                let start = write_item_raw.as_ptr() as usize - body_str.as_ptr() as usize;
+                start..start + write_item_raw.len()
+            };
+            prepared_writes.push((item_id.as_str(), payload, body, write_range));
         }
         if !covered_item_ids.is_empty() {
             db.write_tx(|tx| {
@@ -5564,15 +5567,27 @@ impl WasmMlsClient {
         let mut flushed = 0u32;
         for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
             if chunk.len() > 1 {
-                let combined_writes: Vec<&RawValue> =
-                    chunk.iter().map(|(_, _, _, w)| w.as_ref()).collect();
-                let combined_body = serde_json::to_vec(&BatchApplyWritesBody {
-                    space,
-                    repo: &self.account_did,
-                    validate: false,
-                    writes: combined_writes,
-                })
-                .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let space_json = serde_json::to_string(space)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let repo_json = serde_json::to_string(&self.account_did)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let total_writes_bytes: usize =
+                    chunk.iter().map(|(_, _, _, range)| range.len() + 1).sum();
+                let mut combined_body = Vec::with_capacity(
+                    space_json.len() + repo_json.len() + total_writes_bytes + 48,
+                );
+                combined_body.extend_from_slice(b"{\"space\":");
+                combined_body.extend_from_slice(space_json.as_bytes());
+                combined_body.extend_from_slice(b",\"repo\":");
+                combined_body.extend_from_slice(repo_json.as_bytes());
+                combined_body.extend_from_slice(b",\"validate\":false,\"writes\":[");
+                for (idx, (_, _, single_body, range)) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        combined_body.push(b',');
+                    }
+                    combined_body.extend_from_slice(&single_body[range.clone()]);
+                }
+                combined_body.extend_from_slice(b"]}");
                 let (status, _) = self
                     .pds_post_json(session_token, APPLY_WRITES, combined_body)
                     .await?;
@@ -5592,7 +5607,7 @@ impl WasmMlsClient {
             // authenticated Space `getRecord` read-back verifying commitment & MEK payload match.
             let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
             let mut chunk_err = None;
-            for (item_id, payload, single_body, write_item) in chunk {
+            for (item_id, payload, single_body, write_range) in chunk {
                 let (status, response) = self
                     .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
                     .await?;
@@ -5602,13 +5617,14 @@ impl WasmMlsClient {
                     continue;
                 }
                 if crate::security_policy::is_record_already_exists_response(status, &response) {
-                    let rkey = serde_json::from_str::<ApplyWriteRkey>(write_item.get())
-                        .ok()
-                        .and_then(|w| w.rkey)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            MLSError::Internal("applyWrites write item missing rkey".into())
-                        })?;
+                    let rkey =
+                        serde_json::from_slice::<ApplyWriteRkey>(&single_body[write_range.clone()])
+                            .ok()
+                            .and_then(|w| w.rkey)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MLSError::Internal("applyWrites write item missing rkey".into())
+                            })?;
                     match self
                         .verify_existing_space_batch_record(
                             gateway, space, &rkey, payload, &mek, signer,

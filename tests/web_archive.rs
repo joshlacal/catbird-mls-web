@@ -6,24 +6,25 @@
 //! `applyWrites`. The queued row is Alice's own send with a real frame nonce, `I13` receipt and
 //! original sender attestation, stored as `finish_application_send` stores it.
 #![cfg(target_arch = "wasm32")]
+mod common;
+
 use atproto_spaces::{
     kem::{encode_p256_did_key, P256SecretKey},
     lthash::compute_dagcbor_cid,
     tokens::SpaceSigningKey,
 };
-use std::rc::Rc;
-
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use catbird_mls::client::{
-    chat_wire, QueuedLabyrinthArchivePayload, REQUIRED_LABYRINTH_OAUTH_SCOPES,
-};
+use catbird_mls::client::{chat_wire, QueuedLabyrinthArchivePayload};
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
 };
-use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
+use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
 use catbird_mls::storage::{GroupMetadataRow, LabyrinthQueueRow};
-use catbird_mls_web::{SqliteConn, WasmMlsClient};
+use common::client::{account_db, device_signer, did, enroll_client, open_client as open};
+use common::fetch::RestoreFetch;
+use common::pds::{derived_p256_key, multikey_did_doc};
+use common::receipt::sequencer_key as common_sequencer_key;
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::{Batch, EpochPublicDef, MailboxKeysRecord, MekDistribution};
 use labyrinth_protocol::receipt::{
@@ -32,31 +33,18 @@ use labyrinth_protocol::receipt::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 let fx;
 export function installArchiveFixture() {
-  originalFetch = globalThis.fetch;
   fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
+  const { jsonReply, carReply } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
-    const reply = (body, status = 200) => {
-      const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
-    const replyBytes = (base64, status = 200) => {
-      const raw = atob(base64);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const r = new Response(bytes, {status, headers: {'content-type': 'application/vnd.ipld.car'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
+    const reply = (body, status = 200) => jsonReply(request.url, body, status);
+    const replyBytes = (base64, status = 200) => carReply(request.url, base64, status);
     const url = new URL(request.url);
     if (url.hostname === 'plc.directory') {
       const did = decodeURIComponent(url.pathname.slice(1));
@@ -160,7 +148,6 @@ export function failBatchApplyWritesAlreadyExists(singleIndex) {
   fx.singleBatchAttempt = 0;
 }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
-export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
 extern "C" {
     fn installArchiveFixture();
@@ -174,58 +161,23 @@ extern "C" {
     fn spaceWrites() -> String;
     fn failBatchApplyWritesAlreadyExists(single_index: i32);
     fn callCount(nsid: &str) -> u32;
-    fn restoreFetch();
-}
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreFetch();
-    }
 }
 
-const SEQUENCER: &str = "did:web:ds.catbird.test";
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
 const TEXT: &str = r#"{"text":"archived from the web"}"#;
 
-fn did(name: &str) -> String {
-    format!("did:plc:{name:a<24}")
-}
 fn p256_key(did: &str, purpose: &[u8]) -> P256SecretKey {
-    for attempt in 0u32..128 {
-        let mut hash = Sha256::new();
-        hash.update(b"catbird-web-archive-fixture\0");
-        hash.update(purpose);
-        hash.update(did.as_bytes());
-        hash.update(attempt.to_be_bytes());
-        if let Ok(secret) = P256SecretKey::from_slice(&hash.finalize()) {
-            return secret;
-        }
-    }
-    panic!("fixture P-256 key derivation exhausted");
+    derived_p256_key(b"catbird-web-archive-fixture\0", did, purpose)
 }
 
 fn publish_did_document(did: &str) {
-    let sign_multibase = encode_p256_did_key(&p256_key(did, b"sign").public_key());
-    let kem_multibase = encode_p256_did_key(&p256_key(did, b"kem").public_key());
-    let mut methods = vec![
-        json!({
-            "id": format!("{did}#atproto"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": sign_multibase.strip_prefix("did:key:").unwrap(),
-        }),
-        json!({
-            "id": format!("{did}#atproto_kem"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": kem_multibase.strip_prefix("did:key:").unwrap(),
-        }),
-    ];
+    let mut extra = Vec::new();
     if did == SEQUENCER {
         let receipt =
             encode_p256_did_key(&P256SecretKey::from_slice(&[19; 32]).unwrap().public_key());
-        methods.push(json!({
+        extra.push(json!({
             "id": format!("{did}#mls-receipt-1"),
             "controller": did,
             "type": "Multikey",
@@ -233,19 +185,17 @@ fn publish_did_document(did: &str) {
         }));
     }
     let service_endpoint = if did == SEQUENCER {
-        "https://ds.catbird.test"
+        common::DEFAULT_DS_URL
     } else {
-        "https://pds.catbird.test"
+        common::DEFAULT_PDS_URL
     };
-    let doc = json!({
-        "id": did,
-        "verificationMethod": methods,
-        "service": [{
-            "id": format!("{did}#atproto_pds"),
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": service_endpoint,
-        }],
-    });
+    let doc = multikey_did_doc(
+        did,
+        service_endpoint,
+        &p256_key(did, b"sign"),
+        Some(&p256_key(did, b"kem")),
+        extra,
+    );
     publishDidDoc(did, &serde_json::to_string(&doc).unwrap());
 }
 
@@ -267,32 +217,9 @@ fn publish_record_proof(did: &str, collection: &str, rkey: &str, value: &Value) 
 }
 
 fn install() -> RestoreFetch {
+    let guard = RestoreFetch::capture();
     installArchiveFixture();
-    RestoreFetch
-}
-
-async fn open(did: &str, device_id: &str) -> WasmMlsClient {
-    let client = WasmMlsClient::open_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
-    )
-    .await
-    .unwrap();
-    client.set_auth_token(Some("session".into()));
-    client
-}
-
-/// The account database a closed client left behind.
-fn account_db(did: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    let path = format!(
-        "catbird-mls/{}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    );
-    WasmAccountDb::new(Rc::new(SqliteConn::open(&path, &"ab".repeat(32)).unwrap()))
+    guard
 }
 
 /// Enroll both chat devices (their PDS device records land in the fixture) and return their
@@ -302,8 +229,7 @@ async fn enroll(alice: &str, bob: &str) -> (SignatureKeyPair, SignatureKeyPair) 
     for (did, device_id) in [(alice, ALICE_DEVICE), (bob, BOB_DEVICE)] {
         publish_did_document(did);
         let client = open(did, device_id).await;
-        let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-        client.enroll_device(true, scopes).await.unwrap();
+        enroll_client(&client).await;
         for (collection, rkey) in [
             ("blue.catbird.chat.device", device_id),
             ("blue.catbird.chat.declaration", "self"),
@@ -313,14 +239,10 @@ async fn enroll(alice: &str, bob: &str) -> (SignatureKeyPair, SignatureKeyPair) 
             publish_record_proof(did, collection, rkey, &value);
         }
     }
-    let signer = |did: &str| {
-        let raw = account_db(did)
-            .backend()
-            .get_labyrinth_state("device_signer_json")
-            .unwrap();
-        serde_json::from_slice::<SignatureKeyPair>(&raw.expect("enrolled signer")).unwrap()
-    };
-    (signer(alice), signer(bob))
+    (
+        device_signer(&account_db(alice)),
+        device_signer(&account_db(bob)),
+    )
 }
 
 /// The account's MLS device key as its Labyrinth transport key ([CB-3]).
@@ -357,7 +279,7 @@ fn publish_epoch(
 }
 
 fn sequencer_key() -> p256::ecdsa::SigningKey {
-    p256::ecdsa::SigningKey::from_slice(&[19; 32]).unwrap()
+    common_sequencer_key(1)
 }
 
 /// Queue Alice's own sequenced send at seq 2 in her account database.
@@ -590,6 +512,121 @@ async fn flush_observes_all_queued_opt_outs_before_selecting_rows() {
                 conversation_id: cid.into(),
                 group_id_hex: control.group_id_hex.clone(),
                 seq: 1,
+                payload_bytes: serde_json::to_vec(&control).unwrap(),
+                created_at_ms: normal.created_at_ms + 1,
+            })
+        })
+        .unwrap();
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    drop(client);
+    assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
+}
+
+/// Even without a `stored_roster`, a queued `historyBackupChange: false` opt-out control frame
+/// must still tighten the conversation's archive policy during flush so later messages remain
+/// unarchived (`observe_frame_tighten_only` parity with core).
+#[wasm_bindgen_test]
+async fn flush_respects_queued_opt_out_without_stored_roster() {
+    let _fetch = install();
+    let (alice, bob) = (did("archivenorosteralice"), did("archivenorosterbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0018";
+    let message_id = "00000000-0000-4000-8000-0000000d0018";
+    let control_id = "00000000-0000-4000-8000-0000000d0019";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 1, true, true);
+    publish_epoch(&bob, &bob_signer, 2, false, true);
+    let normal = queue_own_send(&alice, &bob, &alice_signer, cid, message_id);
+    let frame = json!({
+        "version": 1, "messageType": "system", "text": "History backup turned off",
+        "historyBackupChange": false, "backupPolicy": 1, "noBackup": true,
+    })
+    .to_string();
+    let control = queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        control_id,
+        1,
+        &frame,
+        frame.clone(),
+    );
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: control_id.into(),
+                conversation_id: cid.into(),
+                group_id_hex: control.group_id_hex.clone(),
+                seq: 1,
+                payload_bytes: serde_json::to_vec(&control).unwrap(),
+                created_at_ms: normal.created_at_ms + 1,
+            })
+        })
+        .unwrap();
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    drop(client);
+    assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
+    let flips_raw = account_db(&alice)
+        .backend()
+        .get_account_meta(&format!("archive.policy.flips:{cid}"))
+        .unwrap()
+        .expect("queued opt-out must record archive.policy.flips even without stored_roster");
+    let flips: Value = serde_json::from_str(&flips_raw).unwrap();
+    assert_eq!(
+        flips
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|f| f["enabled"].as_bool()),
+        Some(false)
+    );
+}
+
+/// During queue flush, `observe_frame_tighten_only` must never loosen an already-off policy from
+/// a queued `historyBackupChange: true` frame, leaving subsequent messages unarchived.
+#[wasm_bindgen_test]
+async fn flush_does_not_loosen_policy_from_queued_opt_in() {
+    let _fetch = install();
+    let (alice, bob) = (did("archiveoptinalice"), did("archiveoptinbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0019";
+    let message_id = "00000000-0000-4000-8000-0000000d001a";
+    let control_id = "00000000-0000-4000-8000-0000000d001b";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 1, true, true);
+    publish_epoch(&bob, &bob_signer, 2, false, true);
+    let normal = queue_own_send(&alice, &bob, &alice_signer, cid, message_id);
+    let frame = json!({
+        "version": 1, "messageType": "system", "text": "History backup turned on",
+        "historyBackupChange": true, "backupPolicy": 1, "noBackup": true,
+    })
+    .to_string();
+    let control = queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        control_id,
+        2,
+        &frame,
+        frame.clone(),
+    );
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &format!("archive.policy.flips:{cid}"),
+                &json!([{ "seq": 1, "enabled": false }]).to_string(),
+                normal.created_at_ms,
+            )?;
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: control_id.into(),
+                conversation_id: cid.into(),
+                group_id_hex: control.group_id_hex.clone(),
+                seq: 2,
                 payload_bytes: serde_json::to_vec(&control).unwrap(),
                 created_at_ms: normal.created_at_ms + 1,
             })

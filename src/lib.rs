@@ -16,6 +16,7 @@
 // (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod interaction_wire;
 pub mod protocol;
 pub mod security_policy;
@@ -299,6 +300,7 @@ pub struct OptInStatusResult {
 
 /// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs,
 /// validating that `base_url` is a safe public `https://` endpoint before any token is minted.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<url::Url, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -313,6 +315,7 @@ pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<u
 
 /// Parse a `blue.catbird.chat.getDevices` JSON payload (`{"devices": [...]}`) into per-DID
 /// opt-in flags preserving the caller's requested DID order.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn parse_opt_in_statuses_from_devices(
     requested_dids: &[String],
     output: &serde_json::Value,

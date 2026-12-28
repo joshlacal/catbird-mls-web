@@ -396,7 +396,7 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
                 "direct conversation exceeded 2 root DIDs",
             ));
         }
-        let _ = conv.active_leaf_count;
+        let _ = (conv.epoch, conv.active_leaf_count);
     }
 
     let mut open_device_count = 0usize;

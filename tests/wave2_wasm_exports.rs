@@ -168,6 +168,8 @@ struct Wave2World {
     blocks_unsupported: bool,
     request_leave_fault: Option<&'static str>,
     sequence: u64,
+    used_relay_read_bearers: BTreeSet<String>,
+    relay_read_replay_rejects: u64,
 }
 
 impl Wave2World {
@@ -333,10 +335,18 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 fn extract_account_did(headers: &[(String, String)]) -> Option<String> {
     let auth = find_header(headers, "authorization")?;
     let token = auth.strip_prefix("Bearer ")?;
-    token
-        .strip_prefix("session:")
-        .or_else(|| token.strip_prefix("service-auth:"))
-        .map(str::to_owned)
+    if let Some(did) = token.strip_prefix("session:") {
+        return Some(did.to_owned());
+    }
+    if let Some(rest) = token.strip_prefix("service-auth:") {
+        if let Some((did, seq)) = rest.rsplit_once(':') {
+            if !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(did.to_owned());
+            }
+        }
+        return Some(rest.to_owned());
+    }
+    None
 }
 
 fn space_commitment(entries: &[(&SpaceRecordKey, &StoredRecord)]) -> [u8; 32] {
@@ -770,7 +780,8 @@ fn dispatch_fetch_inner(
     match nsid {
         "com.atproto.server.getServiceAuth" => {
             let did = account_opt.expect("session bearer on getServiceAuth");
-            WireResponse::json(200, json!({ "token": format!("service-auth:{did}") }))
+            let seq = WORLD.with(|cell| cell.borrow_mut().next_seq());
+            WireResponse::json(200, json!({ "token": format!("service-auth:{did}:{seq}") }))
         }
         "com.atproto.identity.resolveDid" => {
             let did = params.get("did").unwrap();
@@ -1215,6 +1226,22 @@ fn dispatch_fetch_inner(
         }
         "blue.catbird.chat.relaySpaceRead" => {
             let account = account_opt.expect("relaySpaceRead bearer");
+            let raw_auth =
+                find_header(headers, "authorization").expect("relaySpaceRead authorization header");
+            let fresh = WORLD.with(|cell| {
+                let mut w = cell.borrow_mut();
+                let inserted = w.used_relay_read_bearers.insert(raw_auth.to_owned());
+                if !inserted {
+                    w.relay_read_replay_rejects += 1;
+                }
+                inserted
+            });
+            if !fresh {
+                return WireResponse::json(
+                    401,
+                    json!({ "error": "InvalidToken", "message": "ENFORCE_JTI replay rejected" }),
+                );
+            }
             let b: Value = serde_json::from_slice(body).unwrap();
             let inner_nsid = b["nsid"].as_str().unwrap();
             let inner_params = parse_query_map(b["query"].as_str().unwrap_or(""));

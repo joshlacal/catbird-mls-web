@@ -113,6 +113,10 @@ jobs:
           AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
             cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features test-support -- -D warnings
 
+      - name: Check native Clippy lints
+        working-directory: catbird-mls-web
+        run: cargo clippy --locked --all-targets -- -D warnings
+
       - name: Run native unit tests
         working-directory: catbird-mls-web
         run: ./test-native.sh

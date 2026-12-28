@@ -2171,8 +2171,9 @@ export function restoreInviteFetchMock() {
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(
+                crate::wasm_client::ServiceAuthTokenPool::default(),
+            )),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             platform_change_observer: Rc::new(RefCell::new(None)),

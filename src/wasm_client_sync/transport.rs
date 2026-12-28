@@ -3,11 +3,41 @@
 #[allow(unused_imports)]
 use super::*;
 
+struct ReleaseInFlightGuard<'a> {
+    pool: &'a std::cell::RefCell<crate::wasm_client::ServiceAuthTokenPool>,
+    nsid: String,
+    generation: u64,
+    remaining: usize,
+}
+
+impl ReleaseInFlightGuard<'_> {
+    fn release_now(&mut self) {
+        if self.remaining > 0 {
+            let count = std::mem::take(&mut self.remaining);
+            self.pool
+                .borrow_mut()
+                .release_in_flight(&self.nsid, self.generation, count);
+        }
+    }
+}
+
+impl Drop for ReleaseInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum BoundedHttpError {
     Transport(String),
     Timeout(u64),
-    BodyTooLarge { limit: usize },
+    BodyTooLarge {
+        limit: usize,
+    },
+    Redirected {
+        requested_url: String,
+        final_url: String,
+    },
 }
 
 impl std::fmt::Display for BoundedHttpError {
@@ -18,6 +48,13 @@ impl std::fmt::Display for BoundedHttpError {
             Self::BodyTooLarge { limit } => {
                 write!(f, "HTTP response exceeded {limit}-byte streaming ceiling")
             }
+            Self::Redirected {
+                requested_url,
+                final_url,
+            } => write!(
+                f,
+                "HTTP request to `{requested_url}` was redirected to `{final_url}`; redirects are refused"
+            ),
         }
     }
 }
@@ -59,15 +96,25 @@ pub(crate) async fn send_bounded_http_typed(
 ) -> Result<BoundedHttpOutput, BoundedHttpError> {
     use futures_util::StreamExt;
 
-    let req = request.timeout(std::time::Duration::from_millis(timeout_ms));
+    let (client, built) = request
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .build_split();
+    let req = built.map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
+    let requested_url = req.url().as_str().to_owned();
     race_with_timeout(
         async move {
-            let response = req
-                .send()
+            let response = client
+                .execute(req)
                 .await
                 .map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
             let status = response.status().as_u16();
             let final_url = response.url().as_str().to_owned();
+            if !crate::security_policy::endpoints_match(&final_url, &requested_url) {
+                return Err(BoundedHttpError::Redirected {
+                    requested_url,
+                    final_url,
+                });
+            }
             let mut content_type = None;
             let mut headers = Vec::new();
             for (name, value) in response.headers() {
@@ -294,11 +341,10 @@ impl WasmMlsClient {
         Ok((tok, true))
     }
 
-    /// Pre-warm a 1-slot single-use (`<40s` max age, never reused) `sendMessage` service-auth
-    /// token (`WP-4`, `ENFORCE_JTI=true` safe).
+    /// Pre-warm a single-use (`<40s` max age, never reused) `sendMessage` service-auth
+    /// token in the shared per-NSID pool (`WP-4`, `ENFORCE_JTI=true` safe).
     pub(crate) async fn warm_send_service_auth_impl(&self) -> Result<bool, MLSError> {
         const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
 
         let Some((session_token, _)) = self.live_session() else {
             return Ok(false);
@@ -307,27 +353,35 @@ impl WasmMlsClient {
             return Ok(false);
         }
         let scope_key = self.send_auth_scope_key(&session_token);
-        if let Some(existing) = self.warm_send_auth.borrow().as_ref() {
-            let age_ms = now_ms().saturating_sub(existing.minted_at_ms);
-            if existing.scope_key == scope_key && (0..WARM_REFRESH_THRESHOLD_MS).contains(&age_ms) {
-                return Ok(true);
-            }
+        let now = now_ms();
+        let has_fresh = self.service_auth_pool.borrow_mut().has_fresh(
+            SEND_MESSAGE_NSID,
+            &scope_key,
+            now,
+            crate::wasm_client::SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS,
+        );
+        if has_fresh {
+            return Ok(true);
         }
-        if self.warming_send_auth.replace(true) {
+        let Some(generation) = self
+            .service_auth_pool
+            .borrow_mut()
+            .reserve_one_refresh_slot(SEND_MESSAGE_NSID, MAX_CONCURRENT_ROOM_TASKS, now)
+        else {
             return Ok(false);
-        }
-        struct ResetWarming<'a>(&'a std::cell::Cell<bool>);
-        impl Drop for ResetWarming<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = ResetWarming(&self.warming_send_auth);
+        };
+        let mut guard = ReleaseInFlightGuard {
+            pool: &self.service_auth_pool,
+            nsid: SEND_MESSAGE_NSID.to_string(),
+            generation,
+            remaining: 1,
+        };
 
         let minted_at_ms = now_ms();
         let (tok, is_real_service_token) = self
             .mint_fresh_ds_auth_token(&session_token, SEND_MESSAGE_NSID)
             .await?;
+        guard.release_now();
         if !is_real_service_token || self.db.is_none() {
             return Ok(false);
         }
@@ -337,12 +391,94 @@ impl WasmMlsClient {
         if self.send_auth_scope_key(&cur_session_token) != scope_key {
             return Ok(false);
         }
-        *self.warm_send_auth.borrow_mut() = Some(crate::wasm_client::WarmSendServiceAuth {
-            scope_key,
-            token: zeroize::Zeroizing::new(tok),
-            minted_at_ms,
-        });
-        Ok(true)
+        let pushed = self.service_auth_pool.borrow_mut().push(
+            SEND_MESSAGE_NSID,
+            crate::wasm_client::PooledServiceAuthToken {
+                scope_key,
+                token: zeroize::Zeroizing::new(tok),
+                minted_at_ms,
+            },
+            generation,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        Ok(pushed)
+    }
+
+    /// Pre-warm up to `min(desired, MAX_CONCURRENT_ROOM_TASKS)` single-use service-auth tokens
+    /// for `nsid`, bounded by both the per-NSID cap and the global pool cap.
+    ///
+    /// Best-effort: transient PDS errors are logged and do not fail the caller's batch sweep.
+    pub(crate) async fn warm_service_auth_tokens(
+        &self,
+        session_token: &str,
+        nsid: &str,
+        desired: usize,
+    ) -> usize {
+        if desired == 0 || self.db.is_none() || self.live_session().is_none() {
+            return 0;
+        }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let (to_spawn, generation) = self.service_auth_pool.borrow_mut().reserve_warm_slots(
+            nsid,
+            desired,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        if to_spawn == 0 {
+            return 0;
+        }
+        let guards: Vec<ReleaseInFlightGuard<'_>> = (0..to_spawn)
+            .map(|_| ReleaseInFlightGuard {
+                pool: &self.service_auth_pool,
+                nsid: nsid.to_string(),
+                generation,
+                remaining: 1,
+            })
+            .collect();
+        let minted: Vec<usize> = stream::iter(guards)
+            .map(|mut guard| {
+                let scope_key = &scope_key;
+                async move {
+                    let minted_at_ms = now_ms();
+                    let res = self.mint_fresh_ds_auth_token(session_token, nsid).await;
+                    guard.release_now();
+                    match res {
+                        Ok((tok, true)) => {
+                            if self.db.is_none() {
+                                return 0;
+                            }
+                            let Some((cur_session_token, _)) = self.live_session() else {
+                                return 0;
+                            };
+                            if self.send_auth_scope_key(&cur_session_token) != *scope_key {
+                                return 0;
+                            }
+                            let pushed = self.service_auth_pool.borrow_mut().push(
+                                nsid,
+                                crate::wasm_client::PooledServiceAuthToken {
+                                    scope_key: scope_key.clone(),
+                                    token: zeroize::Zeroizing::new(tok),
+                                    minted_at_ms,
+                                },
+                                generation,
+                                MAX_CONCURRENT_ROOM_TASKS,
+                                now_ms(),
+                            );
+                            usize::from(pushed)
+                        }
+                        Ok((_, false)) => 0,
+                        Err(error) => {
+                            tracing::debug!(nsid, %error, "bounded service-auth pre-warm failed");
+                            0
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(to_spawn)
+            .collect()
+            .await;
+        minted.into_iter().sum()
     }
 
     pub(crate) async fn mint_ds_auth_token(
@@ -350,18 +486,15 @@ impl WasmMlsClient {
         session_token: &str,
         nsid: &str,
     ) -> Result<String, MLSError> {
-        const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_MAX_AGE_MS: i64 = 40_000;
-
-        if nsid == SEND_MESSAGE_NSID {
-            if let Some(warm) = self.warm_send_auth.borrow_mut().take() {
-                let age_ms = now_ms().saturating_sub(warm.minted_at_ms);
-                if warm.scope_key == self.send_auth_scope_key(session_token)
-                    && (0..WARM_MAX_AGE_MS).contains(&age_ms)
-                {
-                    return Ok((*warm.token).clone());
-                }
-            }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let cached = self.service_auth_pool.borrow_mut().pop_valid(
+            nsid,
+            &scope_key,
+            now_ms(),
+            crate::wasm_client::SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+        );
+        if let Some(token) = cached {
+            return Ok((*token).clone());
         }
         let (tok, _) = self.mint_fresh_ds_auth_token(session_token, nsid).await?;
         Ok(tok)

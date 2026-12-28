@@ -585,23 +585,63 @@ impl WasmMlsClient {
             } else {
                 &query_pairs
             };
-            let resp = match self
-                .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
-                .await
-            {
-                Err(error)
-                    if !legacy_query
-                        && page_index == 0
-                        && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
-                        && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+            let resp = if page_index > 0 && page_index + 1 < 50 {
+                // Only after `hasMore` was true on a prior page, overlap a 1-token lookahead
+                // mint for the next `getEntries` page with the active page fetch.
+                let (resp, _) = futures_util::future::join(
+                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer),
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+                resp?
+            } else {
+                match self
+                    .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
+                    .await
                 {
-                    // Pre-WP-2 services reject unknown query fields before admitting a read.
-                    legacy_query = true;
-                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, minimal, signer)
+                    Err(error)
+                        if !legacy_query
+                            && page_index == 0
+                            && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
+                            && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+                    {
+                        // Pre-WP-2 services reject unknown query fields before admitting a read.
+                        legacy_query = true;
+                        self.ds_signed_get(
+                            session_token,
+                            canonical_dev_id,
+                            endpoint,
+                            minimal,
+                            signer,
+                        )
                         .await?
+                    }
+                    result => result?,
                 }
-                result => result?,
             };
+            let page_has_more = page_index + 1 < 50
+                && resp
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|entries| {
+                        if entries.is_empty() {
+                            return false;
+                        }
+                        let has_more = resp
+                            .get("hasMore")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(entries.len() >= 100);
+                        let page_max_seq = entries
+                            .iter()
+                            .filter_map(|e| e.get("seq").and_then(|s| s.as_i64()))
+                            .max()
+                            .unwrap_or(cursor_after_seq);
+                        let next_after = resp
+                            .get("nextAfterSeq")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(page_max_seq);
+                        has_more && next_after > cursor_after_seq
+                    });
             let standalone_state;
             let state = if legacy_query && page_index == 0 {
                 standalone_state = match self
@@ -628,61 +668,78 @@ impl WasmMlsClient {
             };
             if let Some(cs) = state {
                 pass.conversation_state = Some(cs.clone());
-                let mut all_del_verified = true;
-                let mut verified_del_watermark = deletions_after;
-                let mut page_after = deletions_after;
-                let mut page = cs;
-                let mut overflow;
-                for page_index in 0..=50 {
-                    let (entries, next) = deletion_inventory_page(page, page_after)?;
-                    for (seq, entry) in entries {
-                        match self
-                            .process_account_deletion_impl(
+                let verify_snapshot_deletions = async {
+                    let mut all_del_verified = true;
+                    let mut verified_del_watermark = deletions_after;
+                    let mut page_after = deletions_after;
+                    let mut page = cs;
+                    let mut overflow;
+                    for page_index in 0..=50 {
+                        let (entries, next) = deletion_inventory_page(page, page_after)?;
+                        for (seq, entry) in entries {
+                            match self
+                                .process_account_deletion_impl(
+                                    session_token,
+                                    cid,
+                                    &convo.sequencer_did,
+                                    entry,
+                                    seq,
+                                )
+                                .await
+                            {
+                                Ok(None) if all_del_verified => verified_del_watermark = seq,
+                                Ok(None) => {}
+                                Ok(Some(_)) => all_del_verified = false,
+                                Err(error) => {
+                                    tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
+                                    all_del_verified = false;
+                                }
+                            }
+                        }
+                        let Some(next_after) = next else { break };
+                        if page_index == 50 {
+                            break;
+                        }
+                        page_after = next_after;
+                        let next_str = next_after.to_string();
+                        overflow = match self
+                            .ds_signed_get(
                                 session_token,
-                                cid,
-                                &convo.sequencer_did,
-                                entry,
-                                seq,
+                                canonical_dev_id,
+                                "blue.catbird.chat.getConversationState",
+                                &[
+                                    ("actorDeviceId", canonical_dev_id),
+                                    ("conversationId", cid),
+                                    ("deletionsAfter", &next_str),
+                                ],
+                                signer,
                             )
                             .await
                         {
-                            Ok(None) if all_del_verified => verified_del_watermark = seq,
-                            Ok(None) => {}
-                            Ok(Some(_)) => all_del_verified = false,
+                            Ok(extra) => extra,
                             Err(error) => {
-                                tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
-                                all_del_verified = false;
+                                tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
+                                break;
                             }
-                        }
+                        };
+                        page = &overflow;
                     }
-                    let Some(next_after) = next else { break };
-                    if page_index == 50 {
-                        break;
-                    }
-                    page_after = next_after;
-                    let next_str = next_after.to_string();
-                    overflow = match self
-                        .ds_signed_get(
-                            session_token,
-                            canonical_dev_id,
-                            "blue.catbird.chat.getConversationState",
-                            &[
-                                ("actorDeviceId", canonical_dev_id),
-                                ("conversationId", cid),
-                                ("deletionsAfter", &next_str),
-                            ],
-                            signer,
-                        )
-                        .await
-                    {
-                        Ok(extra) => extra,
-                        Err(error) => {
-                            tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
-                            break;
-                        }
-                    };
-                    page = &overflow;
-                }
+                    Ok::<i64, MLSError>(verified_del_watermark)
+                };
+                let has_snapshot_deletions = cs
+                    .get("accountDeletions")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let verified_del_watermark = if page_has_more && has_snapshot_deletions {
+                    let (res, _) = futures_util::future::join(
+                        verify_snapshot_deletions,
+                        self.warm_service_auth_tokens(session_token, endpoint, 1),
+                    )
+                    .await;
+                    res?
+                } else {
+                    verify_snapshot_deletions.await?
+                };
                 if verified_del_watermark > deletions_after {
                     deletions_after = self.require_db_mls()?.write_tx(|tx| {
                         let durable = tx
@@ -720,19 +777,30 @@ impl WasmMlsClient {
                 })
                 .collect();
             deletions.sort_by_key(|(seq, _)| *seq);
-            for (seq, entry) in deletions {
-                if let Err(error) = self
-                    .process_account_deletion_impl(
-                        session_token,
-                        cid,
-                        &convo.sequencer_did,
-                        entry,
-                        seq,
-                    )
-                    .await
-                {
-                    tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+            let verify_standalone_deletions = async {
+                for (seq, entry) in &deletions {
+                    if let Err(error) = self
+                        .process_account_deletion_impl(
+                            session_token,
+                            cid,
+                            &convo.sequencer_did,
+                            entry,
+                            *seq,
+                        )
+                        .await
+                    {
+                        tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+                    }
                 }
+            };
+            if page_has_more && !deletions.is_empty() {
+                futures_util::future::join(
+                    verify_standalone_deletions,
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+            } else {
+                verify_standalone_deletions.await;
             }
             let page_max_seq = page_entries
                 .iter()

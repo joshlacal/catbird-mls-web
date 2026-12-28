@@ -837,24 +837,46 @@ impl WasmMlsClient {
                     .any(|failure| failure.conversation_id == convo.conversation_id)
             })
             .collect();
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = convos_to_sync.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_ENTRIES_NSID, total_rooms)
+                .await;
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let convo_results: Vec<(String, Result<u32, MLSError>)> = stream::iter(convos_to_sync)
             .map(|convo| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let welcome_pending = welcomed.contains(&convo.conversation_id);
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
                     let cid = convo.conversation_id.clone();
-                    let res = self
-                        .sync_one_conversation(
-                            session_token,
-                            canonical_dev_id,
-                            signer,
-                            auth_gen,
-                            &convo,
-                            welcome_pending,
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let sync_fut = self.sync_one_conversation(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        &convo,
+                        welcome_pending,
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            sync_fut,
+                            self.warm_service_auth_tokens(
+                                session_token,
+                                GET_ENTRIES_NSID,
+                                remaining,
+                            ),
                         )
                         .await;
+                        res
+                    } else {
+                        sync_fut.await
+                    };
                     (cid, res)
                 }
             })
@@ -895,35 +917,56 @@ impl WasmMlsClient {
             .list_conversations(None, i64::MAX as usize)?;
         let mut applied = 0u32;
         let mut failures = Vec::new();
-        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
-            .map(|room| async move {
-                let cid = room.conversation_id;
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(0);
-                    };
-                    if self.complete_pending_close(token, &cid).await? {
-                        return Ok(1);
-                    }
-                    if self.is_conversation_closed(&cid)? {
-                        return Ok(0);
-                    }
-                    let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
-                    if !roster
-                        .leaves
-                        .iter()
-                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(0);
-                    }
-                    self.read_room_entries_locked(token, device, signer, &room)
-                        .await
-                        .map(|(count, _)| count)
-                }
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, total_rooms)
                 .await;
-                (cid, outcome)
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
+        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
+            .map(|room| {
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let cid = room.conversation_id;
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let room_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(0);
+                        };
+                        if self.complete_pending_close(token, &cid).await? {
+                            return Ok(1);
+                        }
+                        if self.is_conversation_closed(&cid)? {
+                            return Ok(0);
+                        }
+                        let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                        if !roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(0);
+                        }
+                        self.read_room_entries_locked(token, device, signer, &room)
+                            .await
+                            .map(|(count, _)| count)
+                    };
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        let (outcome, _) = futures_util::future::join(
+                            room_fut,
+                            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, remaining),
+                        )
+                        .await;
+                        outcome
+                    } else {
+                        room_fut.await
+                    };
+                    (cid, outcome)
+                }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()
@@ -970,31 +1013,64 @@ impl WasmMlsClient {
         if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
+        const ACK_ENTRIES_NSID: &str = "blue.catbird.chat.acknowledgeEntries";
+        let ack_session_token = self.live_session().map(|(tok, _)| tok);
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            if let Some(session_token) = ack_session_token.as_deref() {
+                self.warm_service_auth_tokens(session_token, ACK_ENTRIES_NSID, total_rooms)
+                    .await;
+            }
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
-            .map(|cid| async move {
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(());
+            .map(|cid| {
+                let ack_session_token = ack_session_token.as_deref();
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let ack_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(());
+                        };
+                        if self.is_conversation_closed(&cid)?
+                            || !self
+                                .cached_epoch_roster(&room.group_id, room.epoch)?
+                                .leaves
+                                .iter()
+                                .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(());
+                        }
+                        self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                            .await
                     };
-                    if self.is_conversation_closed(&cid)?
-                        || !self
-                            .cached_epoch_roster(&room.group_id, room.epoch)?
-                            .leaves
-                            .iter()
-                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(());
-                    }
-                    self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
-                        .await
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        if let Some(session_token) = ack_session_token {
+                            let (outcome, _) = futures_util::future::join(
+                                ack_fut,
+                                self.warm_service_auth_tokens(
+                                    session_token,
+                                    ACK_ENTRIES_NSID,
+                                    remaining,
+                                ),
+                            )
+                            .await;
+                            outcome
+                        } else {
+                            ack_fut.await
+                        }
+                    } else {
+                        ack_fut.await
+                    };
+                    outcome.err().map(|error| ConversationSyncFailure {
+                        conversation_id: cid,
+                        error: Box::new(error),
+                    })
                 }
-                .await;
-                outcome.err().map(|error| ConversationSyncFailure {
-                    conversation_id: cid,
-                    error: Box::new(error),
-                })
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()

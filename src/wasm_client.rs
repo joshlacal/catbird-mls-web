@@ -78,6 +78,28 @@ pub(crate) struct WarmSendServiceAuth {
 }
 
 #[derive(Clone)]
+pub(crate) struct CachedDsServiceAuth {
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) expires_at_ms: i64,
+}
+
+pub(crate) type DsServiceAuthCacheKey = (String, String);
+
+pub(crate) struct CachedArchiveGateway {
+    pub(crate) generation: u64,
+    pub(crate) scope_key: String,
+    pub(crate) device_id: String,
+    pub(crate) gateway: std::sync::Arc<crate::wasm_archive::WebArchiveGateway>,
+}
+
+pub(crate) struct CachedMailboxSession {
+    pub(crate) generation: u64,
+    pub(crate) scope_key: String,
+    pub(crate) device_id: String,
+    pub(crate) session: catbird_mls::labyrinth::LabyrinthSession,
+}
+
+#[derive(Clone)]
 pub(crate) struct CachedSpaceCredential {
     pub(crate) jwt: Zeroizing<String>,
     pub(crate) key_bytes: Zeroizing<[u8; 32]>,
@@ -137,9 +159,14 @@ pub struct WasmMlsClient {
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
     pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
     pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) ds_service_auth_cache:
+        Rc<RefCell<HashMap<DsServiceAuthCacheKey, CachedDsServiceAuth>>>,
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
+    pub(crate) archive_gateway_generation: Rc<std::cell::Cell<u64>>,
+    pub(crate) archive_gateway: Rc<RefCell<Option<CachedArchiveGateway>>>,
+    pub(crate) mailbox_session: Rc<futures_util::lock::Mutex<Option<CachedMailboxSession>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
 }
@@ -235,8 +262,10 @@ impl WasmMlsClient {
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
+        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
@@ -284,7 +313,9 @@ impl WasmMlsClient {
         let changed = *self.auth_token.borrow() != cleaned;
         if changed || cleaned.is_none() {
             *self.warm_send_auth.borrow_mut() = None;
+            self.ds_service_auth_cache.borrow_mut().clear();
             self.space_credential_cache.borrow_mut().clear();
+            self.invalidate_archive_gateway();
         }
         if cleaned.is_none() {
             self.last_read_states.borrow_mut().clear();
@@ -302,7 +333,9 @@ impl WasmMlsClient {
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
         *self.warm_send_auth.borrow_mut() = None;
+        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
@@ -333,7 +366,9 @@ impl WasmMlsClient {
             return;
         }
         *self.warm_send_auth.borrow_mut() = None;
+        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
@@ -341,7 +376,9 @@ impl WasmMlsClient {
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
+        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         self.last_read_states.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
     }
@@ -1455,8 +1492,10 @@ impl WasmMlsClient {
     pub fn close(&mut self) {
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
+        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         self.epoch_roster_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
         self.db = None;
@@ -1471,6 +1510,21 @@ impl WasmMlsClient {
 }
 
 impl WasmMlsClient {
+    pub(crate) fn invalidate_archive_gateway(&self) {
+        self.archive_gateway_generation
+            .set(self.archive_gateway_generation.get().wrapping_add(1));
+        *self.archive_gateway.borrow_mut() = None;
+        if let Some(mut guard) = self.mailbox_session.try_lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn invalidate_archive_inventories(&self) {
+        if let Some(cached) = self.archive_gateway.borrow().as_ref() {
+            cached.gateway.verified_inventories.borrow_mut().clear();
+        }
+    }
+
     pub(crate) fn evict_epoch_roster_cache(&self, group_id: &[u8]) {
         self.epoch_roster_cache
             .borrow_mut()
@@ -1597,9 +1651,70 @@ impl WasmMlsClient {
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            ds_service_auth_cache: Rc::new(RefCell::new(HashMap::new())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
             local_state_was_reset,
+            pending_erasure_db_path: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_for_test(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        db_key_hex: String,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
+        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
+        let conn = Rc::new(
+            SqliteConn::open_in_memory(&db_key_hex)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?,
+        );
+        let db = WasmAccountDb::new(conn);
+        let ts = now_ms();
+        db.write_tx(|tx| {
+            tx.put_account_meta("owner_did", &normalized_did, ts)?;
+            tx.put_account_meta("device_id", &device_id, ts)?;
+            tx.put_account_meta("home_ds_did", &home_ds_did, ts)?;
+            tx.put_account_meta("home_ds_endpoint", &home_ds_endpoint, ts)?;
+            tx.put_account_meta("pds_endpoint", &pds_endpoint, ts)?;
+            Ok(())
+        })
+        .map_err(mls_to_js_err)?;
+        Ok(Self {
+            account_did: normalized_did,
+            account_did_hash: did_hash,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            auth_token: RefCell::new(None),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: Some(db),
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::default(),
+            recovery_changes: Rc::default(),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            ds_service_auth_cache: Rc::new(RefCell::new(HashMap::new())),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            local_state_was_reset: false,
             pending_erasure_db_path: None,
         })
     }

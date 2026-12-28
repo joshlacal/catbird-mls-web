@@ -724,14 +724,10 @@ pub fn parse_service_auth_response(
     Ok(tok.to_owned())
 }
 
-/// JSON-parsed check for whether a queued Labyrinth archive frame tightens history-backup policy
-/// (`acf_bb2c3500`).
-///
-/// Replaces lexical `String::contains("noBackup" | "historyBackupChange")`, which both missed
-/// JSON Unicode-escaped keys such as `"no\u0042ackup": true` and false-triggered on ordinary chat
-/// messages mentioning those words in `"text"`. Malformed JSON returns `true` (fail-closed).
-pub fn frame_tightens_policy(frame_json: &str) -> bool {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(frame_json) else {
+/// Shared JSON-value check for whether an archive frame tightens history-backup policy
+/// (`acf_bb2c3500`). Malformed or non-object values return `true` (fail-closed).
+pub(crate) fn value_tightens_policy(value: Option<&Value>) -> bool {
+    let Some(Value::Object(obj)) = value else {
         return true;
     };
     if let Some(no_backup) = obj.get("noBackup") {
@@ -745,6 +741,17 @@ pub fn frame_tightens_policy(frame_json: &str) -> bool {
         }
     }
     false
+}
+
+/// JSON-parsed check for whether a queued Labyrinth archive frame tightens history-backup policy
+/// (`acf_bb2c3500`).
+///
+/// Replaces lexical `String::contains("noBackup" | "historyBackupChange")`, which both missed
+/// JSON Unicode-escaped keys such as `"no\u0042ackup": true` and false-triggered on ordinary chat
+/// messages mentioning those words in `"text"`. Malformed JSON returns `true` (fail-closed).
+pub fn frame_tightens_policy(frame_json: &str) -> bool {
+    let parsed = serde_json::from_str::<Value>(frame_json).ok();
+    value_tightens_policy(parsed.as_ref())
 }
 
 /// Enforce the durable outbound `labyrinth_queue` ceiling (`acf_a07ca74f`).

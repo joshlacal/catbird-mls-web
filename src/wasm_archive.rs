@@ -700,6 +700,43 @@ impl WasmLocalConversationAuthority {
             leaves,
         )))
     }
+
+    async fn fetch_pds_device_and_revocation_keys_for_did(
+        &self,
+        did: &str,
+    ) -> AuthorityResult<PdsDeviceFetchOutcome> {
+        if self
+            .client
+            .resolve_did_document(&self.session_token, did)
+            .await
+            .map_err(OrchestratorError::Mls)?
+            .is_none()
+        {
+            return Ok(PdsDeviceFetchOutcome::UnavailableOrTombstoned);
+        }
+        let (found, tombstoned) = self
+            .client
+            .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
+                &self.session_token,
+                did,
+                true,
+            )
+            .await
+            .map_err(OrchestratorError::Mls)?;
+        if tombstoned {
+            self.tombstoned_pds_dids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(did.to_owned());
+            return Ok(PdsDeviceFetchOutcome::UnavailableOrTombstoned);
+        }
+        Ok(PdsDeviceFetchOutcome::Fetched(found))
+    }
+}
+
+enum PdsDeviceFetchOutcome {
+    UnavailableOrTombstoned,
+    Fetched(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>),
 }
 
 #[async_trait::async_trait(?Send)]
@@ -764,58 +801,39 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
         if did == self.client.account_did {
             return Ok(None);
         }
-        if self
-            .client
-            .resolve_did_document(&self.session_token, did)
-            .await
-            .map_err(OrchestratorError::Mls)?
-            .is_some()
-        {
-            let (found, tombstoned) = self
-                .client
-                .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
-                    &self.session_token,
-                    did,
-                    true,
-                )
-                .await
-                .map_err(OrchestratorError::Mls)?;
-            if tombstoned {
-                self.tombstoned_pds_dids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(did.to_owned());
+        let PdsDeviceFetchOutcome::Fetched(found) = self
+            .fetch_pds_device_and_revocation_keys_for_did(did)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some((pairs, revoked)) = found else {
+            if self.is_pds_repo_tombstoned_sync(did)
+                || self.verified_deleted_ms_sync(did)?.is_some()
+            {
                 return Ok(None);
             }
-            let Some((pairs, revoked)) = found else {
-                if self.is_pds_repo_tombstoned_sync(did)
-                    || self.verified_deleted_ms_sync(did)?.is_some()
-                {
-                    return Ok(None);
-                }
-                return Err(OrchestratorError::Credential(format!(
-                    "peer PDS holds zero valid chat.device records for `{did}`"
-                )));
-            };
-            if pairs.is_empty() && revoked.is_empty() {
-                if self.is_pds_repo_tombstoned_sync(did)
-                    || self.verified_deleted_ms_sync(did)?.is_some()
-                {
-                    return Ok(None);
-                }
-                return Err(OrchestratorError::Credential(format!(
-                    "peer PDS holds zero valid chat.device records for `{did}`"
-                )));
+            return Err(OrchestratorError::Credential(format!(
+                "peer PDS holds zero valid chat.device records for `{did}`"
+            )));
+        };
+        if pairs.is_empty() && revoked.is_empty() {
+            if self.is_pds_repo_tombstoned_sync(did)
+                || self.verified_deleted_ms_sync(did)?.is_some()
+            {
+                return Ok(None);
             }
-            let mut out = Vec::with_capacity(pairs.len());
-            for (_, pk) in pairs {
-                if let Ok(key) = <[u8; 32]>::try_from(pk.as_slice()) {
-                    out.push(key);
-                }
-            }
-            return Ok(Some(out));
+            return Err(OrchestratorError::Credential(format!(
+                "peer PDS holds zero valid chat.device records for `{did}`"
+            )));
         }
-        Ok(None)
+        let mut out = Vec::with_capacity(pairs.len());
+        for (_, pk) in pairs {
+            if let Ok(key) = <[u8; 32]>::try_from(pk.as_slice()) {
+                out.push(key);
+            }
+        }
+        Ok(Some(out))
     }
 
     async fn revoked_chat_device_keys(&self, did: &str) -> AuthorityResult<Vec<[u8; 32]>> {
@@ -831,43 +849,24 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
         &self,
         did: &str,
     ) -> AuthorityResult<Vec<([u8; 32], u64)>> {
-        if self
-            .client
-            .resolve_did_document(&self.session_token, did)
-            .await
-            .map_err(OrchestratorError::Mls)?
-            .is_some()
-        {
-            let (found, tombstoned) = self
-                .client
-                .fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
-                    &self.session_token,
-                    did,
-                    true,
-                )
-                .await
-                .map_err(OrchestratorError::Mls)?;
-            if tombstoned {
-                self.tombstoned_pds_dids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(did.to_owned());
-                return Ok(Vec::new());
-            }
-            if let Some((_, revoked)) = found {
-                return Ok(revoked);
-            }
-            if did == self.client.account_did
-                || self.is_pds_repo_tombstoned_sync(did)
-                || self.verified_deleted_ms_sync(did)?.is_some()
-            {
-                return Ok(Vec::new());
-            }
-            return Err(OrchestratorError::Credential(format!(
-                "peer PDS holds zero valid chat.device records for `{did}`"
-            )));
+        let PdsDeviceFetchOutcome::Fetched(found) = self
+            .fetch_pds_device_and_revocation_keys_for_did(did)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        if let Some((_, revoked)) = found {
+            return Ok(revoked);
         }
-        Ok(Vec::new())
+        if did == self.client.account_did
+            || self.is_pds_repo_tombstoned_sync(did)
+            || self.verified_deleted_ms_sync(did)?.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        Err(OrchestratorError::Credential(format!(
+            "peer PDS holds zero valid chat.device records for `{did}`"
+        )))
     }
 
     async fn verify_peer_mailbox_key_floor(
@@ -2372,7 +2371,28 @@ impl WasmMlsClient {
                 return Err(wasm_archive_error(failure.error));
             }
         };
-        let status = self.save_wasm_archive_status(&session, false, true).await?;
+        let new_epoch_seq = self
+            .persist_otc_pairing_epoch(&session, new_epoch, &session_id_hex)
+            .await?;
+        self.restore_archived_conversations_after_recovery("otc-poll")
+            .await;
+        Ok(OtcPairingPollOutcome::Completed {
+            completion: OtcPairingCompletion {
+                session_id,
+                initiator_mlkem768_ek_len: ek_len,
+                responder_mlkem768_ct_len: kem_ct_len,
+                new_epoch_seq,
+            },
+        })
+    }
+
+    async fn persist_otc_pairing_epoch(
+        &self,
+        session: &LabyrinthSession,
+        new_epoch: u64,
+        session_id_hex: &str,
+    ) -> Result<u64, MLSError> {
+        let status = self.save_wasm_archive_status(session, false, true).await?;
         let new_epoch_seq = status.epoch_seq.max(new_epoch);
         let ts = now_ms();
         self.require_db_mls()?.write_tx(|tx| {
@@ -2400,16 +2420,7 @@ impl WasmMlsClient {
                 ts,
             )
         })?;
-        self.restore_archived_conversations_after_recovery("otc-poll")
-            .await;
-        Ok(OtcPairingPollOutcome::Completed {
-            completion: OtcPairingCompletion {
-                session_id,
-                initiator_mlkem768_ek_len: ek_len,
-                responder_mlkem768_ct_len: kem_ct_len,
-                new_epoch_seq,
-            },
-        })
+        Ok(new_epoch_seq)
     }
 
     pub(crate) async fn propose_peer_repin_impl(
@@ -2799,34 +2810,9 @@ impl WasmMlsClient {
             .complete_otc_session(initiator, &session_id_hex, now_u64)
             .await
             .map_err(wasm_archive_error)?;
-        let status = self.save_wasm_archive_status(&session, false, true).await?;
-        let new_epoch_seq = status.epoch_seq.max(new_epoch);
-        let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
-            let mut st = status.clone();
-            st.epoch_seq = new_epoch_seq;
-            if !st.active_device_ids.contains(&self.device_id) {
-                st.active_device_ids.push(self.device_id.clone());
-            }
-            tx.upsert_mutation_journal(&MutationJournalRow {
-                journal_id: format!("otc-epoch-{new_epoch_seq}"),
-                op_type: "epoch_rotation".to_string(),
-                epoch_seq: new_epoch_seq,
-                state_json: json!({
-                    "trigger": "otc_pq_pairing",
-                    "sessionId": session_id_hex,
-                })
-                .to_string(),
-                status: "completed".to_string(),
-                created_at_ms: ts,
-                updated_at_ms: ts,
-            })?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                ts,
-            )
-        })?;
+        let new_epoch_seq = self
+            .persist_otc_pairing_epoch(&session, new_epoch, &session_id_hex)
+            .await?;
         self.restore_archived_conversations_after_recovery("otc")
             .await;
         Ok(OtcPairingCompletion {

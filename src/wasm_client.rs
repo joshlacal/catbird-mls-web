@@ -51,8 +51,8 @@ pub(crate) struct PendingOtcInitiator {
     pub(crate) session_id_hex: String,
     pub(crate) initiator: labyrinth::otc::Initiator,
     pub(crate) initiator_mlkem768_ek_len: u32,
-    pub(crate) code_digest: [u8; 32],
-    pub(crate) finished_reply_digest: Option<[u8; 32]>,
+    pub(crate) code_digest: Zeroizing<[u8; 32]>,
+    pub(crate) finished_reply_digest: Option<Zeroizing<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -119,7 +119,7 @@ pub struct WasmMlsClient {
     pub(crate) home_ds_did: String,
     pub(crate) home_ds_endpoint: String,
     pub(crate) pds_endpoint: String,
-    pub(crate) auth_token: RefCell<Option<String>>,
+    pub(crate) auth_token: RefCell<Option<Zeroizing<String>>>,
     pub(crate) petrel_auth: RefCell<Option<Rc<crate::wasm_auth::WasmAuthInner>>>,
     pub(crate) http: reqwest::Client,
     pub(crate) db: Option<WasmAccountDb<Rc<SqliteConn>>>,
@@ -230,7 +230,7 @@ impl WasmMlsClient {
             .ok_or_else(|| JsValue::from_str("WasmMlsClient handle is closed"))
     }
 
-    fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
+    fn clear_in_memory_session_state(&self) {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
@@ -244,6 +244,10 @@ impl WasmMlsClient {
         self.epoch_roster_cache.borrow_mut().clear();
         self.peer_floor_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
+    }
+
+    fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
+        self.clear_in_memory_session_state();
         if let Some(db) = self.db.take() {
             let db_path = db.backend().db_path().to_owned();
             // `SqliteConn::wipe_all_tables` opens its own `BEGIN IMMEDIATE` transaction; calling it
@@ -281,8 +285,8 @@ impl WasmMlsClient {
     /// Inject or refresh the legacy bearer session token for live XRPC dispatches.
     #[wasm_bindgen(js_name = setAuthToken)]
     pub fn set_auth_token(&self, token: Option<String>) {
-        let cleaned = token.filter(|s| !s.trim().is_empty());
-        let changed = *self.auth_token.borrow() != cleaned;
+        let cleaned = token.map(Zeroizing::new).filter(|s| !s.trim().is_empty());
+        let changed = self.auth_token.borrow().as_deref() != cleaned.as_deref();
         if changed || cleaned.is_none() {
             *self.warm_send_auth.borrow_mut() = None;
             self.space_credential_cache.borrow_mut().clear();
@@ -293,7 +297,7 @@ impl WasmMlsClient {
         crate::sync_public_api_state(
             &self.home_ds_endpoint,
             &self.home_ds_did,
-            cleaned.as_deref(),
+            cleaned.as_deref().map(String::as_str),
         );
         *self.auth_token.borrow_mut() = cleaned;
     }
@@ -907,6 +911,17 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendTyping)]
+    pub async fn send_typing(
+        &self,
+        conversation_id: String,
+        is_typing: bool,
+    ) -> Result<(), JsValue> {
+        self.send_typing_impl(&conversation_id, is_typing)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     /// Publish an MLS-authenticated policy change. The control message itself never enters
     /// history backup, while its sequenced setting applies to later messages.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
@@ -980,6 +995,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform_js: JsValue,
         transcript: Option<String>,
+        reply_js: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let uploaded: UploadedConversationAttachment = serde_wasm_bindgen::from_value(uploaded_js)
             .map_err(|e| JsValue::from_str(&format!("invalid uploaded attachment: {e}")))?;
@@ -990,6 +1006,13 @@ impl WasmMlsClient {
                 serde_wasm_bindgen::from_value(waveform_js)
                     .map_err(|e| JsValue::from_str(&format!("invalid waveform array: {e}")))?,
             )
+        };
+        let reply: Option<serde_json::Value> = match reply_js {
+            Some(val) if !val.is_null() && !val.is_undefined() => Some(
+                serde_wasm_bindgen::from_value(val)
+                    .map_err(|e| JsValue::from_str(&format!("invalid reply object: {e}")))?,
+            ),
+            _ => None,
         };
         let row = self
             .send_media_attachment_message_impl(
@@ -1003,6 +1026,7 @@ impl WasmMlsClient {
                 duration_ms,
                 waveform,
                 transcript,
+                reply,
             )
             .await
             .map_err(mls_to_js_err)?;
@@ -1453,13 +1477,7 @@ impl WasmMlsClient {
 
     #[wasm_bindgen]
     pub fn close(&mut self) {
-        *self.warm_send_auth.borrow_mut() = None;
-        self.warming_send_auth.set(false);
-        self.space_credential_cache.borrow_mut().clear();
-        self.pds_device_key_cache.borrow_mut().clear();
-        self.epoch_roster_cache.borrow_mut().clear();
-        self.peer_floor_cache.borrow_mut().clear();
-        self.last_read_states.borrow_mut().clear();
+        self.clear_in_memory_session_state();
         self.db = None;
     }
 
@@ -1580,9 +1598,11 @@ impl WasmMlsClient {
         if device_id.trim().is_empty() {
             return Err(JsValue::from_str("device_id must not be empty"));
         }
+        let db_key_hex = Zeroizing::new(db_key_hex);
         let (conn, local_state_was_reset) =
             SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        drop(db_key_hex);
         if local_state_was_reset {
             tracing::warn!(
                 account_did = %normalized_did,

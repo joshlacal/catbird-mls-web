@@ -53,12 +53,13 @@ use crate::wasm_archive_policy;
 use crate::wasm_client_group_creation::{pending_group_creation_error, GROUP_CREATION_RESIGNED};
 use crate::wasm_client_sync::{
     apply_verified_roster_effects, consume_verified_join_add, purge_pending_join_adds_for_dids,
-    record_invite_link_removals, refusal_code, store_roster, stored_roster,
-    MAX_CONCURRENT_ROOM_TASKS,
+    record_invite_link_removals, refusal_code, store_roster, stored_local_coordinates,
+    stored_roster, MAX_CONCURRENT_ROOM_TASKS,
 };
 
 use crate::protocol::{CIPHERSUITE, CIPHERSUITE_NAME};
 use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
+use crate::wasm_util::{random_array, require_uuid_v4 as uuid_v4, sleep_ms};
 
 pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
     if let Ok(value) = serde_json::from_str::<Value>(input) {
@@ -80,16 +81,6 @@ pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String
     (display, frame_out)
 }
 
-/// Parses a client-generated ID that must be a UUIDv4 (`InvalidInput` otherwise).
-fn uuid_v4(raw: &str, field: &str) -> Result<uuid::Uuid, MLSError> {
-    uuid::Uuid::parse_str(raw.trim())
-        .ok()
-        .filter(|u| {
-            u.get_version() == Some(uuid::Version::Random)
-                && u.get_variant() == uuid::Variant::RFC4122
-        })
-        .ok_or_else(|| MLSError::invalid_input(format!("{field} must be a UUIDv4")))
-}
 /// Encrypted `account_meta` journal and global operation-id index for exact creation replay.
 pub(crate) fn group_creation_key(operation_id: &str) -> String {
     format!("group_creation:{operation_id}")
@@ -659,20 +650,6 @@ fn verify_own_close_answer(
     entry["seq"]
         .as_i64()
         .ok_or_else(|| refused("entry seq".into()))
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    /// The global `setTimeout`: this crate runs in a Web Worker, where there is no `Window`.
-    #[wasm_bindgen(js_name = setTimeout)]
-    fn js_set_timeout(handler: &js_sys::Function, timeout_ms: f64) -> f64;
-}
-
-async fn sleep_ms(ms: f64) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        let _ = js_set_timeout(&resolve, ms);
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// `account_meta` key set (to the device ID) from the moment `mls-ds` holds this device until its
@@ -1515,9 +1492,7 @@ impl WasmMlsClient {
         title: Option<String>,
         description: Option<String>,
     ) -> Result<ConversationRow, MLSError> {
-        let mut group_id_bytes = vec![0u8; 32];
-        getrandom::getrandom(&mut group_id_bytes)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let group_id_bytes = random_array::<32>()?.to_vec();
         let now_s = now_secs();
         let ts = now_ms();
         let transition_id = uuid::Uuid::new_v4().to_string();
@@ -2113,6 +2088,48 @@ impl WasmMlsClient {
             .await
     }
 
+    /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`,
+    /// `signedClearEphemeral1` profile). Never writes to the message timeline or Labyrinth
+    /// history backup queue, and performs all network I/O outside any SQLite transaction.
+    pub(crate) async fn send_typing_impl(
+        &self,
+        conversation_id: &str,
+        is_typing: bool,
+    ) -> Result<(), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let (session_token, canonical_dev_id) = self.require_live_session()?;
+        if self.is_conversation_closed(&cid)? {
+            return Err(MLSError::InvalidState("conversation is closed".into()));
+        }
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        let coords = self.load_or_build_conversation_coords(&cid)?;
+        let typing_id = uuid::Uuid::new_v4().to_string();
+        let key_id = derive_key_id(signer.public());
+        let signed_at = chat_wire::now_rfc3339_millis();
+        let typing_body = crate::interaction_wire::build_typing_body(
+            &typing_id,
+            &self.account_did,
+            &canonical_dev_id,
+            &key_id,
+            auth_gen,
+            coords,
+            is_typing,
+            &signed_at,
+        );
+        let _ = self
+            .submit_signed_chat_op(
+                &session_token,
+                &canonical_dev_id,
+                Some(auth_gen),
+                CanonicalOperation::PublishTyping,
+                &typing_body,
+                &signer,
+            )
+            .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_media_attachment_message_impl(
         &self,
@@ -2126,6 +2143,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform: Option<Vec<f32>>,
         transcript: Option<String>,
+        reply: Option<Value>,
     ) -> Result<MessageRow, MLSError> {
         let _ = uuid_v4(conversation_id, "conversationId")?;
         let _ = uuid_v4(message_id, "messageId")?;
@@ -2170,7 +2188,11 @@ impl WasmMlsClient {
             .map_err(|e| MLSError::Internal(format!("build MLSImageEmbed: {e}")))?
         };
         let payload = MLSMessagePayload::text_with_embed(text, embed);
-        let display_json = serde_json::to_string(&payload)
+        let mut payload_val = serde_json::to_value(&payload)
+            .map_err(|e| MLSError::Internal(format!("serialize media payload: {e}")))?;
+        crate::interaction_wire::attach_optional_reply(&mut payload_val, reply.as_ref())
+            .map_err(MLSError::invalid_input)?;
+        let display_json = serde_json::to_string(&payload_val)
             .map_err(|e| MLSError::Internal(format!("serialize media payload: {e}")))?;
         let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
         self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
@@ -2451,9 +2473,7 @@ impl WasmMlsClient {
     ) -> Result<(SignatureKeyPair, i64, PendingApplicationSend), MLSError> {
         let canonical_convo_id = convo_uuid.hyphenated().to_string();
         let canonical_msg_id = msg_uuid.hyphenated().to_string();
-        let mut frame_nonce = [0u8; 32];
-        getrandom::getrandom(&mut frame_nonce)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let frame_nonce: [u8; 32] = random_array()?;
         let ts = now_ms();
 
         let prior_coords = self.load_or_build_conversation_coords(&canonical_convo_id)?;
@@ -3282,8 +3302,7 @@ impl WasmMlsClient {
                     )
                     .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
                     let tid = uuid::Uuid::new_v4().to_string();
-                    let mut nonce = [0u8; 12];
-                    let _ = getrandom::getrandom(&mut nonce);
+                    let nonce: [u8; 12] = random_array()?;
                     let ct = encrypt_metadata_snapshot_with_nonce(
                         &meta_key,
                         &convo.group_id,
@@ -3709,7 +3728,167 @@ impl WasmMlsClient {
             .await
             .unwrap_or(0);
 
-        let resp = self
+        let load_verified_local =
+            || -> Result<(bool, Option<String>, Option<Value>, Option<Value>), MLSError> {
+                let db = self.require_db_mls()?;
+                let backend = db.backend();
+                let closed = self.is_conversation_closed(&canonical_cid)?;
+                let kind = backend.get_account_meta(
+                    &crate::security_policy::conversation_kind_key(&canonical_cid),
+                )?;
+                let roster = stored_roster(backend, &canonical_cid)?;
+                let coords = stored_local_coordinates(backend, &canonical_cid)?;
+                Ok((closed, kind, roster, coords))
+            };
+
+        let (mut is_locally_closed, mut local_kind, mut local_roster, mut local_coords) =
+            load_verified_local()?;
+        if !is_locally_closed
+            && (local_kind.is_none() || local_roster.is_none() || local_coords.is_none())
+        {
+            if let Some(convo) = self
+                .require_db_mls()?
+                .backend()
+                .get_conversation(&canonical_cid)?
+            {
+                self.sync_conversation_entries(&session_token, &canonical_dev_id, &signer, &convo)
+                    .await?;
+            }
+            (is_locally_closed, local_kind, local_roster, local_coords) = load_verified_local()?;
+        }
+
+        let own_leaf_count = {
+            let db = self.require_db_mls()?;
+            match db.backend().get_conversation(&canonical_cid)? {
+                Some(convo) => {
+                    let provider = db.openmls_provider()?;
+                    match MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        Some(group) => {
+                            let prefix = format!("{}#", self.account_did);
+                            group
+                                .members()
+                                .filter(|m| {
+                                    std::str::from_utf8(m.credential.serialized_content())
+                                        .is_ok_and(|id| id.starts_with(&prefix))
+                                })
+                                .count() as u64
+                        }
+                        None => 0,
+                    }
+                }
+                None => 0,
+            }
+        };
+
+        let action = crate::security_policy::decide_local_leave_action(
+            is_locally_closed,
+            local_kind.as_deref(),
+            local_coords.as_ref(),
+            local_roster.as_ref(),
+            &self.account_did,
+            own_leaf_count,
+        )
+        .map_err(|err| match err {
+            crate::security_policy::LocalLeaveDecisionError::MissingVerifiedState(_) => {
+                MLSError::RosterUnverified {
+                    conversation_id: canonical_cid.clone(),
+                }
+            }
+            crate::security_policy::LocalLeaveDecisionError::LastAdminCannotLeave => {
+                MLSError::InvalidState("LastAdminCannotLeave".into())
+            }
+            crate::security_policy::LocalLeaveDecisionError::NotActiveParticipant => {
+                MLSError::InvalidState(
+                    "account is not an active participant in verified local roster".into(),
+                )
+            }
+            crate::security_policy::LocalLeaveDecisionError::UnsupportedConversationKind(kind) => {
+                MLSError::Cryptography(format!("unsupported conversationKind `{kind}`"))
+            }
+        })?;
+
+        match action {
+            crate::security_policy::LocalLeaveAction::AlreadyClosed => {
+                if !is_locally_closed {
+                    self.apply_terminal_close(&canonical_cid, local_coords.as_ref(), None)?;
+                }
+                return Ok(LeaveConversationOutcome {
+                    left_immediately: true,
+                    leave_request_id: None,
+                    rearchived_messages,
+                });
+            }
+            crate::security_policy::LocalLeaveAction::CloseConversation { conversation_kind } => {
+                self.close_conversation_live(
+                    &session_token,
+                    &canonical_dev_id,
+                    &canonical_cid,
+                    &conversation_kind,
+                )
+                .await?;
+                return Ok(LeaveConversationOutcome {
+                    left_immediately: true,
+                    leave_request_id: None,
+                    rearchived_messages,
+                });
+            }
+            crate::security_policy::LocalLeaveAction::ZeroLeafLeave => {
+                let prior = local_coords.ok_or_else(|| MLSError::RosterUnverified {
+                    conversation_id: canonical_cid.clone(),
+                })?;
+                let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let key_id = derive_key_id(signer.public());
+                let mut next = prior.clone();
+                next["stateVersion"] = json!(prior_sv + 1);
+                let zero_body = json!({
+                    "$type": "blue.catbird.chat.defs#zeroLeafLeaveBody",
+                    "signatureDomain": "CATBIRD-CHAT-LEAVE-ZERO-LEAF\0",
+                    "transitionId": request_id,
+                    "idempotencyKey": request_id,
+                    "actorDid": self.account_did,
+                    "actorDeviceId": canonical_dev_id,
+                    "keyId": key_id,
+                    "authGeneration": auth_gen,
+                    "prior": prior,
+                    "next": next,
+                    "signedAt": chat_wire::now_rfc3339_millis(),
+                });
+                let answer = self
+                    .submit_signed_chat_op(
+                        &session_token,
+                        &canonical_dev_id,
+                        Some(auth_gen),
+                        CanonicalOperation::RequestLeave,
+                        &zero_body,
+                        &signer,
+                    )
+                    .await?;
+                let seq = answer
+                    .get("result")
+                    .unwrap_or(&answer)
+                    .pointer("/entry/seq")
+                    .and_then(Value::as_i64);
+                self.apply_terminal_close(&canonical_cid, None, seq)?;
+                return Ok(LeaveConversationOutcome {
+                    left_immediately: true,
+                    leave_request_id: None,
+                    rearchived_messages,
+                });
+            }
+            crate::security_policy::LocalLeaveAction::DurableLeaveRequest => {}
+        }
+
+        let prior = local_coords.ok_or_else(|| MLSError::RosterUnverified {
+            conversation_id: canonical_cid.clone(),
+        })?;
+
+        // Check `getConversationState` only as a hint for an existing pending leave request ID,
+        // accepting it ONLY when local verified storage holds an uncancelled
+        // `VerifiedLeaveRequestRecord` for this account and coordinate.
+        if let Ok(resp) = self
             .ds_signed_get(
                 &session_token,
                 &canonical_dev_id,
@@ -3720,176 +3899,56 @@ impl WasmMlsClient {
                 ],
                 &signer,
             )
-            .await?;
-        let state = resp.get("state").unwrap_or(&resp);
-        let prior =
-            chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&canonical_cid))?;
-        if prior["lifecycle"].as_str() != Some("active") {
-            self.apply_terminal_close(&canonical_cid, Some(&prior), None)?;
-            return Ok(LeaveConversationOutcome {
-                left_immediately: true,
-                leave_request_id: None,
-                rearchived_messages,
-            });
-        }
-        let kind = state
-            .get("conversationKind")
-            .or_else(|| state.get("kind"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                MLSError::Cryptography("getConversationState missing conversationKind".into())
-            })?;
-        if !matches!(kind, "direct" | "group") {
-            return Err(MLSError::Cryptography(format!(
-                "unsupported conversationKind `{kind}`"
-            )));
-        }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                MLSError::Cryptography("getConversationState missing participants".into())
-            })?;
-        let Some(own) = participants
-            .iter()
-            .find(|p| p["userDid"].as_str() == Some(self.account_did.as_str()))
-        else {
-            self.apply_terminal_close(&canonical_cid, None, None)?;
-            return Ok(LeaveConversationOutcome {
-                left_immediately: true,
-                leave_request_id: None,
-                rearchived_messages,
-            });
-        };
-        let active_admin =
-            own["status"].as_str() == Some("active") && own["role"].as_str() == Some("admin");
-        let active_participant_count = participants
-            .iter()
-            .filter(|p| matches!(p["status"].as_str(), Some("active" | "pending")))
-            .count();
-        let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
-        if kind == "group" && !close && active_admin {
-            let another_active_admin = participants.iter().any(|p| {
-                p["userDid"].as_str() != Some(self.account_did.as_str())
-                    && p["status"].as_str() == Some("active")
-                    && p["role"].as_str() == Some("admin")
-            });
-            if !another_active_admin {
-                return Err(MLSError::InvalidState("LastAdminCannotLeave".into()));
-            }
-        }
-
-        if close {
-            // Ensure local coordinates exist when closing a conversation whose state was just fetched.
-            let db = self.require_db_mls()?;
-            if db
-                .backend()
-                .get_account_meta(&format!("conversation_coords:{canonical_cid}"))?
-                .is_none()
+            .await
+        {
+            let backend = self.require_db_mls()?.backend();
+            if let Some(existing_id) = resp
+                .get("pendingLeaveRequests")
+                .and_then(Value::as_array)
+                .and_then(|reqs| {
+                    reqs.iter().find_map(|req| {
+                        let is_mine =
+                            req["requesterDid"].as_str() == Some(self.account_did.as_str());
+                        let is_pending = req["status"].as_str() == Some("pending");
+                        let candidate_id =
+                            req["leaveRequestId"].as_str().filter(|s| !s.is_empty())?;
+                        if !is_mine || !is_pending {
+                            return None;
+                        }
+                        let meta_key = crate::security_policy::verified_leave_request_key(
+                            &canonical_cid,
+                            candidate_id,
+                        );
+                        let raw = backend.get_account_meta(&meta_key).ok()??;
+                        let record: crate::security_policy::VerifiedLeaveRequestRecord =
+                            serde_json::from_str(&raw).ok()?;
+                        let canon_record_prior = chat_wire::canonicalize_wire_coordinate(
+                            &record.prior,
+                            Some(&canonical_cid),
+                        )
+                        .ok()?;
+                        crate::security_policy::matches_verified_own_pending_leave(
+                            &record,
+                            &canonical_cid,
+                            candidate_id,
+                            &self.account_did,
+                            &canon_record_prior,
+                            &prior,
+                        )
+                        .then(|| candidate_id.to_owned())
+                    })
+                })
             {
-                let prior_str = serde_json::to_string(&prior)?;
-                db.write_tx(|tx| {
-                    tx.put_account_meta(
-                        &format!("conversation_coords:{canonical_cid}"),
-                        &prior_str,
-                        now_ms(),
-                    )
-                })?;
+                return Ok(LeaveConversationOutcome {
+                    left_immediately: false,
+                    leave_request_id: Some(existing_id),
+                    rearchived_messages,
+                });
             }
-            self.close_conversation_live(&session_token, &canonical_dev_id, &canonical_cid, kind)
-                .await?;
-            return Ok(LeaveConversationOutcome {
-                left_immediately: true,
-                leave_request_id: None,
-                rearchived_messages,
-            });
         }
 
-        let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
         let request_id = uuid::Uuid::new_v4().to_string();
         let key_id = derive_key_id(signer.public());
-        let leaf_count = own
-            .get("leafCount")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                state
-                    .get("leaves")
-                    .and_then(Value::as_array)
-                    .map(|leaves| {
-                        leaves
-                            .iter()
-                            .filter(|l| l["userDid"].as_str() == Some(self.account_did.as_str()))
-                            .count() as u64
-                    })
-                    .unwrap_or(0)
-            });
-
-        if leaf_count == 0 {
-            let mut next = prior.clone();
-            next["stateVersion"] = json!(prior_sv + 1);
-            let zero_body = json!({
-                "$type": "blue.catbird.chat.defs#zeroLeafLeaveBody",
-                "signatureDomain": "CATBIRD-CHAT-LEAVE-ZERO-LEAF\0",
-                "transitionId": request_id,
-                "idempotencyKey": request_id,
-                "actorDid": self.account_did,
-                "actorDeviceId": canonical_dev_id,
-                "keyId": key_id,
-                "authGeneration": auth_gen,
-                "prior": prior,
-                "next": next,
-                "signedAt": chat_wire::now_rfc3339_millis(),
-            });
-            let answer = self
-                .submit_signed_chat_op(
-                    &session_token,
-                    &canonical_dev_id,
-                    Some(auth_gen),
-                    CanonicalOperation::RequestLeave,
-                    &zero_body,
-                    &signer,
-                )
-                .await?;
-            let seq = answer
-                .get("result")
-                .unwrap_or(&answer)
-                .pointer("/entry/seq")
-                .and_then(Value::as_i64);
-            self.apply_terminal_close(&canonical_cid, None, seq)?;
-            return Ok(LeaveConversationOutcome {
-                left_immediately: true,
-                leave_request_id: None,
-                rearchived_messages,
-            });
-        }
-
-        if let Some(existing_id) = resp
-            .get("pendingLeaveRequests")
-            .and_then(Value::as_array)
-            .and_then(|reqs| {
-                reqs.iter().find_map(|req| {
-                    let is_mine = req["requesterDid"].as_str() == Some(self.account_did.as_str());
-                    let is_pending = req["status"].as_str() == Some("pending");
-                    let same_coord = chat_wire::canonicalize_wire_coordinate(
-                        &req["prior"],
-                        Some(&canonical_cid),
-                    )
-                    .ok()
-                    .as_ref()
-                        == Some(&prior);
-                    (is_mine && is_pending && same_coord)
-                        .then(|| req["leaveRequestId"].as_str().map(str::to_owned))
-                        .flatten()
-                })
-            })
-        {
-            return Ok(LeaveConversationOutcome {
-                left_immediately: false,
-                leave_request_id: Some(existing_id),
-                rearchived_messages,
-            });
-        }
-
         let leave_body = json!({
             "$type": "blue.catbird.chat.defs#leaveRequestBody",
             "signatureDomain": "CATBIRD-CHAT-LEAVE-REQUEST\0",
@@ -3921,6 +3980,22 @@ impl WasmMlsClient {
             return Err(MLSError::Cryptography(
                 "unexpected RequestLeave response variant".into(),
             ));
+        }
+        if let Some(seq) = res.pointer("/entry/seq").and_then(Value::as_i64) {
+            let record = crate::security_policy::VerifiedLeaveRequestRecord {
+                conversation_id: canonical_cid.clone(),
+                leave_request_id: request_id.clone(),
+                requester_did: self.account_did.clone(),
+                prior,
+                seq,
+                cancelled: false,
+            };
+            let meta_key =
+                crate::security_policy::verified_leave_request_key(&canonical_cid, &request_id);
+            let encoded = serde_json::to_string(&record)?;
+            let ts = now_ms();
+            self.require_db_mls()?
+                .write_tx(|tx| tx.put_account_meta(&meta_key, &encoded, ts))?;
         }
         Ok(LeaveConversationOutcome {
             left_immediately: false,
@@ -4003,6 +4078,29 @@ impl WasmMlsClient {
         if self.is_conversation_closed(&canonical_cid)? {
             return Ok(0);
         }
+        let (local_kind, prior, local_roster, convo) = {
+            let db = self.require_db_mls()?;
+            let backend = db.backend();
+            let local_kind = backend.get_account_meta(
+                &crate::security_policy::conversation_kind_key(&canonical_cid),
+            )?;
+            if local_kind.as_deref() != Some("group") {
+                return Ok(0);
+            }
+            let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {
+                return Ok(0);
+            };
+            if local_coords["lifecycle"].as_str() != Some("active") {
+                return Ok(0);
+            }
+            let Some(local_roster) = stored_roster(backend, &canonical_cid)? else {
+                return Ok(0);
+            };
+            let Some(convo) = backend.get_conversation(&canonical_cid)? else {
+                return Ok(0);
+            };
+            (local_kind, local_coords, local_roster, convo)
+        };
         let resp = match cached_state_resp {
             Some(resp) => resp,
             None => match self
@@ -4029,80 +4127,102 @@ impl WasmMlsClient {
         else {
             return Ok(0);
         };
-        let state = resp.get("state").unwrap_or(&resp);
-        if state
-            .get("conversationKind")
-            .or_else(|| state.get("kind"))
-            .and_then(Value::as_str)
-            != Some("group")
-        {
-            return Ok(0);
-        }
-        let prior =
-            chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&canonical_cid))?;
-        if prior["lifecycle"].as_str() != Some("active") {
-            return Ok(0);
-        }
-        let local_coords = self.load_or_build_conversation_coords(&canonical_cid)?;
-        if chat_wire::canonicalize_wire_coordinate(&local_coords, Some(&canonical_cid))? != prior {
-            return Ok(0);
-        }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let ts = now_ms();
         let mut sorted_reqs: Vec<&Value> = requests.iter().collect();
         sorted_reqs.sort_by_key(|r| r["requestedAt"].as_str());
-        let chosen = sorted_reqs.into_iter().find_map(|req| {
+        let mut chosen: Option<(String, String)> = None;
+        for req in sorted_reqs {
             if req["status"].as_str() != Some("pending") {
-                return None;
+                continue;
             }
-            let requester_did = req["requesterDid"].as_str()?;
+            let Some(requester_did) = req["requesterDid"].as_str() else {
+                continue;
+            };
             if requester_did == self.account_did {
-                return None;
+                continue;
             }
             if let Some(exp_str) = req["expiresAt"].as_str() {
                 if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
                     if exp_dt.timestamp_millis() <= ts {
-                        return None;
+                        continue;
                     }
                 }
             }
-            let req_prior =
+            let Ok(req_prior) =
                 chat_wire::canonicalize_wire_coordinate(&req["prior"], Some(&canonical_cid))
-                    .ok()?;
+            else {
+                continue;
+            };
             if req_prior != prior {
-                return None;
+                continue;
             }
-            let req_p = participants
-                .iter()
-                .find(|p| p["userDid"].as_str() == Some(requester_did))?;
-            if req_p["status"].as_str() != Some("active") {
-                return None;
+            let Some(leave_request_id) = req["leaveRequestId"].as_str().filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            // Pre-check verified local roster before any `getEntries` fallback network call.
+            let Some(req_row) = local_roster.as_object().and_then(|r| r.get(requester_did)) else {
+                continue;
+            };
+            if req_row["status"].as_str() != Some("active") {
+                continue;
             }
-            if req_p["role"].as_str() == Some("admin") {
-                let other_admin = participants.iter().any(|p| {
-                    p["userDid"].as_str() != Some(requester_did)
-                        && p["status"].as_str() == Some("active")
-                        && p["role"].as_str() == Some("admin")
-                });
+            if req_row["role"].as_str() == Some("admin") {
+                let other_admin =
+                    local_roster
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .any(|(did, row)| {
+                            did != requester_did
+                                && row["status"].as_str() == Some("active")
+                                && row["role"].as_str() == Some("admin")
+                        });
                 if !other_admin {
-                    return None;
+                    continue;
                 }
             }
-            let leave_request_id = req["leaveRequestId"].as_str()?.to_owned();
-            Some((leave_request_id, requester_did.to_owned()))
-        });
+            let Ok(Some(record)) = self
+                .resolve_verified_prior_leave_request(
+                    session_token,
+                    &convo.sequencer_did,
+                    &canonical_cid,
+                    leave_request_id,
+                    i64::MAX,
+                    canonical_dev_id,
+                    signer,
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok(canon_record_prior) =
+                chat_wire::canonicalize_wire_coordinate(&record.prior, Some(&canonical_cid))
+            else {
+                continue;
+            };
+            if crate::security_policy::validate_outbound_leave_fulfillment(
+                &canonical_cid,
+                local_kind.as_deref(),
+                Some(&prior),
+                Some(&local_roster),
+                &self.account_did,
+                requester_did,
+                leave_request_id,
+                Some(&record),
+                Some(&canon_record_prior),
+            )
+            .is_ok()
+            {
+                chosen = Some((leave_request_id.to_owned(), requester_did.to_owned()));
+                break;
+            }
+        }
         let Some((leave_request_id, requester_did)) = chosen else {
             return Ok(0);
         };
 
         let db = self.require_db_mls()?;
-        let Some(convo) = db.backend().get_conversation(&canonical_cid)? else {
-            return Ok(0);
-        };
         let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
         let prior_epoch = prior["epoch"].as_u64().unwrap_or(0);
         let prior_gen = prior["generation"].as_i64().unwrap_or(0);
@@ -4449,7 +4569,7 @@ pub(crate) fn member_root_dids(group: &MlsGroup) -> Result<Vec<String>, MLSError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catbird_mls::payload_types::MLSMessageType;
+    use catbird_mls::MLSMessageType;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -4505,6 +4625,103 @@ mod tests {
         assert_eq!(display["text"], raw_json);
         assert_eq!(frame["messageType"], "text");
         assert_eq!(frame["text"], raw_json);
+    }
+
+    #[wasm_bindgen_test]
+    fn canonical_labyrinth_frame_for_text_preserves_json_looking_text_as_text() {
+        let (plain_display, plain_frame) = canonical_labyrinth_frame_for_text("hello");
+        assert_eq!(
+            serde_json::from_str::<Value>(&plain_display).unwrap()["text"],
+            "hello"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&plain_frame).unwrap()["text"],
+            "hello"
+        );
+
+        let unversioned_reaction = r#"{"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"add"}}"#;
+        // Direct decode through the pinned payload decoder rejects unversioned reaction JSON
+        // because `MLSMessagePayload` requires `version`, while versioned reaction JSON decodes
+        // as `MLSMessageType::Reaction`.
+        assert!(MLSMessagePayload::decode(unversioned_reaction.as_bytes()).is_err());
+        let versioned_reaction = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"add"}}"#;
+        let decoded_versioned = MLSMessagePayload::decode(versioned_reaction.as_bytes())
+            .expect("versioned reaction JSON decodes");
+        assert_eq!(decoded_versioned.version, 1);
+        assert_eq!(decoded_versioned.message_type, MLSMessageType::Reaction);
+        assert_eq!(
+            decoded_versioned
+                .reaction
+                .as_ref()
+                .map(|r| (r.message_id.as_str(), r.emoji.as_str())),
+            Some(("m-1", "❤️"))
+        );
+
+        for raw_json in [r#"{"foo":"bar"}"#, unversioned_reaction, versioned_reaction] {
+            let (display, frame) = canonical_labyrinth_frame_for_text(raw_json);
+            let display_val: Value = serde_json::from_str(&display).unwrap();
+            let frame_val: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(display_val["text"], raw_json);
+            assert_eq!(frame_val["messageType"], "text");
+            assert_eq!(frame_val["text"], raw_json);
+
+            // Round-trip the canonical frame through the pinned payload decoder: JSON-looking
+            // ordinary text (including Catmos's unversioned reaction JSON) stays `Text`.
+            let decoded = MLSMessagePayload::decode(frame.as_bytes())
+                .expect("canonical frame decodes via MLSMessagePayload");
+            assert_eq!(decoded.version, 1);
+            assert_eq!(decoded.message_type, MLSMessageType::Text);
+            assert_eq!(decoded.text.as_deref(), Some(raw_json));
+            assert!(decoded.reaction.is_none());
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn publish_typing_projects_and_signs_canonical_request() {
+        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).expect("ed25519 signer");
+        let key_id = derive_key_id(signer.public());
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let device_id = "22222222-2222-4222-8222-222222222222";
+        let typing_id = "33333333-3333-4333-8333-333333333333";
+        let bytes32 = STANDARD.encode([0x11u8; 32]);
+        let coords = json!({
+            "conversationId": convo_id,
+            "generation": 0,
+            "stateVersion": 1,
+            "groupId": { "$bytes": bytes32 },
+            "epoch": 0,
+            "groupContextHash": { "$bytes": bytes32 },
+            "confirmationTag": { "$bytes": bytes32 },
+            "lifecycle": "active",
+        });
+        let body = crate::interaction_wire::build_typing_body(
+            typing_id,
+            "did:plc:alice",
+            device_id,
+            &key_id,
+            1,
+            coords,
+            true,
+            "2026-12-27T12:00:00.000Z",
+        );
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            "did:plc:alice",
+            device_id,
+            Some(1),
+            CanonicalOperation::PublishTyping,
+            &body,
+            &signer,
+        )
+        .expect("sign publishTyping");
+        assert_eq!(prepared.path, "/xrpc/blue.catbird.chat.publishTyping");
+        let wire: Value =
+            serde_json::from_slice(prepared.body.as_deref().expect("body bytes")).expect("json");
+        assert_eq!(
+            wire["signedRequest"]["body"]["$type"],
+            "blue.catbird.chat.defs#typingBody"
+        );
+        assert_eq!(wire["signedRequest"]["body"]["isTyping"], true);
+        assert!(wire["signedRequest"]["signature"].as_str().is_some());
     }
 
     fn sample_staged_commit(welcome_bytes: Option<Vec<u8>>) -> StagedMlsCommit {

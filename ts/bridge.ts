@@ -5,7 +5,7 @@
  * or `localStorage`).
  *
  * Usage:
- *   import { openMlsClient } from 'catbird-mls-web/ts/bridge'
+ *   import { openMlsClient, checkOptInStatus } from 'catbird-mls-web/ts/bridge'
  *
  *   const client = await openMlsClient({
  *     accountDid: 'did:plc:...',
@@ -153,8 +153,16 @@ export async function getChatDataGeneration(): Promise<string> {
 }
 
 /**
+ * Active Catbird Chat MLS cipher suite name.
+ */
+export async function getCiphersuiteName(): Promise<string> {
+  const wasm = await getWasm()
+  return wasm.catbird_mls_ciphersuite_name()
+}
+
+/**
  * Configure the delivery service base URL and optional `atproto-proxy` DID for
- * standalone public API helpers.
+ * standalone public API helpers such as `checkOptInStatus`.
  */
 export async function configurePublicApi(
   config: PublicApiConfig,
@@ -201,6 +209,13 @@ export async function getProfiles(dids: string[]): Promise<ProfileView[]> {
 export async function searchUsers(query: string): Promise<SearchResult[]> {
   const wasm = await getWasm()
   return (await wasm.catbird_mls_search_users(query)) as SearchResult[]
+}
+
+export async function checkOptInStatus(
+  dids: string[],
+): Promise<OptInStatus[]> {
+  const wasm = await getWasm()
+  return (await wasm.catbird_mls_check_opt_in_status(dids)) as OptInStatus[]
 }
 
 export async function parseInviteLinkUrl(
@@ -373,6 +388,10 @@ export class MlsClientBridge {
 
   setAuthToken(token?: string | null): void {
     this.raw.setAuthToken(token ?? null)
+  }
+
+  setPetrelAuth(auth?: WasmAuthClient | AuthClientBridge | null): void {
+    this.raw.setPetrelAuth(auth ? unwrapAuthClient(auth) : null)
   }
 
   bindPetrelAuth(auth: WasmAuthClient | AuthClientBridge): void {
@@ -738,6 +757,16 @@ export async function resetLocalDatabase(accountDid: string): Promise<void> {
 export async function releaseOpfsLock(): Promise<void> {
   const wasm = await getWasm()
   wasm.WasmMlsClient.releaseOpfsLock()
+}
+
+/**
+ * Best-effort deletion of legacy pre-SQLite `*-credentials` IndexedDB stores.
+ */
+export async function purgeLegacyCredentialDatabases(
+  prefix?: string | null,
+): Promise<void> {
+  const wasm = await getWasm()
+  return wasm.WasmMlsClient.purgeLegacyCredentialDatabases(prefix ?? null)
 }
 
 // ---------------------------------------------------------------------------

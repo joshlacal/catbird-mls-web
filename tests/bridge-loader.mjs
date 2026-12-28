@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import {
 	assertSignerKeyCustody,
+	checkOptInStatus,
 	clearAuth,
 	configurePublicApi,
 	createAuthClient,
 	DEFAULT_PROXY_DID,
 	getChatDataGeneration,
+	getCiphersuiteName,
 	getProfiles,
 	getWasm,
 	openMlsClient,
@@ -82,12 +84,13 @@ describe('getWasm() lazy loader and rejection recovery', () => {
 });
 
 describe('default WASM export wrappers', () => {
-	it('delegates diagnostics, public API config, auth, and profile helpers to default exports', async () => {
+	it('delegates diagnostics, public API config, auth, and opt-in helpers to default exports', async () => {
 		const calls = [];
 		const fakeMod = {
 			default: async () => {},
 			catbird_mls_ping: () => 'catbird-mls-web ready',
 			catbird_mls_chat_data_generation: () => '2026-12-pq0010',
+			catbird_mls_ciphersuite_name: () => 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519',
 			catbird_mls_configure_public_api: (baseUrl, proxyDid) => {
 				calls.push(['configure_public_api', baseUrl, proxyDid]);
 			},
@@ -99,17 +102,25 @@ describe('default WASM export wrappers', () => {
 			},
 			catbird_mls_get_profiles: async (dids) => dids.map((did) => ({ did, handle: `${did}.bsky.social` })),
 			catbird_mls_search_users: async (q) => [{ did: 'did:plc:alice', handle: `${q}.bsky.social` }],
+			catbird_mls_check_opt_in_status: async (dids) =>
+				dids.map((did) => ({ did, optedIn: did === 'did:plc:alice' })),
 		};
 		setWasmImporter(async () => fakeMod);
 
 		assert.equal(await ping(), 'catbird-mls-web ready');
 		assert.equal(await getChatDataGeneration(), '2026-12-pq0010');
+		assert.equal(await getCiphersuiteName(), 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519');
 
 		await configurePublicApi({ baseUrl: 'https://chat.catbird.blue' });
 		await setAuth('did:plc:alice', 'tok-123', {
 			baseUrl: 'https://chat.catbird.blue',
 			proxyDid: DEFAULT_PROXY_DID,
 		});
+		const optIn = await checkOptInStatus(['did:plc:alice', 'did:plc:bob']);
+		assert.deepEqual(optIn, [
+			{ did: 'did:plc:alice', optedIn: true },
+			{ did: 'did:plc:bob', optedIn: false },
+		]);
 		const profiles = await getProfiles(['did:plc:alice']);
 		assert.equal(profiles.length, 1);
 		const users = await searchUsers('alice');

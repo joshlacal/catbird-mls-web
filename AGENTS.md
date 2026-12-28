@@ -50,7 +50,7 @@ The generated `pkg/catbird_mls_web.d.ts` is the **single source of truth** for t
 
 ### Default helper exports
 
-In addition to `WasmMlsClient`, the default package exports selected flat helpers in `src/lib.rs` and `src/browser_exports.rs`: `init` (`#[wasm_bindgen(start)]` panic hook), `catbird_mls_ping()`, `catbird_mls_chat_data_generation()`, `catbird_mls_release_opfs_lock()`, `catbird_mls_configure_public_api(base_url, proxy_did)`, `catbird_mls_set_auth(did, token)`, `catbird_mls_clear_auth()`, `catbird_mls_get_profiles`, and `catbird_mls_search_users`.
+In addition to `WasmMlsClient`, the default package exports selected flat helpers in `src/lib.rs` and `src/browser_exports.rs`: `init` (`#[wasm_bindgen(start)]` panic hook), `catbird_mls_ping()`, `catbird_mls_chat_data_generation()`, `catbird_mls_ciphersuite_name()`, `catbird_mls_release_opfs_lock()`, `catbird_mls_configure_public_api(base_url, proxy_did)`, `catbird_mls_set_auth(did, token)`, `catbird_mls_clear_auth()`, `catbird_mls_get_profiles`, `catbird_mls_search_users`, and `catbird_mls_check_opt_in_status`.
 
 ### Default browser client (`WasmMlsClient`)
 

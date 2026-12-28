@@ -28,13 +28,10 @@ use catbird_mls::MLSError;
 
 use crate::protocol::CIPHERSUITE;
 use crate::sqlite_conn::SqliteConn;
+use crate::wasm_util::{random_array, to_js_val, uuid_v4, TimerGuard};
 
 pub(crate) fn mls_to_js_err(err: MLSError) -> JsValue {
     JsValue::from_str(&err.to_string())
-}
-
-fn to_js_val<T: serde::Serialize>(val: &T) -> Result<JsValue, JsValue> {
-    serde_wasm_bindgen::to_value(val).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// The conversation Space of `cid` at `generation`, hosted by its sequencer.
@@ -48,11 +45,6 @@ pub(crate) fn now_ms() -> i64 {
 
 pub(crate) fn now_secs() -> u64 {
     (js_sys::Date::now() / 1000.0).max(0.0) as u64
-}
-
-pub(crate) fn uuid_v4(value: &str) -> Option<uuid::Uuid> {
-    let uuid = uuid::Uuid::parse_str(value.trim()).ok()?;
-    (uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122).then_some(uuid)
 }
 
 pub(crate) struct PendingOtcInitiator {
@@ -1332,8 +1324,7 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)?;
         let offer = generate_otc_offer().map_err(mls_to_js_err)?;
         let ts = now_ms();
-        let mut salt = [0u8; 16];
-        let _ = getrandom::getrandom(&mut salt);
+        let salt: [u8; 16] = random_array().map_err(mls_to_js_err)?;
         let mut hasher = Sha256::new();
         hasher.update(b"catbird.otc.offer.v1\0");
         hasher.update(salt);
@@ -1673,7 +1664,7 @@ pub(crate) async fn purge_legacy_credential_idb_best_effort(extra_prefix: Option
         let mut on_success_slot = None;
         let mut on_error_slot = None;
         let mut on_blocked_slot = None;
-        let mut timer_id = JsValue::UNDEFINED;
+        let mut timer_guard = None;
         let promise = js_sys::Promise::new(&mut |resolve, _reject| {
             let r1 = resolve.clone();
             let r2 = resolve.clone();
@@ -1693,28 +1684,14 @@ pub(crate) async fn purge_legacy_credential_idb_best_effort(extra_prefix: Option
             on_success_slot = Some(on_success);
             on_error_slot = Some(on_error);
             on_blocked_slot = Some(on_blocked);
-            if let Ok(set_timeout) =
-                js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
-            {
-                if let Ok(id) =
-                    set_timeout.call2(&JsValue::NULL, &resolve, &JsValue::from_f64(250.0))
-                {
-                    timer_id = id;
-                }
+            if let Some(guard) = TimerGuard::set_timeout(&resolve, 250.0) {
+                timer_guard = Some(guard);
             } else {
                 let _ = resolve.call0(&JsValue::NULL);
             }
         });
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-        if !timer_id.is_undefined() {
-            if let Ok(clear_timeout) =
-                js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
-            {
-                let _ = clear_timeout.call1(&JsValue::NULL, &timer_id);
-            }
-        }
+        drop(timer_guard);
         req.set_onsuccess(None);
         req.set_onerror(None);
         req.set_onblocked(None);
@@ -2404,7 +2381,7 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
 
 #[cfg(test)]
 mod tests {
-    use super::uuid_v4;
+    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -2413,6 +2390,36 @@ mod tests {
             uuid_v4("00000000-0000-4000-8000-00000000E001"),
             uuid_v4("00000000-0000-4000-8000-00000000e001")
         );
+        assert_eq!(
+            uuid_v4("  00000000-0000-4000-8000-00000000e001  "),
+            uuid_v4("00000000-0000-4000-8000-00000000e001")
+        );
         assert!(uuid_v4("00000000-0000-1000-8000-00000000e001").is_none());
+        assert!(uuid_v4("not-a-uuid").is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn require_uuid_v4_reports_field_name_on_invalid_input() {
+        let valid = require_uuid_v4("00000000-0000-4000-8000-00000000e001", "conversationId")
+            .expect("valid UUIDv4");
+        assert_eq!(
+            valid.hyphenated().to_string(),
+            "00000000-0000-4000-8000-00000000e001"
+        );
+        let err =
+            require_uuid_v4("00000000-0000-1000-8000-00000000e001", "conversationId").unwrap_err();
+        assert!(
+            err.to_string().contains("conversationId must be a UUIDv4"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn random_array_produces_non_trivial_entropy() {
+        let a: [u8; 32] = random_array().expect("32-byte random array");
+        let b: [u8; 32] = random_array().expect("second 32-byte random array");
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

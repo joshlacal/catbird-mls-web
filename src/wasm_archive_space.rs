@@ -713,13 +713,12 @@ impl WebArchiveGateway {
         nsid: &str,
         body: Vec<u8>,
     ) -> Result<LabyrinthSpaceResponse, String> {
-        let (token, from_cache) = self
+        let token = self
             .client
-            .mint_ds_auth_token_with_cache_flag(&self.session_token, nsid)
+            .mint_ds_auth_token(&self.session_token, nsid)
             .await
             .map_err(|e| e.to_string())?;
         let url = format!("{}/xrpc/{nsid}", self.client.ds_base());
-        let retry_body = from_cache.then(|| body.clone());
         let req = self
             .client
             .http
@@ -727,24 +726,7 @@ impl WebArchiveGateway {
             .bearer_auth(token)
             .header("content-type", "application/json")
             .body(body);
-        let response = Self::send_space(req).await?;
-        if let Some(retry_body) = retry_body.filter(|_| matches!(response.status, 401 | 403)) {
-            self.client.evict_ds_auth_token(&self.session_token, nsid);
-            let fresh_token = self
-                .client
-                .mint_ds_auth_token(&self.session_token, nsid)
-                .await
-                .map_err(|e| e.to_string())?;
-            let retry_req = self
-                .client
-                .http
-                .post(&url)
-                .bearer_auth(fresh_token)
-                .header("content-type", "application/json")
-                .body(retry_body);
-            return Self::send_space(retry_req).await;
-        }
-        Ok(response)
+        Self::send_space(req).await
     }
 
     async fn send_space(
@@ -2500,6 +2482,7 @@ fn decode_component(input: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use atproto_spaces::star::VerifiedStarRecord;
+    use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -2700,5 +2683,135 @@ mod tests {
         assert!(gateway
             .cached_space_credential_expires_at(&parsed_space, false)
             .is_none());
+    }
+
+    #[wasm_bindgen(inline_js = r#"
+let prevFetch;
+let relayFx;
+export function installRelaySingleUseFixture() {
+  prevFetch = globalThis.fetch;
+  relayFx = { seq: 0, authCalls: 0, relayCalls: 0, used: new Set(), bearers: [] };
+  globalThis.fetch = async (request) => {
+    const reply = (body, status = 200) => {
+      const r = new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+      Object.defineProperty(r, 'url', { value: request.url });
+      return r;
+    };
+    const url = new URL(request.url);
+    const nsid = url.pathname.replace('/xrpc/', '');
+    if (nsid === 'com.atproto.server.getServiceAuth') {
+      if (url.searchParams.get('lxm') !== 'blue.catbird.chat.relaySpaceRead') {
+        return reply({ error: 'InvalidRequest', message: 'unexpected lxm' }, 400);
+      }
+      relayFx.authCalls += 1;
+      relayFx.seq += 1;
+      return reply({ token: `relay-single-use-${relayFx.seq}` });
+    }
+    if (nsid === 'blue.catbird.chat.relaySpaceRead') {
+      relayFx.relayCalls += 1;
+      const auth = request.headers.get('authorization') || '';
+      relayFx.bearers.push(auth);
+      if (!auth.startsWith('Bearer relay-single-use-') || relayFx.used.has(auth)) {
+        return reply({ error: 'InvalidToken', message: 'ENFORCE_JTI replay rejected' }, 401);
+      }
+      relayFx.used.add(auth);
+      return reply({ ok: true, attempt: relayFx.relayCalls });
+    }
+    return reply({ error: 'NotFound', message: nsid }, 404);
+  };
+}
+export function relayFixtureStatsJson() {
+  return JSON.stringify({
+    authCalls: relayFx.authCalls,
+    relayCalls: relayFx.relayCalls,
+    bearers: relayFx.bearers,
+  });
+}
+export function restoreRelaySingleUseFixture() {
+  globalThis.fetch = prevFetch;
+}
+"#)]
+    extern "C" {
+        fn installRelaySingleUseFixture();
+        fn relayFixtureStatsJson() -> String;
+        fn restoreRelaySingleUseFixture();
+    }
+
+    struct RestoreRelaySingleUseFixture;
+    impl Drop for RestoreRelaySingleUseFixture {
+        fn drop(&mut self) {
+            restoreRelaySingleUseFixture();
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn relay_space_read_issues_fresh_single_use_credentials_per_request() {
+        installRelaySingleUseFixture();
+        let _restore = RestoreRelaySingleUseFixture;
+
+        let client = crate::WasmMlsClient::open_in_memory_for_test(
+            "did:plc:aliceaaaaaaaaaaaaaaaaaaa".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            "did:web:ds.catbird.test".into(),
+            "https://ds.catbird.test".into(),
+            "https://pds.catbird.test".into(),
+            "22".repeat(32),
+        )
+        .expect("open in-memory client");
+        client.set_auth_token(Some("session-token-1".into()));
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::protocol::CIPHERSUITE.signature_algorithm(),
+        )
+        .expect("generate signer");
+        let db = client.require_db_mls().expect("db");
+        let ts = now_secs() as i64 * 1000;
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state(
+                "device_signer_json",
+                &serde_json::to_vec(&signer).expect("serialize signer"),
+                ts,
+            )?;
+            tx.put_account_meta("auth_generation", "1", ts)?;
+            Ok(())
+        })
+        .expect("seed enrolled signer");
+        let (_, gateway) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("build archive gateway");
+
+        let first = gateway
+            .ds_space_post(
+                "blue.catbird.chat.relaySpaceRead",
+                br#"{"read":1}"#.to_vec(),
+            )
+            .await
+            .expect("first relaySpaceRead must succeed");
+        assert_eq!(first.status, 200);
+
+        let second = gateway
+            .ds_space_post(
+                "blue.catbird.chat.relaySpaceRead",
+                br#"{"read":2}"#.to_vec(),
+            )
+            .await
+            .expect("second consecutive relaySpaceRead must succeed on first attempt");
+        assert_eq!(second.status, 200);
+
+        let stats: Value = serde_json::from_str(&relayFixtureStatsJson()).expect("stats json");
+        assert_eq!(stats["authCalls"].as_u64(), Some(2));
+        assert_eq!(stats["relayCalls"].as_u64(), Some(2));
+        let bearers: Vec<&str> = stats["bearers"]
+            .as_array()
+            .expect("bearers array")
+            .iter()
+            .map(|v| v.as_str().expect("bearer string"))
+            .collect();
+        assert_eq!(
+            bearers,
+            vec!["Bearer relay-single-use-1", "Bearer relay-single-use-2"]
+        );
     }
 }

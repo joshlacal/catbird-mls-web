@@ -229,19 +229,18 @@ impl WebArchiveGateway {
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
     ) -> Result<GatewayResponse, String> {
-        let (token, from_cache) = self
+        let token = self
             .client
-            .mint_ds_auth_token_with_cache_flag(&self.session_token, nsid)
+            .mint_ds_auth_token(&self.session_token, nsid)
             .await
             .map_err(|e| e.to_string())?;
         let http_method =
             reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
         let url = format!("{}{path}", self.client.ds_base());
-        let retry_parts = from_cache.then(|| (headers.clone(), body.clone()));
         let mut request = self
             .client
             .http
-            .request(http_method.clone(), &url)
+            .request(http_method, &url)
             .bearer_auth(token);
         for (name, value) in headers {
             request = request.header(name, value);
@@ -251,32 +250,7 @@ impl WebArchiveGateway {
                 .header("content-type", "application/json")
                 .body(body);
         }
-        let response = Self::send(request).await?;
-        if let Some((retry_headers, retry_body)) =
-            retry_parts.filter(|_| matches!(response.status, 401 | 403))
-        {
-            self.client.evict_ds_auth_token(&self.session_token, nsid);
-            let fresh_token = self
-                .client
-                .mint_ds_auth_token(&self.session_token, nsid)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut retry_req = self
-                .client
-                .http
-                .request(http_method, &url)
-                .bearer_auth(fresh_token);
-            for (name, value) in retry_headers {
-                retry_req = retry_req.header(name, value);
-            }
-            if let Some(retry_body) = retry_body {
-                retry_req = retry_req
-                    .header("content-type", "application/json")
-                    .body(retry_body);
-            }
-            return Self::send(retry_req).await;
-        }
-        Ok(response)
+        Self::send(request).await
     }
 
     async fn verify_peer_mailbox_keys_car_proof(
@@ -5467,7 +5441,6 @@ impl WasmMlsClient {
             last_read_states: RefCell::new(std::collections::HashMap::new()),
             warm_send_auth: Rc::clone(&self.warm_send_auth),
             warming_send_auth: Rc::clone(&self.warming_send_auth),
-            ds_service_auth_cache: Rc::clone(&self.ds_service_auth_cache),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
             archive_gateway_generation: Rc::clone(&self.archive_gateway_generation),

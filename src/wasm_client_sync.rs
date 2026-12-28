@@ -1331,33 +1331,6 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
     result.map_err(|err| (err, undecryptable))
 }
 
-pub(crate) fn is_cacheable_ds_auth_nsid(nsid: &str) -> bool {
-    nsid == "blue.catbird.chat.relaySpaceRead"
-}
-
-pub(crate) fn ds_service_auth_expiry_ms(token: &str, minted_at_ms: i64) -> Option<i64> {
-    const DS_AUTH_MAX_TTL_MS: i64 = 40_000;
-    const DS_AUTH_DEFAULT_TTL_MS: i64 = 30_000;
-    const DS_AUTH_SAFETY_MARGIN_MS: i64 = 10_000;
-
-    let mut parts = token.split('.');
-    if let (Some(_header), Some(payload), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    {
-        if let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) {
-            if let Ok(claims) = serde_json::from_slice::<Value>(&decoded) {
-                if let Some(exp_secs) = claims.get("exp").and_then(Value::as_u64) {
-                    let exp_ms = i64::try_from(exp_secs).ok()?.saturating_mul(1_000);
-                    let safe_exp = exp_ms.saturating_sub(DS_AUTH_SAFETY_MARGIN_MS);
-                    let capped = safe_exp.min(minted_at_ms.saturating_add(DS_AUTH_MAX_TTL_MS));
-                    return (capped > minted_at_ms).then_some(capped);
-                }
-            }
-        }
-    }
-    Some(minted_at_ms.saturating_add(DS_AUTH_DEFAULT_TTL_MS))
-}
-
 impl WasmMlsClient {
     pub(crate) fn effective_auth_token(&self) -> Option<String> {
         if self.petrel_auth.borrow().is_some() {
@@ -1552,19 +1525,13 @@ impl WasmMlsClient {
         Ok(true)
     }
 
-    pub(crate) fn evict_ds_auth_token(&self, session_token: &str, nsid: &str) {
-        let cache_key = (self.send_auth_scope_key(session_token), nsid.to_owned());
-        self.ds_service_auth_cache.borrow_mut().remove(&cache_key);
-    }
-
-    pub(crate) async fn mint_ds_auth_token_with_cache_flag(
+    pub(crate) async fn mint_ds_auth_token(
         &self,
         session_token: &str,
         nsid: &str,
-    ) -> Result<(String, bool), MLSError> {
+    ) -> Result<String, MLSError> {
         const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
         const WARM_MAX_AGE_MS: i64 = 40_000;
-        const MAX_CACHED_DS_AUTH_TOKENS: usize = 64;
 
         if nsid == SEND_MESSAGE_NSID {
             if let Some(warm) = self.warm_send_auth.borrow_mut().take() {
@@ -1572,66 +1539,12 @@ impl WasmMlsClient {
                 if warm.scope_key == self.send_auth_scope_key(session_token)
                     && (0..WARM_MAX_AGE_MS).contains(&age_ms)
                 {
-                    return Ok(((*warm.token).clone(), false));
+                    return Ok((*warm.token).clone());
                 }
             }
         }
-        let cacheable = is_cacheable_ds_auth_nsid(nsid);
-        let scope_key = if cacheable {
-            let scope_key = self.send_auth_scope_key(session_token);
-            let cache_key = (scope_key.clone(), nsid.to_owned());
-            let now = now_ms();
-            let hit = self
-                .ds_service_auth_cache
-                .borrow()
-                .get(&cache_key)
-                .filter(|entry| now < entry.expires_at_ms)
-                .map(|entry| (*entry.token).clone());
-            if let Some(token) = hit {
-                return Ok((token, true));
-            }
-            Some(scope_key)
-        } else {
-            None
-        };
-        let minted_at_ms = now_ms();
         let (tok, _) = self.mint_fresh_ds_auth_token(session_token, nsid).await?;
-        if let Some(scope_key) = scope_key {
-            // Re-check scope after `.await` so a rotated session never caches under an old scope.
-            if self.send_auth_scope_key(session_token) == scope_key {
-                if let Some(expires_at_ms) = ds_service_auth_expiry_ms(&tok, minted_at_ms) {
-                    let now = now_ms();
-                    if now < expires_at_ms {
-                        let cache_key = (scope_key, nsid.to_owned());
-                        let mut cache = self.ds_service_auth_cache.borrow_mut();
-                        if cache.len() >= MAX_CACHED_DS_AUTH_TOKENS {
-                            cache.retain(|_, entry| now < entry.expires_at_ms);
-                            if cache.len() >= MAX_CACHED_DS_AUTH_TOKENS {
-                                cache.clear();
-                            }
-                        }
-                        cache.insert(
-                            cache_key,
-                            crate::wasm_client::CachedDsServiceAuth {
-                                token: zeroize::Zeroizing::new(tok.clone()),
-                                expires_at_ms,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        Ok((tok, false))
-    }
-
-    pub(crate) async fn mint_ds_auth_token(
-        &self,
-        session_token: &str,
-        nsid: &str,
-    ) -> Result<String, MLSError> {
-        self.mint_ds_auth_token_with_cache_flag(session_token, nsid)
-            .await
-            .map(|(tok, _)| tok)
+        Ok(tok)
     }
 
     pub(crate) async fn ds_post_json(
@@ -10780,44 +10693,6 @@ impl WasmMlsClient {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
-
-    #[wasm_bindgen_test]
-    fn ds_service_auth_cache_rules_and_ttl_safety_window() {
-        assert!(is_cacheable_ds_auth_nsid(
-            "blue.catbird.chat.relaySpaceRead"
-        ));
-        assert!(!is_cacheable_ds_auth_nsid("blue.catbird.chat.sendMessage"));
-        assert!(!is_cacheable_ds_auth_nsid(
-            "blue.catbird.chat.relaySpaceCredential"
-        ));
-
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"alg":"ES256","typ":"JWT"}"#);
-        let now = 1_700_000_000_000i64;
-        // 60s expiry -> 10s safety margin gives 50s, capped at 40s.
-        let payload_60 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"exp":{}}}"#, (now / 1_000) + 60));
-        let jwt_60 = format!("{header}.{payload_60}.sig");
-        assert_eq!(ds_service_auth_expiry_ms(&jwt_60, now), Some(now + 40_000));
-
-        // 25s expiry -> 10s safety margin gives 15s (below 40s cap).
-        let payload_25 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"exp":{}}}"#, (now / 1_000) + 25));
-        let jwt_25 = format!("{header}.{payload_25}.sig");
-        assert_eq!(ds_service_auth_expiry_ms(&jwt_25, now), Some(now + 15_000));
-
-        // 8s expiry -> inside 10s safety margin, must not cache.
-        let payload_8 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"exp":{}}}"#, (now / 1_000) + 8));
-        let jwt_8 = format!("{header}.{payload_8}.sig");
-        assert_eq!(ds_service_auth_expiry_ms(&jwt_8, now), None);
-
-        // Opaque token falls back to 30s default TTL.
-        assert_eq!(
-            ds_service_auth_expiry_ms("opaque-token", now),
-            Some(now + 30_000)
-        );
-    }
 
     #[wasm_bindgen_test]
     fn inventory_refusal_must_match_method_status_and_code() {

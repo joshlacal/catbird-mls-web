@@ -77,14 +77,6 @@ pub(crate) struct WarmSendServiceAuth {
     pub(crate) minted_at_ms: i64,
 }
 
-#[derive(Clone)]
-pub(crate) struct CachedDsServiceAuth {
-    pub(crate) token: Zeroizing<String>,
-    pub(crate) expires_at_ms: i64,
-}
-
-pub(crate) type DsServiceAuthCacheKey = (String, String);
-
 pub(crate) struct CachedArchiveGateway {
     pub(crate) generation: u64,
     pub(crate) scope_key: String,
@@ -159,8 +151,6 @@ pub struct WasmMlsClient {
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
     pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
     pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
-    pub(crate) ds_service_auth_cache:
-        Rc<RefCell<HashMap<DsServiceAuthCacheKey, CachedDsServiceAuth>>>,
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
@@ -262,7 +252,6 @@ impl WasmMlsClient {
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
-        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
@@ -313,7 +302,6 @@ impl WasmMlsClient {
         let changed = *self.auth_token.borrow() != cleaned;
         if changed || cleaned.is_none() {
             *self.warm_send_auth.borrow_mut() = None;
-            self.ds_service_auth_cache.borrow_mut().clear();
             self.space_credential_cache.borrow_mut().clear();
             self.invalidate_archive_gateway();
         }
@@ -333,7 +321,6 @@ impl WasmMlsClient {
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
         *self.warm_send_auth.borrow_mut() = None;
-        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         if inner.is_none() {
@@ -366,7 +353,6 @@ impl WasmMlsClient {
             return;
         }
         *self.warm_send_auth.borrow_mut() = None;
-        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
@@ -376,7 +362,6 @@ impl WasmMlsClient {
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
-        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         self.last_read_states.borrow_mut().clear();
@@ -1492,7 +1477,6 @@ impl WasmMlsClient {
     pub fn close(&mut self) {
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
-        self.ds_service_auth_cache.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
@@ -1651,7 +1635,6 @@ impl WasmMlsClient {
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
-            ds_service_auth_cache: Rc::new(RefCell::new(HashMap::new())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
@@ -1708,7 +1691,6 @@ impl WasmMlsClient {
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
-            ds_service_auth_cache: Rc::new(RefCell::new(HashMap::new())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),

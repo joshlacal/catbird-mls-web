@@ -2139,12 +2139,14 @@ impl WasmMlsClient {
                 .to_ascii_lowercase()
                 .starts_with("audio/");
         let embed = if is_audio {
+            let canonical_mime = crate::security_policy::validate_audio_mime(&uploaded.mime_type)
+                .map_err(MLSError::invalid_input)?;
             MLSEmbedData::audio(MLSAudioEmbed {
                 blob_id: uploaded.locator.clone(),
                 key: uploaded.symmetric_key.clone(),
                 iv: uploaded.iv.clone(),
                 sha256: sha256_hex,
-                content_type: uploaded.mime_type.clone(),
+                content_type: canonical_mime,
                 size: uploaded.ciphertext_size,
                 duration_ms: duration_ms.unwrap_or(1_000),
                 waveform: waveform.unwrap_or_default(),

@@ -1200,8 +1200,10 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         };
         let app_bytes = app_msg.into_bytes();
         let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
-        let (_display_body, json_str, verified_commitment_opt, original_sender_attestation) =
+        let (_display_body, raw_json_str, verified_commitment_opt, original_sender_attestation) =
             extract_plaintext_body_and_verify_aad(&app_bytes, &aad_bytes)?;
+        let json_str =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_json_str).into_owned();
         let verified_commitment = verified_commitment_opt.ok_or_else(|| {
             MLSError::Cryptography(
                 "I13: applicationEntry missing verified AAD archiveCommitment".into(),
@@ -1985,6 +1987,7 @@ impl WasmMlsClient {
                     let meta_json = serde_json::to_string(&meta).map_err(|e| {
                         MLSError::Internal(format!("serialize DID document cache meta: {e}"))
                     })?;
+                    let mut identity_changed = false;
                     db.write_tx(|tx| {
                         let previous = tx
                             .get_account_meta(&did_doc_meta_key(clean_did))?
@@ -1993,10 +1996,18 @@ impl WasmMlsClient {
                             .and_then(|meta| meta.atproto_key);
                         if previous.is_some() && previous != current_atproto_key {
                             tx.put_account_meta(&did_identity_changed_key(clean_did), "1", now)?;
+                            identity_changed = true;
                         }
                         tx.put_account_meta(&did_doc_cache_key(clean_did), doc_text, now)?;
                         tx.put_account_meta(&did_doc_meta_key(clean_did), &meta_json, now)
                     })?;
+                    if identity_changed {
+                        self.notify_platform_change(
+                            catbird_mls::client::traits::PlatformChangeEvent::PeerIdentityKeyChanged {
+                                peer_did: clean_did.to_owned(),
+                            },
+                        );
+                    }
                 }
                 return Ok(Some(doc_bytes));
             }
@@ -8151,7 +8162,8 @@ impl WasmMlsClient {
             }
         }
         let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
+        let mut leaf_events: Vec<catbird_mls::client::traits::PlatformChangeEvent> = Vec::new();
+        let kicked = self.require_db_mls()?.write_tx(|tx| {
             let mut c = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -8308,6 +8320,42 @@ impl WasmMlsClient {
                                 && member.credential.serialized_content() == own_leaf.as_slice()
                         })
                     });
+                if !kicked {
+                    for add_prop in staged.add_proposals() {
+                        let leaf_node = add_prop.add_proposal().key_package().leaf_node();
+                        if let Ok((added_did, added_dev)) =
+                            crate::security_policy::split_leaf_credential(
+                                leaf_node.credential().serialized_content(),
+                            )
+                        {
+                            if added_did == self.account_did {
+                                if added_dev != canonical_dev_id {
+                                    let expected_hex =
+                                        hex::encode(leaf_node.signature_key().as_slice());
+                                    let recognized = tx.get_account_meta(&format!(
+                                        "recognized_own_device:{added_dev}"
+                                    ))?;
+                                    if recognized.as_deref() != Some(expected_hex.as_str()) {
+                                        leaf_events.push(
+                                            catbird_mls::client::traits::PlatformChangeEvent::UnexpectedOwnLeafAdded {
+                                                conversation_id: cid.to_owned(),
+                                                device_id: added_dev,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                leaf_events.push(
+                                    catbird_mls::client::traits::PlatformChangeEvent::PeerDeviceAdded {
+                                        conversation_id: cid.to_owned(),
+                                        peer_did: added_did,
+                                        device_id: added_dev,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 group
                     .merge_staged_commit(&provider, *staged)
                     .map_err(|e| refused(&format!("merge: {e:?}")))?;
@@ -8413,7 +8461,11 @@ impl WasmMlsClient {
             c.updated_at_ms = ts;
             tx.upsert_conversation(&c)?;
             Ok(kicked)
-        })
+        })?;
+        for event in leaf_events {
+            self.notify_platform_change(event);
+        }
+        Ok(kicked)
     }
 
     #[allow(clippy::too_many_arguments)]

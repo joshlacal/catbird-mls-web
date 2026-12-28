@@ -2054,7 +2054,7 @@ mod tests {
     use catbird_mls::storage::driver_wasm::WasmAccountDb;
     use openmls_basic_credential::SignatureKeyPair;
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::rc::Rc;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -2178,6 +2178,8 @@ export function restoreInviteFetchMock() {
             archive_gateway_generation: Rc::new(Cell::new(0)),
             archive_gateway: Rc::new(RefCell::new(None)),
             mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
         }

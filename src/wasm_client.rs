@@ -157,6 +157,8 @@ pub struct WasmMlsClient {
     pub(crate) archive_gateway_generation: Rc<std::cell::Cell<u64>>,
     pub(crate) archive_gateway: Rc<RefCell<Option<CachedArchiveGateway>>>,
     pub(crate) mailbox_session: Rc<futures_util::lock::Mutex<Option<CachedMailboxSession>>>,
+    pub(crate) platform_change_observer: Rc<RefCell<Option<js_sys::Function>>>,
+    pub(crate) reported_unrecognized_own_devices: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
 }
@@ -255,6 +257,8 @@ impl WasmMlsClient {
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
+        *self.platform_change_observer.borrow_mut() = None;
+        self.reported_unrecognized_own_devices.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
@@ -1355,6 +1359,25 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = restoreConversationFromOwnerMailbox)]
+    pub async fn restore_conversation_from_owner_mailbox(
+        &self,
+        conversation_id: String,
+    ) -> Result<u32, JsValue> {
+        self.restore_conversation_from_owner_mailbox_impl(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = restoreArchivedConversations)]
+    pub async fn restore_archived_conversations(&self) -> Result<JsValue, JsValue> {
+        let summary = self
+            .restore_archived_conversations_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&summary)
+    }
+
     #[wasm_bindgen(js_name = getReadState)]
     pub async fn get_read_state(&self, conversation_id: String) -> Result<JsValue, JsValue> {
         let out = self
@@ -1509,6 +1532,54 @@ impl WasmMlsClient {
         self.repin_peer_impl(&peer_did, confirmed_head)
             .await
             .map_err(mls_to_js_err)
+    }
+
+    /// Register or clear the JS observer callback receiving desktop-compatible
+    /// `PlatformChangeEvent` JSON payloads (`P0 S4`).
+    #[wasm_bindgen(js_name = setPlatformChangeObserver)]
+    pub fn set_platform_change_observer(&self, callback: Option<js_sys::Function>) {
+        *self.platform_change_observer.borrow_mut() = callback;
+    }
+
+    /// Persist or clear the read-only firehose witness base URL in OPFS `account_meta` (`P0 S4`).
+    #[wasm_bindgen(js_name = setWitnessEndpoint)]
+    pub fn set_witness_endpoint(&self, endpoint: Option<String>) -> Result<(), JsValue> {
+        let db = self.require_db()?;
+        let cleaned = endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(catbird_mls::client::witness::validate_witness_endpoint)
+            .transpose()
+            .map_err(mls_to_js_err)?;
+        let ts = now_ms();
+        db.write_tx(|tx| match cleaned.as_deref() {
+            Some(url) => tx.put_account_meta(
+                catbird_mls::client::witness::WITNESS_ENDPOINT_META_KEY,
+                url,
+                ts,
+            ),
+            None => tx.delete_account_meta(catbird_mls::client::witness::WITNESS_ENDPOINT_META_KEY),
+        })
+        .map_err(mls_to_js_err)
+    }
+
+    /// Cross-check verified PDS `authorized_device_keys:{did}` from OPFS SQLite against the
+    /// configured firehose witness snapshot (`P0 S4` / `Y-6`).
+    ///
+    /// Fails safely with `witness_available: false` whenever the witness endpoint is unset,
+    /// invalid, unreachable, returns a non-OK HTTP status, or returns malformed JSON.
+    #[wasm_bindgen(js_name = crossCheckWitness)]
+    pub async fn cross_check_witness(
+        &self,
+        target_did: Option<String>,
+        endpoint_override: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let report = self
+            .cross_check_witness_impl(target_did.as_deref(), endpoint_override.as_deref())
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&report)
     }
 
     #[wasm_bindgen(js_name = revokeLabyrinthDevice)]
@@ -1715,6 +1786,8 @@ impl WasmMlsClient {
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
             archive_gateway: Rc::new(RefCell::new(None)),
             mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset,
             pending_erasure_db_path: None,
         })
@@ -1773,9 +1846,174 @@ impl WasmMlsClient {
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
             archive_gateway: Rc::new(RefCell::new(None)),
             mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
         })
+    }
+
+    /// Emit a desktop-compatible `PlatformChangeEvent` JSON value to the registered JS observer.
+    ///
+    /// Clones the callback handle before invoking so no `RefCell` borrow is ever held across JS
+    /// execution, and swallows JS callback errors so observer failures never abort MLS sync.
+    pub(crate) fn notify_platform_change(
+        &self,
+        event: catbird_mls::client::traits::PlatformChangeEvent,
+    ) {
+        let callback = self.platform_change_observer.borrow().clone();
+        let Some(callback) = callback else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string(&event) else {
+            return;
+        };
+        let Ok(js_payload) = js_sys::JSON::parse(&json) else {
+            return;
+        };
+        if let Err(err) = callback.call1(&JsValue::NULL, &js_payload) {
+            tracing::warn!(?err, "platform change observer callback threw in JS");
+        }
+    }
+
+    /// Report an unrecognized own device once per handle session, matching desktop
+    /// `CatbirdMlsClient::notify_unrecognized_own_device`.
+    pub(crate) fn notify_unrecognized_own_device(&self, device_id: &str, status: &str) {
+        let first_report = self
+            .reported_unrecognized_own_devices
+            .borrow_mut()
+            .insert(device_id.to_owned());
+        if first_report {
+            self.notify_platform_change(
+                catbird_mls::client::traits::PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                    device_id: device_id.to_owned(),
+                    status: status.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub(crate) async fn cross_check_witness_impl(
+        &self,
+        target_did: Option<&str>,
+        endpoint_override: Option<&str>,
+    ) -> Result<catbird_mls::client::witness::WitnessCrossCheckReport, MLSError> {
+        use catbird_mls::client::witness::{
+            build_witness_actor_url, cross_check_devices_against_witness, witness_anomaly_meta_key,
+            WitnessActorSnapshot, WitnessCrossCheckReport, MAX_WITNESS_RESPONSE_BYTES,
+            WITNESS_ENDPOINT_META_KEY,
+        };
+
+        let normalized_target = match target_did.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(did) => normalize_account_did(did)?,
+            None => self.account_did.clone(),
+        };
+
+        let db = self.require_db_mls()?;
+        let endpoint = match endpoint_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => Some(url.to_owned()),
+            None => db
+                .backend()
+                .get_account_meta(WITNESS_ENDPOINT_META_KEY)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        };
+        let Some(endpoint) = endpoint else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+        let Ok(url) = build_witness_actor_url(&endpoint, &normalized_target) else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+
+        let mut pds_devices = db
+            .backend()
+            .get_account_meta(&format!("authorized_device_keys:{normalized_target}"))?
+            .map(|raw| crate::security_policy::parse_authorized_device_keys_json(&raw))
+            .unwrap_or_default();
+        if pds_devices.is_empty() {
+            let cached_pairs = self
+                .pds_device_key_cache
+                .borrow()
+                .get(&normalized_target)
+                .map(|entry| entry.pairs.clone());
+            if let Some(pairs) = cached_pairs {
+                for (dev_id, pk) in pairs {
+                    if pk.len() == 32 {
+                        pds_devices.insert(dev_id, pk);
+                    }
+                }
+            }
+        }
+
+        let out = match crate::wasm_client_sync::send_bounded_http(
+            self.http.get(&url).header("Accept", "application/json"),
+            MAX_WITNESS_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => return Ok(WitnessCrossCheckReport::default()),
+        };
+        if !(200..300).contains(&out.status) {
+            return Ok(WitnessCrossCheckReport::default());
+        }
+        let Ok(snapshot) = serde_json::from_slice::<WitnessActorSnapshot>(&out.body) else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+
+        let report =
+            cross_check_devices_against_witness(&normalized_target, &pds_devices, &snapshot);
+
+        if let Some(witness_floor) =
+            catbird_mls::client::partridge_leaf_ext::max_witness_epoch_floor(&snapshot)
+        {
+            let floor_key =
+                catbird_mls::client::partridge_leaf_ext::partridge_witness_epoch_floor_key(
+                    &normalized_target,
+                );
+            let ts = now_ms();
+            let _ = db.write_tx(|tx| {
+                let current = tx
+                    .get_account_meta(&floor_key)?
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if witness_floor > current {
+                    tx.put_account_meta(&floor_key, &witness_floor.to_string(), ts)?;
+                }
+                Ok(())
+            });
+        }
+
+        if report.anomalies_detected {
+            if let Ok(summary_json) = serde_json::to_string(&report) {
+                let ts = now_ms();
+                let _ = db.write_tx(|tx| {
+                    tx.put_account_meta(
+                        &witness_anomaly_meta_key(&normalized_target),
+                        &summary_json,
+                        ts,
+                    )
+                });
+            }
+            if normalized_target == self.account_did {
+                for dev in &report.missing_from_pds_devices {
+                    self.notify_unrecognized_own_device(dev, "witness_only");
+                }
+                for dev in &report.divergent_device_keys {
+                    self.notify_unrecognized_own_device(dev, "witness_divergent");
+                }
+            } else {
+                self.notify_platform_change(
+                    catbird_mls::client::traits::PlatformChangeEvent::PeerIdentityKeyChanged {
+                        peer_did: normalized_target,
+                    },
+                );
+            }
+        }
+
+        Ok(report)
     }
 
     #[doc(hidden)]
@@ -2656,6 +2894,10 @@ mod tests {
             archive_gateway_generation: Rc::new(Cell::new(0)),
             archive_gateway: Rc::new(RefCell::new(None)),
             mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(
+                std::collections::BTreeSet::new(),
+            )),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
         };

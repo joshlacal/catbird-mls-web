@@ -914,13 +914,39 @@ impl WasmMlsClient {
     }
 
     /// Publish an MLS-authenticated policy change. The control message itself never enters
-    /// history backup, while its sequenced setting applies to later messages.
+    /// history backup, while its sequenced setting applies to later messages. Any active
+    /// member (including either peer in a direct conversation) may tighten backup to off;
+    /// loosening backup to on requires a verified active admin in the stored roster.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
     pub async fn set_history_backup_enabled(
         &self,
         conversation_id: String,
         enabled: bool,
     ) -> Result<JsValue, JsValue> {
+        let canonical_cid = uuid_v4(&conversation_id)
+            .ok_or_else(|| {
+                mls_to_js_err(MLSError::invalid_input("conversationId must be a UUIDv4"))
+            })?
+            .to_string();
+        if enabled {
+            let db = self.require_db_mls().map_err(mls_to_js_err)?;
+            let roster = crate::wasm_client_sync::stored_roster(db.backend(), &canonical_cid)
+                .map_err(mls_to_js_err)?;
+            if !crate::security_policy::is_verified_active_admin(roster.as_ref(), &self.account_did)
+            {
+                let err = if roster.is_none() {
+                    MLSError::RosterUnverified {
+                        conversation_id: canonical_cid,
+                    }
+                } else {
+                    MLSError::insufficient_permissions(format!(
+                        "{} is not an active admin of {canonical_cid}",
+                        self.account_did
+                    ))
+                };
+                return Err(mls_to_js_err(err));
+            }
+        }
         let frame = serde_json::json!({
             "version": 1,
             "messageType": "system",
@@ -931,7 +957,7 @@ impl WasmMlsClient {
         });
         let row = self
             .send_message_impl(
-                &conversation_id,
+                &canonical_cid,
                 &uuid::Uuid::new_v4().to_string(),
                 &frame.to_string(),
             )

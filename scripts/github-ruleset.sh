@@ -288,6 +288,10 @@ def parse_workflow_pr_jobs(workflow_path: Path):
         if_expr = meta["if"]
         is_pr_skipped = bool(
             re.search(r"github\.event_name\s*!=\s*['\"]pull_request['\"]", if_expr)
+            or (
+                re.search(r"github\.event_name\s*==\s*['\"](?!pull_request['\"])", if_expr)
+                and not re.search(r"github\.event_name\s*==\s*['\"]pull_request['\"]", if_expr)
+            )
         )
         for emitted in expand_job_name(meta["name"]):
             target = skipped_pr_names if is_pr_skipped else active_pr_names

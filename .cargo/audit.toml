@@ -12,4 +12,10 @@ ignore = [
     "RUSTSEC-2026-0340",
     "RUSTSEC-2026-0341",
     "RUSTSEC-2026-0342",
+    # `curve25519-dalek 4.1.3` is transitively pinned by upstream crypto crates (needs major bump >=5.1.0);
+    # the AVX-512 backend bug does not apply on `wasm32-unknown-unknown`.
+    "RUSTSEC-2026-0620",
+    # `sqlcipher-src 419.0.6` is transitively pinned by upstream `catbird-mls` (needs major bump >=420.0.0);
+    # `catbird-mls-web` uses `sqlite-wasm-rs` rather than `sqlcipher-src` on `wasm32-unknown-unknown`.
+    "RUSTSEC-2026-0502",
 ]

@@ -2609,7 +2609,9 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
     use zeroize::Zeroizing;
 
-    use super::{CachedSpaceCredential, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient};
+    use super::{
+        CachedSpaceCredential, DidVerifyLocks, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient,
+    };
     use crate::wasm_auth::WasmAuthClient;
     use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
@@ -2679,6 +2681,7 @@ mod tests {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),

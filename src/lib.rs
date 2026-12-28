@@ -294,14 +294,16 @@ pub struct OptInStatusResult {
     pub opted_in: bool,
 }
 
-/// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
+/// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs,
+/// validating that `base_url` is a safe public `https://` endpoint before any token is minted.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<url::Url, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("MLS base URL is not configured".to_string());
     }
-    let endpoint = format!("{trimmed}/xrpc/blue.catbird.chat.getDevices");
+    let validated = crate::security_policy::validate_https_endpoint(trimmed)?;
+    let endpoint = format!("{validated}/xrpc/blue.catbird.chat.getDevices");
     let dids_param = dids.join(",");
     url::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
         .map_err(|e| format!("URL parse error: {e}"))
@@ -391,50 +393,66 @@ pub fn catbird_mls_get_profiles(
             return Err(js_err!("profile request exceeded the item ceiling"));
         }
 
+        use futures_util::stream::{self, StreamExt};
+
+        const PROFILE_CHUNK_CONCURRENCY: usize = 3;
         let client = reqwest::Client::new();
+        let chunks: Vec<Vec<String>> = dids.chunks(25).map(|chunk| chunk.to_vec()).collect();
         let mut profiles = Vec::with_capacity(dids.len());
-        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Chunking
-        // here also gives callers a deterministic item ceiling per HTTP request.
-        for chunk in dids.chunks(25) {
-            let mut url =
-                reqwest::Url::parse("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles")
-                    .map_err(|e| js_err!("URL parse error: {}", e))?;
-            for did in chunk {
-                url.query_pairs_mut().append_pair("actors", did);
-            }
-
-            let out = crate::wasm_client_sync::send_bounded_http(
-                client.get(url),
-                crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-            )
-            .await
-            .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
-
-            if !(200..300).contains(&out.status) {
-                return Err(js_err!("Profile fetch failed: {}", out.status));
-            }
-
-            let data: serde_json::Value = serde_json::from_slice(&out.body)
-                .map_err(|e| js_err!("Profile parse failed: {}", e))?;
-
-            if let Some(arr) = data["profiles"].as_array() {
-                if arr.len() > 25 {
-                    return Err(js_err!(
-                        "Profile response exceeded the 25-item page ceiling"
-                    ));
+        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Bounded
+        // concurrent chunking avoids serial round-trips without overloading AppView.
+        let mut chunk_stream = stream::iter(chunks.into_iter().map(|chunk| {
+            let client = client.clone();
+            async move {
+                let mut url = reqwest::Url::parse(
+                    "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles",
+                )
+                .map_err(|e| js_err!("URL parse error: {}", e))?;
+                for did in &chunk {
+                    url.query_pairs_mut().append_pair("actors", did);
                 }
-                if profiles.len().saturating_add(arr.len()) > MAX_CONVERSATION_ITEMS {
-                    return Err(js_err!("profile results exceeded the item ceiling"));
+
+                let out = crate::wasm_client_sync::send_bounded_http(
+                    client.get(url),
+                    crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+                    crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                    crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+                )
+                .await
+                .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
+
+                if !(200..300).contains(&out.status) {
+                    return Err(js_err!("Profile fetch failed: {}", out.status));
                 }
-                profiles.extend(arr.iter().map(|p| ProfileView {
-                    did: p["did"].as_str().unwrap_or("").to_string(),
-                    handle: p["handle"].as_str().unwrap_or("").to_string(),
-                    display_name: p["displayName"].as_str().map(str::to_string),
-                    avatar: p["avatar"].as_str().map(str::to_string),
-                }));
+
+                let data: serde_json::Value = serde_json::from_slice(&out.body)
+                    .map_err(|e| js_err!("Profile parse failed: {}", e))?;
+
+                let mut chunk_profiles = Vec::new();
+                if let Some(arr) = data["profiles"].as_array() {
+                    if arr.len() > 25 {
+                        return Err(js_err!(
+                            "Profile response exceeded the 25-item page ceiling"
+                        ));
+                    }
+                    chunk_profiles.extend(arr.iter().map(|p| ProfileView {
+                        did: p["did"].as_str().unwrap_or("").to_string(),
+                        handle: p["handle"].as_str().unwrap_or("").to_string(),
+                        display_name: p["displayName"].as_str().map(str::to_string),
+                        avatar: p["avatar"].as_str().map(str::to_string),
+                    }));
+                }
+                Ok::<Vec<ProfileView>, JsValue>(chunk_profiles)
             }
+        }))
+        .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+        while let Some(chunk_res) = chunk_stream.next().await {
+            let chunk_profiles = chunk_res?;
+            if profiles.len().saturating_add(chunk_profiles.len()) > MAX_CONVERSATION_ITEMS {
+                return Err(js_err!("profile results exceeded the item ceiling"));
+            }
+            profiles.extend(chunk_profiles);
         }
 
         to_js(&profiles)
@@ -513,11 +531,9 @@ pub fn catbird_mls_check_opt_in_status(
             })
         });
 
-        let (base_url, auth_token, proxy_did) =
+        let (url, auth_token, proxy_did) =
             if let Some((base_url, proxy_did, account_did, inner)) = petrel_snapshot {
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
+                let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
                 let audience = if proxy_did.is_empty() {
                     DEFAULT_PUBLIC_PROXY_DID.to_string()
                 } else {
@@ -529,16 +545,12 @@ pub fn catbird_mls_check_opt_in_status(
                         .await
                         .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?,
                 );
-                (base_url, jwt, audience)
+                (url, jwt, audience)
             } else {
                 let (base_url, auth_token, proxy_did) = public_api_credentials()?;
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
-                (base_url, auth_token, proxy_did)
+                let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
+                (url, auth_token, proxy_did)
             };
-
-        let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
 
         let client = proxy_client(&proxy_did);
         let out = crate::wasm_client_sync::send_bounded_http(
@@ -603,6 +615,57 @@ mod opt_in_tests {
     fn build_get_devices_url_rejects_empty_base_url() {
         let err = build_get_devices_url("   ", &["did:plc:alice".to_string()]).unwrap_err();
         assert!(err.contains("MLS base URL is not configured"));
+    }
+
+    #[test]
+    fn build_get_devices_url_rejects_unsafe_endpoints() {
+        let dids = vec!["did:plc:alice".to_string()];
+        for bad in [
+            "http://chat.catbird.blue",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://192.168.1.5",
+            "https://[::1]",
+            "https://user:pass@chat.catbird.blue",
+            "https://chat.catbird.blue?injected=1",
+            "https://chat.catbird.blue#frag",
+        ] {
+            assert!(
+                build_get_devices_url(bad, &dids).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_get_devices_url_percent_encodes_query_injection_characters() {
+        let dids = vec![
+            "did:plc:alice&extra=1#frag%20".to_string(),
+            "did:plc:bob=2".to_string(),
+        ];
+        let url = build_get_devices_url("https://chat.catbird.blue:443/", &dids).unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://chat.catbird.blue"
+        );
+        let raw_query = url.query().expect("query string present");
+        assert!(raw_query.contains("%26"), "expected & encoded: {raw_query}");
+        assert!(raw_query.contains("%3D"), "expected = encoded: {raw_query}");
+        assert!(raw_query.contains("%23"), "expected # encoded: {raw_query}");
+        assert!(raw_query.contains("%25"), "expected % encoded: {raw_query}");
+        assert!(url.fragment().is_none());
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(
+                "dids".to_string(),
+                "did:plc:alice&extra=1#frag%20,did:plc:bob=2".to_string()
+            )]
+        );
     }
 
     #[test]

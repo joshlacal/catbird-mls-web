@@ -175,7 +175,7 @@ impl StateVault for WasmArchiveVault {
 pub(crate) struct WebArchiveGateway {
     pub(crate) client: WasmMlsClient,
     pub(crate) db: WasmAccountDb<Rc<SqliteConn>>,
-    pub(crate) session_token: String,
+    pub(crate) session_token: Zeroizing<String>,
     pub(crate) device_id: String,
     pub(crate) signer: Arc<WebArchiveSigner>,
     pub(crate) verified_inventories: RefCell<BTreeMap<String, VerifiedArchiveInventory>>,
@@ -626,7 +626,7 @@ impl PublicRepoBackend for WebArchiveGateway {
 struct WasmLocalConversationAuthority {
     client: WasmMlsClient,
     db: WasmAccountDb<Rc<SqliteConn>>,
-    session_token: String,
+    session_token: Zeroizing<String>,
     tombstoned_pds_dids: std::sync::Mutex<BTreeSet<String>>,
     preverified_deleted_dids: BTreeMap<String, u64>,
 }
@@ -2041,7 +2041,7 @@ impl WasmMlsClient {
     ) -> Result<OtcInitiatedSession, MLSError> {
         let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
             .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
-        let code_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
+        let code_digest = Zeroizing::new(Sha256::digest(parsed.as_str().as_bytes()).into());
         let now_u64 = now_ms().max(0) as u64;
         let (initiator, session_id_hex, expires_at_ms, ek_len) = self
             .wasm_archive_deps()?
@@ -2198,7 +2198,7 @@ impl WasmMlsClient {
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            match pending.finished_reply_digest {
+            match pending.finished_reply_digest.as_ref() {
                 Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
                     *guard = None;
                     return Err(MLSError::InvalidState(
@@ -2206,7 +2206,7 @@ impl WasmMlsClient {
                             .into(),
                     ));
                 }
-                _ => pending.finished_reply_digest = Some(reply_digest),
+                _ => pending.finished_reply_digest = Some(Zeroizing::new(reply_digest)),
             }
             pending.initiator.clone()
         };
@@ -4836,17 +4836,31 @@ impl WasmMlsClient {
                     break;
                 }
                 let remaining_budget = page_limit.saturating_sub(selected.len());
-                let needs_policy_write = decoded.iter().any(|(_, payload)| {
-                    wasm_archive_policy::frame_tightens_policy(&payload.labyrinth_frame_json)
-                });
+                let decoded: Vec<(
+                    String,
+                    QueuedLabyrinthArchivePayload,
+                    wasm_archive_policy::ParsedArchiveFrame,
+                )> = decoded
+                    .into_iter()
+                    .map(|(item_id, payload)| {
+                        let parsed = wasm_archive_policy::ParsedArchiveFrame::parse(
+                            &payload.labyrinth_frame_json,
+                        );
+                        (item_id, payload, parsed)
+                    })
+                    .collect();
+                let needs_policy_write =
+                    decoded.iter().any(|(_, _, frame)| frame.tightens_policy());
                 let page_selected: Vec<(String, QueuedLabyrinthArchivePayload)> =
                     if !needs_policy_write {
                         let backend = db.backend();
                         let mut candidates =
                             Vec::with_capacity(decoded.len().min(remaining_budget));
                         let mut to_dequeue = Vec::new();
-                        for (item_id, payload) in decoded {
-                            if wasm_archive_policy::should_enqueue(backend, &payload)? {
+                        for (item_id, payload, frame) in decoded {
+                            if wasm_archive_policy::should_enqueue_parsed(
+                                backend, &payload, &frame,
+                            )? {
                                 if candidates.len() < remaining_budget {
                                     candidates.push((item_id, payload));
                                 }
@@ -4865,13 +4879,16 @@ impl WasmMlsClient {
                         candidates
                     } else {
                         db.write_tx(|tx| {
-                            for (_, payload) in &decoded {
-                                wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
+                            for (_, payload, frame) in &decoded {
+                                wasm_archive_policy::observe_frame_tighten_only_parsed(
+                                    tx, payload, frame,
+                                )?;
                             }
                             let mut allowed_items =
                                 Vec::with_capacity(decoded.len().min(remaining_budget));
-                            for (item_id, payload) in decoded {
-                                if wasm_archive_policy::should_enqueue(tx, &payload)? {
+                            for (item_id, payload, frame) in decoded {
+                                if wasm_archive_policy::should_enqueue_parsed(tx, &payload, &frame)?
+                                {
                                     if allowed_items.len() < remaining_budget {
                                         allowed_items.push((item_id, payload));
                                     }
@@ -5067,8 +5084,18 @@ impl WasmMlsClient {
             }
         };
 
-        let mut prepared_writes: Vec<(&str, &QueuedLabyrinthArchivePayload, Vec<u8>, Value)> =
-            Vec::with_capacity(items.len());
+        #[derive(serde::Deserialize)]
+        struct ApplyWriteRkey {
+            #[serde(default)]
+            rkey: Option<String>,
+        }
+
+        let mut prepared_writes: Vec<(
+            &str,
+            &QueuedLabyrinthArchivePayload,
+            Vec<u8>,
+            std::ops::Range<usize>,
+        )> = Vec::with_capacity(items.len());
         let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
             // A concurrent sync may have erased this item while recipient keys were fetched.
@@ -5087,15 +5114,19 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let parsed_body: Value = serde_json::from_slice(&body)
-                .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
-            let write_item = parsed_body
-                .get("writes")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .cloned()
-                .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
-            prepared_writes.push((item_id.as_str(), payload, body, write_item));
+            let write_range = {
+                let body_str = std::str::from_utf8(&body)
+                    .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let writes_raw =
+                    crate::security_policy::extract_top_level_json_field_raw(body_str, "writes")
+                        .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
+                let write_item_raw =
+                    crate::security_policy::extract_first_json_array_element_raw(writes_raw)
+                        .map_err(|_| MLSError::Internal("applyWrites missing write item".into()))?;
+                let start = write_item_raw.as_ptr() as usize - body_str.as_ptr() as usize;
+                start..start + write_item_raw.len()
+            };
+            prepared_writes.push((item_id.as_str(), payload, body, write_range));
         }
         if !covered_item_ids.is_empty() {
             db.write_tx(|tx| {
@@ -5110,14 +5141,27 @@ impl WasmMlsClient {
         let mut flushed = 0u32;
         for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
             if chunk.len() > 1 {
-                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, _, w)| w).collect();
-                let combined_body = serde_json::to_vec(&json!({
-                    "space": space,
-                    "repo": self.account_did,
-                    "validate": false,
-                    "writes": combined_writes,
-                }))
-                .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let space_json = serde_json::to_string(space)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let repo_json = serde_json::to_string(&self.account_did)
+                    .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
+                let total_writes_bytes: usize =
+                    chunk.iter().map(|(_, _, _, range)| range.len() + 1).sum();
+                let mut combined_body = Vec::with_capacity(
+                    space_json.len() + repo_json.len() + total_writes_bytes + 48,
+                );
+                combined_body.extend_from_slice(b"{\"space\":");
+                combined_body.extend_from_slice(space_json.as_bytes());
+                combined_body.extend_from_slice(b",\"repo\":");
+                combined_body.extend_from_slice(repo_json.as_bytes());
+                combined_body.extend_from_slice(b",\"validate\":false,\"writes\":[");
+                for (idx, (_, _, single_body, range)) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        combined_body.push(b',');
+                    }
+                    combined_body.extend_from_slice(&single_body[range.clone()]);
+                }
+                combined_body.extend_from_slice(b"]}");
                 let (status, _) = self
                     .pds_post_json(session_token, APPLY_WRITES, combined_body)
                     .await?;
@@ -5137,7 +5181,7 @@ impl WasmMlsClient {
             // authenticated Space `getRecord` read-back verifying commitment & MEK payload match.
             let mut succeeded_ids: Vec<&str> = Vec::with_capacity(chunk.len());
             let mut chunk_err = None;
-            for (item_id, payload, single_body, write_item) in chunk {
+            for (item_id, payload, single_body, write_range) in chunk {
                 let (status, response) = self
                     .pds_post_json(session_token, APPLY_WRITES, single_body.clone())
                     .await?;
@@ -5147,15 +5191,17 @@ impl WasmMlsClient {
                     continue;
                 }
                 if crate::security_policy::is_record_already_exists_response(status, &response) {
-                    let rkey = write_item["rkey"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            MLSError::Internal("applyWrites write item missing rkey".into())
-                        })?;
+                    let rkey =
+                        serde_json::from_slice::<ApplyWriteRkey>(&single_body[write_range.clone()])
+                            .ok()
+                            .and_then(|w| w.rkey)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MLSError::Internal("applyWrites write item missing rkey".into())
+                            })?;
                     match self
                         .verify_existing_space_batch_record(
-                            gateway, space, rkey, payload, &mek, signer,
+                            gateway, space, &rkey, payload, &mek, signer,
                         )
                         .await
                     {

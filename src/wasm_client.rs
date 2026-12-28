@@ -51,8 +51,8 @@ pub(crate) struct PendingOtcInitiator {
     pub(crate) session_id_hex: String,
     pub(crate) initiator: labyrinth::otc::Initiator,
     pub(crate) initiator_mlkem768_ek_len: u32,
-    pub(crate) code_digest: [u8; 32],
-    pub(crate) finished_reply_digest: Option<[u8; 32]>,
+    pub(crate) code_digest: Zeroizing<[u8; 32]>,
+    pub(crate) finished_reply_digest: Option<Zeroizing<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -201,7 +201,7 @@ pub struct WasmMlsClient {
     pub(crate) home_ds_did: String,
     pub(crate) home_ds_endpoint: String,
     pub(crate) pds_endpoint: String,
-    pub(crate) auth_token: RefCell<Option<String>>,
+    pub(crate) auth_token: RefCell<Option<Zeroizing<String>>>,
     pub(crate) petrel_auth: RefCell<Option<Rc<crate::wasm_auth::WasmAuthInner>>>,
     pub(crate) http: reqwest::Client,
     pub(crate) db: Option<WasmAccountDb<Rc<SqliteConn>>>,
@@ -311,7 +311,7 @@ impl WasmMlsClient {
             .ok_or_else(|| JsValue::from_str("WasmMlsClient handle is closed"))
     }
 
-    fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
+    fn clear_in_memory_session_state(&self) {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
         *self.warm_send_auth.borrow_mut() = None;
@@ -324,6 +324,10 @@ impl WasmMlsClient {
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
+    }
+
+    fn wipe_and_close_local_storage(&mut self) -> Result<(), MLSError> {
+        self.clear_in_memory_session_state();
         if let Some(db) = self.db.take() {
             let db_path = db.backend().db_path().to_owned();
             // `SqliteConn::wipe_all_tables` opens its own `BEGIN IMMEDIATE` transaction; calling it
@@ -361,8 +365,8 @@ impl WasmMlsClient {
     /// Inject or refresh the legacy bearer session token for live XRPC dispatches.
     #[wasm_bindgen(js_name = setAuthToken)]
     pub fn set_auth_token(&self, token: Option<String>) {
-        let cleaned = token.filter(|s| !s.trim().is_empty());
-        let changed = *self.auth_token.borrow() != cleaned;
+        let cleaned = token.map(Zeroizing::new).filter(|s| !s.trim().is_empty());
+        let changed = self.auth_token.borrow().as_deref() != cleaned.as_deref();
         if changed || cleaned.is_none() {
             *self.warm_send_auth.borrow_mut() = None;
             self.space_credential_cache.borrow_mut().clear();
@@ -373,7 +377,7 @@ impl WasmMlsClient {
         crate::sync_public_api_state(
             &self.home_ds_endpoint,
             &self.home_ds_did,
-            cleaned.as_deref(),
+            cleaned.as_deref().map(String::as_str),
         );
         *self.auth_token.borrow_mut() = cleaned;
     }
@@ -405,6 +409,8 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(
             &self.home_ds_endpoint,
             &self.home_ds_did,
@@ -413,8 +419,6 @@ impl WasmMlsClient {
         if same {
             return;
         }
-        *self.warm_send_auth.borrow_mut() = None;
-        self.space_credential_cache.borrow_mut().clear();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
@@ -987,14 +991,51 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendTyping)]
+    pub async fn send_typing(
+        &self,
+        conversation_id: String,
+        is_typing: bool,
+    ) -> Result<(), JsValue> {
+        self.send_typing_impl(&conversation_id, is_typing)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     /// Publish an MLS-authenticated policy change. The control message itself never enters
-    /// history backup, while its sequenced setting applies to later messages.
+    /// history backup, while its sequenced setting applies to later messages. Any active
+    /// member (including either peer in a direct conversation) may tighten backup to off;
+    /// loosening backup to on requires a verified active admin in the stored roster.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
     pub async fn set_history_backup_enabled(
         &self,
         conversation_id: String,
         enabled: bool,
     ) -> Result<JsValue, JsValue> {
+        let canonical_cid = uuid_v4(&conversation_id)
+            .ok_or_else(|| {
+                mls_to_js_err(MLSError::invalid_input("conversationId must be a UUIDv4"))
+            })?
+            .to_string();
+        if enabled {
+            let db = self.require_db_mls().map_err(mls_to_js_err)?;
+            let roster = crate::wasm_client_sync::stored_roster(db.backend(), &canonical_cid)
+                .map_err(mls_to_js_err)?;
+            if !crate::security_policy::is_verified_active_admin(roster.as_ref(), &self.account_did)
+            {
+                let err = if roster.is_none() {
+                    MLSError::RosterUnverified {
+                        conversation_id: canonical_cid,
+                    }
+                } else {
+                    MLSError::insufficient_permissions(format!(
+                        "{} is not an active admin of {canonical_cid}",
+                        self.account_did
+                    ))
+                };
+                return Err(mls_to_js_err(err));
+            }
+        }
         let frame = serde_json::json!({
             "version": 1,
             "messageType": "system",
@@ -1005,7 +1046,7 @@ impl WasmMlsClient {
         });
         let row = self
             .send_message_impl(
-                &conversation_id,
+                &canonical_cid,
                 &uuid::Uuid::new_v4().to_string(),
                 &frame.to_string(),
             )
@@ -1060,6 +1101,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform_js: JsValue,
         transcript: Option<String>,
+        reply_js: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let uploaded: UploadedConversationAttachment = serde_wasm_bindgen::from_value(uploaded_js)
             .map_err(|e| JsValue::from_str(&format!("invalid uploaded attachment: {e}")))?;
@@ -1070,6 +1112,13 @@ impl WasmMlsClient {
                 serde_wasm_bindgen::from_value(waveform_js)
                     .map_err(|e| JsValue::from_str(&format!("invalid waveform array: {e}")))?,
             )
+        };
+        let reply: Option<serde_json::Value> = match reply_js {
+            Some(val) if !val.is_null() && !val.is_undefined() => Some(
+                serde_wasm_bindgen::from_value(val)
+                    .map_err(|e| JsValue::from_str(&format!("invalid reply object: {e}")))?,
+            ),
+            _ => None,
         };
         let row = self
             .send_media_attachment_message_impl(
@@ -1083,6 +1132,7 @@ impl WasmMlsClient {
                 duration_ms,
                 waveform,
                 transcript,
+                reply,
             )
             .await
             .map_err(mls_to_js_err)?;
@@ -1533,12 +1583,7 @@ impl WasmMlsClient {
 
     #[wasm_bindgen]
     pub fn close(&mut self) {
-        *self.warm_send_auth.borrow_mut() = None;
-        self.warming_send_auth.set(false);
-        self.space_credential_cache.borrow_mut().clear();
-        self.pds_device_key_cache.borrow_mut().clear();
-        self.epoch_roster_cache.borrow_mut().clear();
-        self.last_read_states.borrow_mut().clear();
+        self.clear_in_memory_session_state();
         self.db = None;
     }
 
@@ -1632,9 +1677,11 @@ impl WasmMlsClient {
         if device_id.trim().is_empty() {
             return Err(JsValue::from_str("device_id must not be empty"));
         }
+        let db_key_hex = Zeroizing::new(db_key_hex);
         let (conn, local_state_was_reset) =
             SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        drop(db_key_hex);
         if local_state_was_reset {
             tracing::warn!(
                 account_did = %normalized_did,
@@ -1966,7 +2013,7 @@ struct GoldenTranscriptRawEnvelope {
     slug: String,
     category: String,
     seed: u64,
-    wire_frames: Box<serde_json::value::RawValue>,
+    wire_frames: serde_json::Value,
     wire_digest_blake3: String,
     conversations: serde_json::Value,
     devices: serde_json::Value,
@@ -2150,7 +2197,10 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_bytes = minify_validated_json_raw(env.wire_frames.get());
+    let wire_frames_raw =
+        crate::security_policy::extract_top_level_json_field_raw(raw_json, "wire_frames")
+            .map_err(|e| JsValue::from_str(&format!("extract wire_frames raw slice: {e}")))?;
+    let wire_bytes = minify_validated_json_raw(wire_frames_raw);
     let computed_wire_blake3 = blake3::hash(&wire_bytes).to_hex().to_string();
     if computed_wire_blake3 != env.wire_digest_blake3 {
         return Err(JsValue::from_str(&format!(
@@ -2173,9 +2223,8 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_frames_val: serde_json::Value = serde_json::from_str(env.wire_frames.get())
-        .map_err(|e| JsValue::from_str(&format!("parse wire_frames value: {e}")))?;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(env.wire_frames.get())
+    let wire_frames_val = env.wire_frames;
+    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(wire_frames_raw)
         .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
     let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
         .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;
@@ -2552,8 +2601,17 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
 
 #[cfg(test)]
 mod tests {
-    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use js_sys::Function;
     use wasm_bindgen_test::wasm_bindgen_test;
+    use zeroize::Zeroizing;
+
+    use super::{CachedSpaceCredential, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient};
+    use crate::wasm_auth::WasmAuthClient;
+    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
     #[wasm_bindgen_test]
     fn uuid_v4_matching_is_spelling_independent() {
@@ -2592,5 +2650,84 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[wasm_bindgen_test]
+    fn bind_petrel_auth_clears_cached_credentials_even_for_reused_handle() {
+        let dummy_dispatch = Function::new_no_args("return null;");
+        let auth = WasmAuthClient::new(
+            None,
+            None,
+            None,
+            None,
+            dummy_dispatch.clone(),
+            dummy_dispatch,
+        )
+        .expect("construct WasmAuthClient");
+
+        let client = WasmMlsClient {
+            account_did: "did:plc:alice123456789012345678".to_string(),
+            account_did_hash: "0".repeat(64),
+            device_id: "device-test-1".to_string(),
+            home_ds_did: "did:web:chat.catbird.blue".to_string(),
+            home_ds_endpoint: "https://chat.catbird.blue".to_string(),
+            pds_endpoint: "https://bsky.social".to_string(),
+            auth_token: RefCell::new(None),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: None,
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
+            recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(Cell::new(false)),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            local_state_was_reset: false,
+            pending_erasure_db_path: None,
+        };
+
+        // Initial bind attaches the handle.
+        client.bind_petrel_auth(&auth);
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
+
+        // Populate warm_send_auth and space_credential_cache as would happen during active chat.
+        *client.warm_send_auth.borrow_mut() = Some(WarmSendServiceAuth {
+            scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+            token: Zeroizing::new("stale-service-jwt".to_string()),
+            minted_at_ms: 1_700_000_000_000,
+        });
+        client.space_credential_cache.borrow_mut().insert(
+            (
+                "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
+                    .to_string(),
+                "did:plc:alice123456789012345678".to_string(),
+                true,
+            ),
+            CachedSpaceCredential {
+                jwt: Zeroizing::new("stale-space-jwt".to_string()),
+                key_bytes: Zeroizing::new([0x42; 32]),
+                expires_at: 1_800_000_000,
+            },
+        );
+
+        // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
+        // still clear cached service auth and space credentials.
+        client.bind_petrel_auth(&auth);
+        assert!(client.warm_send_auth.borrow().is_none());
+        assert!(client.space_credential_cache.borrow().is_empty());
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
     }
 }

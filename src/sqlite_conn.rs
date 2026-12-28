@@ -102,7 +102,18 @@ pub struct SqliteConn {
 thread_local! {
     static OPEN_DATABASES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static OPFS_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPFS_OWNER_RELEASE: std::cell::RefCell<Option<js_sys::Function>> = const { std::cell::RefCell::new(None) };
+    static OPFS_OWNER_DONE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
+    static OPFS_PENDING_RELEASE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
+    static OPFS_POOL_PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> = std::cell::RefCell::new(None);
+    static OPFS_POOL_PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPFS_INIT_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+
+const OPFS_OWNER_LOCK_NAME: &str = "catbird-mls-web:opfs-sahpool-owner";
+const OPFS_INIT_FAULT_NONE: u8 = 0;
+const OPFS_INIT_FAULT_INSTALL: u8 = 1;
+const OPFS_INIT_FAULT_ENSURE_CAPACITY: u8 = 2;
 
 /// Use the signed archive time when available. Older queued records may lack a receipt.
 pub(crate) fn archive_frame_position(
@@ -127,14 +138,58 @@ pub(crate) fn archive_frame_position(
     Ok((frame.seq, receipt.issued_at_ms))
 }
 
+fn release_opfs_owner_lock() {
+    OPFS_OWNER.with(|owner| owner.set(false));
+    let release = OPFS_OWNER_RELEASE.with(|cell| cell.borrow_mut().take());
+    let done = OPFS_OWNER_DONE.with(|cell| cell.borrow_mut().take());
+    if let Some(resolve) = release {
+        let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+    }
+    if let Some(promise) = done {
+        OPFS_PENDING_RELEASE.with(|cell| {
+            *cell.borrow_mut() = Some(promise);
+        });
+    }
+}
+
+/// Await completion of any asynchronous Web Lock release triggered in this
+/// Worker. Per the Web Locks API, resolving the callback's hold promise releases
+/// the lock asynchronously when the outer `navigator.locks.request()` promise
+/// settles; awaiting it avoids spurious `ifAvailable: true` contention on immediate retry.
+async fn await_pending_opfs_release() {
+    let pending = OPFS_PENDING_RELEASE.with(|cell| cell.borrow_mut().take());
+    if let Some(promise) = pending {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+}
+
+fn pause_opfs_pool_if_installed() {
+    if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
+        return;
+    }
+    let pause_fn = OPFS_POOL_PAUSE.with(|cell| cell.borrow_mut().take());
+    if let Some(pause) = pause_fn {
+        pause();
+        OPFS_POOL_PAUSED.with(|paused| paused.set(true));
+    }
+}
+
 /// Origin-wide exclusive owner of the persistent SAH pool. The pool itself does
 /// not exclude other Workers or tabs: on a cold directory each context creates
-/// its own backing files for the same database name (split brain). The Web Lock
-/// is held until this Worker's global is destroyed (terminate, reload, close).
-async fn acquire_opfs_owner() -> Result<(), WasmSqliteError> {
+/// its own backing files for the same database name (split brain).
+///
+/// Requests the Web Lock with `{ mode: "exclusive", ifAvailable: true }` so a
+/// second Worker fails fast with `SQLITE_BUSY` instead of hanging forever, and
+/// stores a release handle in thread-local state so setup errors or explicit
+/// hand-off can release the lock cleanly before Worker termination.
+async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
     if OPFS_OWNER.with(std::cell::Cell::get) {
-        return Ok(());
+        return Ok(false);
+    }
+    await_pending_opfs_release().await;
+    if OPFS_OWNER.with(std::cell::Cell::get) {
+        return Ok(false);
     }
     let unavailable = |detail: &str| WasmSqliteError::Sqlite {
         code: SQLITE_CANTOPEN,
@@ -150,37 +205,73 @@ async fn acquire_opfs_owner() -> Result<(), WasmSqliteError> {
         .ok()
         .and_then(|value| value.dyn_into().ok())
         .ok_or_else(|| unavailable("Web Locks API missing"))?;
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"mode".into(), &"exclusive".into())
+        .map_err(|_| unavailable("lock options"))?;
+    js_sys::Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE)
+        .map_err(|_| unavailable("lock options"))?;
+
     let mut granted_resolve = None;
-    let granted = js_sys::Promise::new(&mut |resolve, _| granted_resolve = Some(resolve));
+    let mut granted_reject = None;
+    let granted = js_sys::Promise::new(&mut |resolve, reject| {
+        granted_resolve = Some(resolve);
+        granted_reject = Some(reject);
+    });
     let granted_resolve = granted_resolve.ok_or_else(|| unavailable("promise"))?;
+    let granted_reject = granted_reject.ok_or_else(|| unavailable("promise"))?;
+
     let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
-        let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::from_bool(!lock.is_null()));
-        if lock.is_null() {
+        if lock.is_null() || lock.is_undefined() {
+            let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::FALSE);
             JsValue::UNDEFINED
         } else {
-            // Never settles: the lock lives until this Worker global terminates/reloads,
-            // allowing subsequent Workers/reloads to queue cleanly via Web Locks.
-            js_sys::Promise::new(&mut |_, _| {}).into()
+            let mut release_fn = None;
+            let hold_promise = js_sys::Promise::new(&mut |resolve, _| {
+                release_fn = Some(resolve);
+            });
+            OPFS_OWNER_RELEASE.with(|cell| {
+                let prev = std::mem::replace(&mut *cell.borrow_mut(), release_fn);
+                if let Some(prev_resolve) = prev {
+                    let _ = prev_resolve.call0(&JsValue::UNDEFINED);
+                }
+            });
+            let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::TRUE);
+            hold_promise.into()
         }
     });
-    request
-        .call2(
-            &locks,
-            &"catbird-mls-web:opfs-sahpool-owner".into(),
-            &callback,
-        )
+    let req_result = request
+        .call3(&locks, &OPFS_OWNER_LOCK_NAME.into(), &options, &callback)
         .map_err(|_| unavailable("request rejected"))?;
+    let req_promise: Option<js_sys::Promise> = req_result.clone().dyn_into().ok();
+    if let Ok(catch_fn) = js_sys::Reflect::get(&req_result, &"catch".into())
+        .and_then(|value| value.dyn_into::<js_sys::Function>())
+    {
+        let _ = catch_fn.call1(&req_result, &granted_reject);
+    }
     let owned = wasm_bindgen_futures::JsFuture::from(granted)
         .await
         .map_err(|_| unavailable("request failed"))?;
     if owned.as_bool() != Some(true) {
         return Err(WasmSqliteError::Sqlite {
             code: SQLITE_BUSY,
-            message: "Protected OPFS storage lock was not granted".into(),
+            message: "Protected OPFS storage lock is held by another Worker".into(),
         });
     }
+    let still_held = OPFS_OWNER_RELEASE.with(|cell| cell.borrow().is_some());
+    if !still_held {
+        if let Some(promise) = req_promise {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        }
+        return Err(WasmSqliteError::Sqlite {
+            code: SQLITE_BUSY,
+            message: "Protected OPFS storage lock was released during acquisition".into(),
+        });
+    }
+    OPFS_OWNER_DONE.with(|cell| {
+        *cell.borrow_mut() = req_promise;
+    });
     OPFS_OWNER.with(|owner| owner.set(true));
-    Ok(())
+    Ok(true)
 }
 const OPFS_RAW_VFS_NAME: &std::ffi::CStr = c"opfs-sahpool";
 const OPFS_SECTOR512_VFS_NAME: &std::ffi::CStr = c"opfs-sahpool-mc";
@@ -714,56 +805,160 @@ pub fn clear_opfs_torn_sector_fault_for_test() {
     opfs_sector512_vfs::clear_torn_sector_fault();
 }
 
+/// Test-only fault-injection hook for `SqliteConn::initialize_opfs`.
+/// Accepts `"install"` or `"ensure_capacity"` to inject a one-shot failure and
+/// verify that the OPFS Web Lock and `OPFS_OWNER` flag are released on error.
+#[doc(hidden)]
+pub fn arm_opfs_init_failure_for_test(stage: &str) {
+    let code = match stage {
+        "install" => OPFS_INIT_FAULT_INSTALL,
+        "ensure_capacity" => OPFS_INIT_FAULT_ENSURE_CAPACITY,
+        _ => panic!("unsupported OPFS init failure stage: {stage}"),
+    };
+    OPFS_INIT_FAULT.with(|fault| fault.set(code));
+}
+
+#[doc(hidden)]
+pub fn clear_opfs_init_failure_for_test() {
+    OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+}
+
+#[doc(hidden)]
+pub fn opfs_owner_held_for_test() -> bool {
+    OPFS_OWNER.with(std::cell::Cell::get)
+}
+
 impl SqliteConn {
     /// Register persistent OPFS storage in a dedicated Worker. A locked or
     /// unavailable pool is an error; never fall back to the default RAM VFS.
     /// Exactly one Worker per origin may own the pool at a time.
+    ///
+    /// If any setup step fails after acquiring the origin-wide Web Lock, the
+    /// lock is released and `OPFS_OWNER` is reset to `false` so retries or
+    /// other Workers do not deadlock.
     pub async fn initialize_opfs() -> Result<(), WasmSqliteError> {
-        acquire_opfs_owner().await?;
+        let acquired_now = acquire_opfs_owner().await?;
+        let pool_paused = OPFS_POOL_PAUSED.with(std::cell::Cell::get);
         // SAFETY: `ENCRYPTED_OPFS_VFS_NAME` is a static NUL-terminated CStr; `sqlite3_vfs_find`
         // reads the name without retaining it.
-        if unsafe { !sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()).is_null() } {
+        if !pool_paused
+            && OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_NONE
+            && unsafe { !sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()).is_null() }
+        {
             return Ok(());
         }
-        let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
-            &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
-            false,
-        )
-        .await
-        .map_err(|error| WasmSqliteError::Sqlite {
-            code: SQLITE_CANTOPEN,
-            message: format!("OPFS initialization failed: {error}"),
-        })?;
-        // DELETE releases the journal entry after each transaction, so the
-        // original 128 slots still hold 128 persistent account databases.
-        // ensure_capacity grows existing smaller pools in place.
-        pool.ensure_capacity(128)
+
+        let setup_res: Result<(), WasmSqliteError> = async {
+            if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_INSTALL {
+                OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+                return Err(WasmSqliteError::Sqlite {
+                    code: SQLITE_CANTOPEN,
+                    message: "OPFS initialization failed: injected sahpool::install failure".into(),
+                });
+            }
+            let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
+                &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
+                false,
+            )
             .await
             .map_err(|error| WasmSqliteError::Sqlite {
                 code: SQLITE_CANTOPEN,
-                message: format!("Protected OPFS capacity unavailable: {error}"),
+                message: format!("OPFS initialization failed: {error}"),
             })?;
-        // SAFETY: `sahpool::install` completed above in this dedicated single-threaded Worker.
-        let shim_rc = unsafe { opfs_sector512_vfs::ensure_registered() };
-        if shim_rc != SQLITE_OK {
-            return Err(WasmSqliteError::Sqlite {
-                code: shim_rc,
-                message: "cannot register 512-sector OPFS VFS adapter".into(),
-            });
-        }
-        // sqlite3mc encryption requires its wrapper around the persistent VFS,
-        // not an open directly against the underlying OPFS implementation.
-        // SAFETY: Both VFS names are static NUL-terminated CStrs, and `OPFS_SECTOR512_VFS_NAME`
-        // was registered with `SQLITE_OK` above.
-        if unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) }.is_null() {
-            let result = unsafe { sqlite3mc_vfs_create(OPFS_SECTOR512_VFS_NAME.as_ptr(), 0) };
-            if result != SQLITE_OK {
+            if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
+                pool.resume()
+                    .await
+                    .map_err(|error| WasmSqliteError::Sqlite {
+                        code: SQLITE_CANTOPEN,
+                        message: format!("OPFS pool resume failed: {error}"),
+                    })?;
+                OPFS_POOL_PAUSED.with(|paused| paused.set(false));
+            }
+            if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_ENSURE_CAPACITY {
+                OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+                let _ = pool.pause();
+                OPFS_POOL_PAUSED.with(|paused| paused.set(true));
                 return Err(WasmSqliteError::Sqlite {
-                    code: result,
-                    message: "cannot register encrypted OPFS VFS".into(),
+                    code: SQLITE_CANTOPEN,
+                    message:
+                        "Protected OPFS capacity unavailable: injected ensure_capacity failure"
+                            .into(),
                 });
             }
+            // DELETE releases the journal entry after each transaction, so the
+            // original 128 slots still hold 128 persistent account databases.
+            // ensure_capacity grows existing smaller pools in place.
+            if let Err(error) = pool.ensure_capacity(128).await {
+                let _ = pool.pause();
+                OPFS_POOL_PAUSED.with(|paused| paused.set(true));
+                return Err(WasmSqliteError::Sqlite {
+                    code: SQLITE_CANTOPEN,
+                    message: format!("Protected OPFS capacity unavailable: {error}"),
+                });
+            }
+            OPFS_POOL_PAUSE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = pool.pause();
+                }));
+            });
+            // SAFETY: `sahpool::install` completed above in this dedicated single-threaded Worker.
+            let shim_rc = unsafe { opfs_sector512_vfs::ensure_registered() };
+            if shim_rc != SQLITE_OK {
+                return Err(WasmSqliteError::Sqlite {
+                    code: shim_rc,
+                    message: "cannot register 512-sector OPFS VFS adapter".into(),
+                });
+            }
+            // sqlite3mc encryption requires its wrapper around the persistent VFS,
+            // not an open directly against the underlying OPFS implementation.
+            // SAFETY: Both VFS names are static NUL-terminated CStrs, and `OPFS_SECTOR512_VFS_NAME`
+            // was registered with `SQLITE_OK` above.
+            if unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) }.is_null() {
+                let result = unsafe { sqlite3mc_vfs_create(OPFS_SECTOR512_VFS_NAME.as_ptr(), 0) };
+                if result != SQLITE_OK {
+                    return Err(WasmSqliteError::Sqlite {
+                        code: result,
+                        message: "cannot register encrypted OPFS VFS".into(),
+                    });
+                }
+            }
+            Ok(())
         }
+        .await;
+
+        if let Err(err) = setup_res {
+            if acquired_now || OPEN_DATABASES.with(|paths| paths.borrow().is_empty()) {
+                pause_opfs_pool_if_installed();
+                release_opfs_owner_lock();
+                await_pending_opfs_release().await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Cleanly pause the OPFS SAH pool and release the origin-wide Web Lock
+    /// after all databases in this Worker have been closed.
+    ///
+    /// Fails with `SQLITE_BUSY` if any `SqliteConn` is still open so two
+    /// Workers can never hold the same OPFS pool concurrently.
+    pub fn release_opfs_owner() -> Result<(), WasmSqliteError> {
+        if OPEN_DATABASES.with(|paths| !paths.borrow().is_empty()) {
+            return Err(WasmSqliteError::Sqlite {
+                code: SQLITE_BUSY,
+                message: "Cannot release OPFS owner lock while databases are still open".into(),
+            });
+        }
+        pause_opfs_pool_if_installed();
+        release_opfs_owner_lock();
+        Ok(())
+    }
+
+    /// Async variant of [`Self::release_opfs_owner`] that also awaits settlement
+    /// of the browser Web Locks API request promise before returning.
+    pub async fn release_opfs_owner_async() -> Result<(), WasmSqliteError> {
+        Self::release_opfs_owner()?;
+        await_pending_opfs_release().await;
         Ok(())
     }
 
@@ -1271,70 +1466,14 @@ impl SqliteConn {
         Ok(count)
     }
 
-    /// Prepare a SQL statement, bind text parameters, execute, and return nothing.
-    ///
-    /// `params` is a list of `(index, value)` pairs where index is 1-based.
-    pub fn exec_with_text_params(
-        &self,
-        sql: &str,
-        params: &[(i32, &str)],
-    ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` points to `val_len` non-negative readable bytes
-            // copied immediately by SQLite under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
-    }
-
-    /// Prepare a SQL statement, bind text and integer parameters, execute.
-    pub fn exec_with_mixed_params(
+    /// Prepare `sql` and bind text, integer, and BLOB parameters at their 1-based indices.
+    fn prepare_and_bind(
         &self,
         sql: &str,
         text_params: &[(i32, &str)],
         int_params: &[(i32, i64)],
-    ) -> Result<(), WasmSqliteError> {
+        blob_params: &[(i32, &[u8])],
+    ) -> Result<PreparedStmt, WasmSqliteError> {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
@@ -1384,12 +1523,137 @@ impl SqliteConn {
             }
         }
 
+        for &(idx, val) in blob_params {
+            let val_len = sqlite_len_i32(val.len())?;
+            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
+            // and copied immediately under `SQLITE_TRANSIENT`.
+            let ret = unsafe {
+                sqlite3_bind_blob(
+                    stmt.0,
+                    idx,
+                    val.as_ptr().cast(),
+                    val_len,
+                    sqlite_transient(),
+                )
+            };
+            if ret != SQLITE_OK {
+                return Err(self.last_error(ret));
+            }
+        }
+
+        Ok(stmt)
+    }
+
+    /// Execute a prepared and bound statement expected to complete with `SQLITE_DONE`.
+    fn exec_bound(&self, stmt: PreparedStmt) -> Result<(), WasmSqliteError> {
         // SAFETY: `stmt.0` is prepared and all parameters are bound.
         let step = unsafe { sqlite3_step(stmt.0) };
         if step != SQLITE_DONE {
             return Err(self.last_error(step));
         }
         Ok(())
+    }
+
+    /// Read column `col` of the current `SQLITE_ROW` as an optional UTF-8 string.
+    ///
+    /// # Safety
+    /// `stmt` must be positioned on `SQLITE_ROW`.
+    unsafe fn read_text_column(stmt: &PreparedStmt, col: i32) -> Option<String> {
+        // SAFETY: Caller guarantees `stmt.0` is positioned on `SQLITE_ROW`; non-null
+        // `sqlite3_column_text` returns a NUL-terminated UTF-8 buffer valid until the next
+        // step/finalize.
+        let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
+            let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
+            Some(c_str.to_string_lossy().into_owned())
+        }
+    }
+
+    /// Read column `col` of the current `SQLITE_ROW` as a non-empty byte vector,
+    /// returning `None` when the column is SQL NULL or a zero-length BLOB.
+    ///
+    /// # Safety
+    /// `stmt` must be positioned on `SQLITE_ROW`.
+    unsafe fn read_blob_column(stmt: &PreparedStmt, col: i32) -> Option<Vec<u8>> {
+        // SAFETY: Caller guarantees `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob`
+        // precedes `sqlite3_column_bytes` per SQLite's pointer-stability rule.
+        let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, col) };
+        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, col) });
+        if blob_ptr.is_null() || blob_len == 0 {
+            None
+        } else {
+            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len > 0` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
+            Some(slice.to_vec())
+        }
+    }
+
+    /// Step all rows from a prepared and bound statement, mapping each `SQLITE_ROW` via `read_row`.
+    fn step_rows<T>(
+        &self,
+        stmt: PreparedStmt,
+        mut read_row: impl FnMut(&PreparedStmt) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
+        let mut rows = Vec::new();
+        loop {
+            // SAFETY: `stmt.0` is prepared and bound.
+            let step = unsafe { sqlite3_step(stmt.0) };
+            if step == SQLITE_ROW {
+                rows.push(read_row(&stmt)?);
+            } else if step == SQLITE_DONE {
+                break;
+            } else {
+                return Err(self.last_error(step));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Shared text-row query helper for `query_text` and `query_text_mixed`.
+    fn query_text_rows(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+        col_count: usize,
+    ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        let _ = sqlite_col_idx(col_count)?;
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_rows(stmt, |stmt| {
+            let mut row = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let col = sqlite_col_idx(i)?;
+                // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                row.push(unsafe { Self::read_text_column(stmt, col) });
+            }
+            Ok(row)
+        })
+    }
+
+    /// Prepare a SQL statement, bind text parameters, execute, and return nothing.
+    ///
+    /// `params` is a list of `(index, value)` pairs where index is 1-based.
+    pub fn exec_with_text_params(
+        &self,
+        sql: &str,
+        params: &[(i32, &str)],
+    ) -> Result<(), WasmSqliteError> {
+        self.exec_with_text_int_blob_params(sql, params, &[], &[])
+    }
+
+    /// Prepare a SQL statement, bind text and integer parameters, execute.
+    pub fn exec_with_mixed_params(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+    ) -> Result<(), WasmSqliteError> {
+        self.exec_with_text_int_blob_params(sql, text_params, int_params, &[])
     }
 
     /// Prepare a SQL statement, bind text and blob parameters, execute.
@@ -1408,79 +1672,8 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in blob_params {
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
-            // and copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    idx,
-                    val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, blob_params)?;
+        self.exec_bound(stmt)
     }
 
     pub fn exec_with_text_and_blob_params(
@@ -1489,71 +1682,7 @@ impl SqliteConn {
         text_params: &[(i32, &str)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in blob_params {
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
-            // and copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    idx,
-                    val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        self.exec_with_text_int_blob_params(sql, text_params, &[], blob_params)
     }
 
     /// Query rows with text params. Returns column values as strings for each row.
@@ -1563,76 +1692,7 @@ impl SqliteConn {
         params: &[(i32, &str)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    // SAFETY: `stmt.0` is positioned on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                    // returns a NUL-terminated UTF-8 buffer valid until the next step/finalize.
-                    let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                    if ptr.is_null() {
-                        row.push(None);
-                    } else {
-                        // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-                        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                        row.push(Some(c_str.to_string_lossy().into_owned()));
-                    }
-                }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-
-        Ok(rows)
+        self.query_text_rows(sql, params, &[], col_count)
     }
 
     /// Query rows with mixed text/int params. Returns column values as strings.
@@ -1643,84 +1703,7 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    // SAFETY: `stmt.0` is positioned on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                    // returns a NUL-terminated UTF-8 buffer valid until the next step/finalize.
-                    let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                    if ptr.is_null() {
-                        row.push(None);
-                    } else {
-                        // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-                        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                        row.push(Some(c_str.to_string_lossy().into_owned()));
-                    }
-                }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-
-        Ok(rows)
+        self.query_text_rows(sql, text_params, int_params, col_count)
     }
 
     /// Query rows with text + int params, returning a heterogeneous row
@@ -1747,99 +1730,22 @@ impl SqliteConn {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
         let blob_set: std::collections::HashSet<usize> = blob_cols.iter().copied().collect();
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    if blob_set.contains(&i) {
-                        // SAFETY: `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob` precedes
-                        // `sqlite3_column_bytes` per SQLite's pointer-stability rule.
-                        let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, col) };
-                        let blob_len =
-                            sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, col) });
-                        if blob_ptr.is_null() || blob_len == 0 {
-                            row.push((None, None));
-                        } else {
-                            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len` bytes.
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len)
-                            };
-                            row.push((None, Some(slice.to_vec())));
-                        }
-                    } else {
-                        // SAFETY: `stmt.0` is on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                        // returns a NUL-terminated buffer valid until the next step/finalize.
-                        let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                        if ptr.is_null() {
-                            row.push((None, None));
-                        } else {
-                            // SAFETY: `ptr` is non-null, NUL-terminated, and copied immediately.
-                            let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                            row.push((Some(c_str.to_string_lossy().into_owned()), None));
-                        }
-                    }
+        self.step_rows(stmt, |stmt| {
+            let mut row = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let col = sqlite_col_idx(i)?;
+                if blob_set.contains(&i) {
+                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                    row.push((None, unsafe { Self::read_blob_column(stmt, col) }));
+                } else {
+                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                    row.push((unsafe { Self::read_text_column(stmt, col) }, None));
                 }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
             }
-        }
-
-        Ok(rows)
+            Ok(row)
+        })
     }
 
     /// Query that returns blob data from column 0.
@@ -1848,61 +1754,14 @@ impl SqliteConn {
         sql: &str,
         text_params: &[(i32, &str)],
     ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
+        let stmt = self.prepare_and_bind(sql, text_params, &[], &[])?;
         // SAFETY: `stmt.0` is prepared and bound.
         let step = unsafe { sqlite3_step(stmt.0) };
         if step == SQLITE_ROW {
-            // SAFETY: `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob` precedes
-            // `sqlite3_column_bytes` per SQLite's pointer-stability rule.
-            let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, 0) };
-            let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, 0) });
-            if blob_ptr.is_null() || blob_len == 0 {
-                Ok(Some(Vec::new()))
-            } else {
-                // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len` bytes.
-                let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
-                Ok(Some(slice.to_vec()))
-            }
+            // SAFETY: `stmt` is positioned on `SQLITE_ROW`.
+            Ok(Some(
+                unsafe { Self::read_blob_column(&stmt, 0) }.unwrap_or_default(),
+            ))
         } else if step == SQLITE_DONE {
             Ok(None)
         } else {

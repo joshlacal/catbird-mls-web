@@ -238,6 +238,7 @@ impl WasmMlsClient {
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
+        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
@@ -305,6 +306,13 @@ impl WasmMlsClient {
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
+        crate::sync_public_api_petrel_auth(
+            &self.home_ds_endpoint,
+            &self.home_ds_did,
+            inner
+                .as_ref()
+                .map(|a| (self.account_did.clone(), Rc::clone(a))),
+        );
         *self.petrel_auth.borrow_mut() = inner;
     }
 
@@ -316,6 +324,11 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        crate::sync_public_api_petrel_auth(
+            &self.home_ds_endpoint,
+            &self.home_ds_did,
+            Some((self.account_did.clone(), Rc::clone(&auth.inner))),
+        );
         if same {
             return;
         }
@@ -330,6 +343,7 @@ impl WasmMlsClient {
         *self.warm_send_auth.borrow_mut() = None;
         self.space_credential_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
+        crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
     }
 
     #[wasm_bindgen(js_name = accountDid)]
@@ -892,28 +906,6 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
-    #[wasm_bindgen(js_name = sendReaction)]
-    pub async fn send_reaction(
-        &self,
-        conversation_id: String,
-        message_id: String,
-        target_message_id: String,
-        emoji: String,
-        action: String,
-    ) -> Result<JsValue, JsValue> {
-        let row = self
-            .send_reaction_impl(
-                &conversation_id,
-                &message_id,
-                &target_message_id,
-                &emoji,
-                &action,
-            )
-            .await
-            .map_err(mls_to_js_err)?;
-        to_js_val(&row)
-    }
-
     #[wasm_bindgen(js_name = sendTyping)]
     pub async fn send_typing(
         &self,
@@ -998,7 +990,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform_js: JsValue,
         transcript: Option<String>,
-        reply_js: JsValue,
+        reply_js: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let uploaded: UploadedConversationAttachment = serde_wasm_bindgen::from_value(uploaded_js)
             .map_err(|e| JsValue::from_str(&format!("invalid uploaded attachment: {e}")))?;
@@ -1010,13 +1002,12 @@ impl WasmMlsClient {
                     .map_err(|e| JsValue::from_str(&format!("invalid waveform array: {e}")))?,
             )
         };
-        let reply: Option<serde_json::Value> = if reply_js.is_null() || reply_js.is_undefined() {
-            None
-        } else {
-            Some(
-                serde_wasm_bindgen::from_value(reply_js)
+        let reply: Option<serde_json::Value> = match reply_js {
+            Some(val) if !val.is_null() && !val.is_undefined() => Some(
+                serde_wasm_bindgen::from_value(val)
                     .map_err(|e| JsValue::from_str(&format!("invalid reply object: {e}")))?,
-            )
+            ),
+            _ => None,
         };
         let row = self
             .send_media_attachment_message_impl(
@@ -1489,6 +1480,13 @@ impl WasmMlsClient {
         self.epoch_roster_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
         self.db = None;
+    }
+
+    /// Pause the OPFS SAH pool and release the origin-wide Web Lock after all
+    /// `WasmMlsClient` handles in this Worker have been closed.
+    #[wasm_bindgen(js_name = releaseOpfsLock)]
+    pub fn release_opfs_lock() -> Result<(), JsValue> {
+        SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
     }
 }
 

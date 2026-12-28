@@ -1247,10 +1247,12 @@ impl WasmMlsClient {
         }
 
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for all participants up front.
-        for did in std::iter::once(&self.account_did).chain(&peers) {
-            self.verify_peer_device_keys_via_pds(&session_token, did)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(
+                &session_token,
+                std::iter::once(self.account_did.clone()).chain(peers.iter().cloned()),
+            )
+            .await?;
 
         self.create_group_conversation_live(
             &session_token,
@@ -1755,11 +1757,9 @@ impl WasmMlsClient {
             .backend()
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(format!("missing {conversation_id}")))?;
-        for peer in &peers {
-            let _ = self
-                .verify_peer_device_keys_via_pds(&session_token, peer)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(&session_token, peers.iter().cloned())
+            .await?;
         let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
         let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
         let mut next_coords = prior_coords.clone();

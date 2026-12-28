@@ -5309,6 +5309,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: self.room_sync.clone(),
+            did_verify_locks: self.did_verify_locks.clone(),
             archive_flush: Rc::clone(&self.archive_flush),
             recovery_changes: Rc::clone(&self.recovery_changes),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),

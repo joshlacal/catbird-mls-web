@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::stream::{self, StreamExt};
 use openmls::prelude::tls_codec::Serialize as _;
 use openmls::prelude::*;
 use openmls_traits::OpenMlsProvider;
@@ -37,6 +38,7 @@ use crate::wasm_client_group_creation::http_refusal;
 use crate::wasm_client_sync::{
     apply_verified_invite_admission, store_invite_links, stored_invite_links,
     stored_local_coordinates, stored_roster, verify_own_entry_answer, SignedChatSubmission,
+    MAX_CONCURRENT_PEER_VERIFICATIONS,
 };
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
@@ -1407,15 +1409,29 @@ impl WasmMlsClient {
                 MLSError::Cryptography("O8: signedRedemption missing actorDeviceId".into())
             })?;
         let mut peer_map = BTreeMap::new();
+        let req_was_cached = self.fresh_cached_pds_device_keys(req_did).is_some();
         let req_key = self
             .pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
             .await?;
         let (verified_redemption, redemption_digest) =
-            chat_wire::verify_signed_mutation_body_and_digest(
+            match chat_wire::verify_signed_mutation_body_and_digest(
                 signed_redemption,
                 SignedMutationKind::InviteLinkRedemption,
                 &req_key,
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(_) if req_was_cached => {
+                    let refreshed_key = self
+                        .refresh_pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
+                        .await?;
+                    chat_wire::verify_signed_mutation_body_and_digest(
+                        signed_redemption,
+                        SignedMutationKind::InviteLinkRedemption,
+                        &refreshed_key,
+                    )?
+                }
+                Err(e) => return Err(e),
+            };
         let view_digest =
             chat_wire::json_bytes(target_req.get("redemptionDigest").ok_or_else(|| {
                 MLSError::Cryptography("joinRequestView missing redemptionDigest".into())
@@ -1701,6 +1717,40 @@ impl WasmMlsClient {
         let roster = stored_roster(db.backend(), &cid)?;
         let now_rfc3339 = chat_wire::now_rfc3339_millis();
         let mut peer_map = BTreeMap::new();
+        let mut cached_dids = BTreeSet::new();
+        let mut failed_dids = BTreeSet::new();
+        let unique_req_dids: BTreeSet<String> = requests
+            .iter()
+            .filter_map(|view| {
+                view.get("signedRedemption")?
+                    .pointer("/body/actorDid")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let session_token_ref = session_token.as_str();
+        let mut prefetch_stream = stream::iter(unique_req_dids)
+            .map(|did| async move {
+                let was_cached = self.fresh_cached_pds_device_keys(&did).is_some();
+                let res = self
+                    .verify_peer_device_keys_via_pds(session_token_ref, &did)
+                    .await;
+                (did, was_cached, res)
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some((did, was_cached, res)) = prefetch_stream.next().await {
+            match res {
+                Ok(pairs) => {
+                    if was_cached {
+                        cached_dids.insert(did.clone());
+                    }
+                    peer_map.insert(did, pairs);
+                }
+                Err(_) => {
+                    failed_dids.insert(did);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(requests.len());
         for view in requests {
             let verified = match (|| -> Option<(&Value, &str, &str)> {
@@ -1709,61 +1759,84 @@ impl WasmMlsClient {
                 let dev = sr.pointer("/body/actorDeviceId").and_then(Value::as_str)?;
                 Some((sr, did, dev))
             })() {
-                Some((signed_redemption, req_did, req_dev)) => {
+                Some((signed_redemption, req_did, req_dev)) if !failed_dids.contains(req_did) => {
                     if let Ok(req_key) = self
                         .pds_device_key(&session_token, &mut peer_map, req_did, req_dev)
                         .await
                     {
-                        (|| -> Result<(), MLSError> {
-                            let (verified_body, digest) =
-                                chat_wire::verify_signed_mutation_body_and_digest(
-                                    signed_redemption,
-                                    SignedMutationKind::InviteLinkRedemption,
-                                    &req_key,
-                                )?;
-                            let view_digest = chat_wire::json_bytes(&view["redemptionDigest"])?;
-                            if view_digest.as_slice() != digest {
-                                return Err(MLSError::Cryptography(
-                                    "redemptionDigest mismatch".into(),
-                                ));
+                        let sig_res = match chat_wire::verify_signed_mutation_body_and_digest(
+                            signed_redemption,
+                            SignedMutationKind::InviteLinkRedemption,
+                            &req_key,
+                        ) {
+                            Ok(v) => Ok(v),
+                            Err(_) if cached_dids.remove(req_did) => {
+                                match self
+                                    .refresh_pds_device_key(
+                                        &session_token,
+                                        &mut peer_map,
+                                        req_did,
+                                        req_dev,
+                                    )
+                                    .await
+                                {
+                                    Ok(refreshed_key) => {
+                                        chat_wire::verify_signed_mutation_body_and_digest(
+                                            signed_redemption,
+                                            SignedMutationKind::InviteLinkRedemption,
+                                            &refreshed_key,
+                                        )
+                                    }
+                                    Err(e) => Err(e),
+                                }
                             }
-                            let link_id =
-                                verified_body["inviteLinkId"].as_str().ok_or_else(|| {
-                                    MLSError::Cryptography("missing inviteLinkId".into())
+                            Err(e) => Err(e),
+                        };
+                        sig_res
+                            .and_then(|(verified_body, digest)| {
+                                let view_digest = chat_wire::json_bytes(&view["redemptionDigest"])?;
+                                if view_digest.as_slice() != digest {
+                                    return Err(MLSError::Cryptography(
+                                        "redemptionDigest mismatch".into(),
+                                    ));
+                                }
+                                let link_id =
+                                    verified_body["inviteLinkId"].as_str().ok_or_else(|| {
+                                        MLSError::Cryptography("missing inviteLinkId".into())
+                                    })?;
+                                let link = table.active.get(link_id).ok_or_else(|| {
+                                    MLSError::Cryptography("invite link not active".into())
                                 })?;
-                            let link = table.active.get(link_id).ok_or_else(|| {
-                                MLSError::Cryptography("invite link not active".into())
-                            })?;
-                            let kp_ref = invite_link::verify_redemption_proof_against_link(
-                                &cid,
-                                &sequencer_did,
-                                &verified_body,
-                                link,
-                            )?;
-                            invite_link::verify_join_request_view_binding(
-                                &cid,
-                                view,
-                                &verified_body,
-                                kp_ref,
-                            )?;
-                            let already_pending = roster
-                                .as_ref()
-                                .and_then(|r| r.get(req_did))
-                                .is_some_and(|row| row["status"] == "pending");
-                            let expected_mode = if already_pending {
-                                None
-                            } else {
-                                Some(InviteLinkMode::ApprovalRequired)
-                            };
-                            link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
-                            Ok(())
-                        })()
-                        .is_ok()
+                                let kp_ref = invite_link::verify_redemption_proof_against_link(
+                                    &cid,
+                                    &sequencer_did,
+                                    &verified_body,
+                                    link,
+                                )?;
+                                invite_link::verify_join_request_view_binding(
+                                    &cid,
+                                    view,
+                                    &verified_body,
+                                    kp_ref,
+                                )?;
+                                let already_pending = roster
+                                    .as_ref()
+                                    .and_then(|r| r.get(req_did))
+                                    .is_some_and(|row| row["status"] == "pending");
+                                let expected_mode = if already_pending {
+                                    None
+                                } else {
+                                    Some(InviteLinkMode::ApprovalRequired)
+                                };
+                                link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
+                                Ok(())
+                            })
+                            .is_ok()
                     } else {
                         false
                     }
                 }
-                None => false,
+                _ => false,
             };
             out.push(parse_join_request_view(view, verified)?);
         }

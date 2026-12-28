@@ -8,8 +8,6 @@
 //! bootstrap: a lost or transient response never rebuilds MLS or reserves another recipient key
 //! package, and nothing is committed before a verified published receipt.
 
-use std::collections::BTreeMap;
-
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use openmls::prelude::tls_codec::Deserialize as TlsDeserialize;
@@ -254,13 +252,12 @@ impl WasmMlsClient {
         auth_generation: i64,
     ) -> Result<bool, MLSError> {
         // PDS `blue.catbird.chat.device` keys (`I4`) for both accounts, up front.
-        let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-        for did in [self.account_did.as_str(), peer_did] {
-            let keys = self
-                .verify_peer_device_keys_via_pds(session_token, did)
-                .await?;
-            peer_map.insert(did.to_owned(), keys);
-        }
+        let peer_map = self
+            .verify_peer_device_keys_batch(
+                session_token,
+                [self.account_did.clone(), peer_did.to_owned()],
+            )
+            .await?;
 
         let prepare_http = self
             .ds_post_raw(

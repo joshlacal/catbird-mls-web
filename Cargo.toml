@@ -17,49 +17,19 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 futures-util = "0.3"
 web-sys = { version = "0.3", features = [
-    "Window",
-    "Location",
-    "Navigator",
-    "Storage",
-    "DomStringList",
-    "DomException",
     "IdbFactory",
     "IdbOpenDbRequest",
-    "IdbDatabase",
-    "IdbTransaction",
-    "IdbTransactionMode",
-    "IdbObjectStore",
-    "IdbObjectStoreParameters",
-    "IdbIndex",
-    "IdbIndexParameters",
     "IdbRequest",
-    "IdbKeyRange",
-    "IdbCursorDirection",
-    "IdbVersionChangeEvent",
-    "WebSocket",
-    "MessageEvent",
-    "CloseEvent",
-    "ErrorEvent",
     "Event",
-    "EventTarget",
-    "Blob",
-    "BinaryType",
     "CryptoKey",
     "console",
-]}
+] }
 serde-wasm-bindgen = "0.6"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 blake3 = "1"
-
-# HTTP (uses fetch in WASM)
-reqwest = { version = "0.12", default-features = false, features = [
-    "json",
-    "rustls-tls-webpki-roots",
-    "stream",
-] }
 
 # OpenMLS — same versions as catbird-mls (Phase 1 unified 0.10.0-rc.1 + 0x0010 renumber fork)
 openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution", "draft-ietf-mls-pq-ciphersuites"] }
@@ -71,7 +41,6 @@ tls_codec = "=0.5.0"
 # Utilities
 base64 = "0.22"
 bytes = "1"
-ciborium = "0.2"
 serde_ipld_dagcbor = "0.6"
 sha2 = "0.10"
 ed25519-dalek = "2"
@@ -83,6 +52,7 @@ async-trait = "0.1"
 tracing = "0.1"
 console_error_panic_hook = "0.1"
 thiserror = "1.0"
+url = "2.5"
 
 # WASM-compatible getrandom.
 # getrandom 0.2 (direct) uses features = ["js"] for WASM.
@@ -104,7 +74,8 @@ labyrinth = { path = "../labyrinth", features = ["space"] }
 petrel = { path = "../Petrel/rust/petrel", default-features = false, features = ["wasm"] }
 petrel-core = { path = "../Petrel/rust/petrel-core", default-features = false, features = ["wasm"] }
 http = "1"
-url = "2.5"
+# HTTP (uses browser fetch in WASM)
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
 multibase = "0.9"
 subtle = "2"
 zeroize = "1"
@@ -113,12 +84,14 @@ zeroize = "1"
 # of native checks/tests: its OPFS VFS and C amalgamation only run in WASM.
 sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = ["wasm-bindgen", "sqlite3mc"] }
 sqlite-wasm-vfs = { version = "0.3.0", default-features = false, features = ["sahpool"] }
-rsqlite-vfs = "0.2.0"
 
 [dev-dependencies]
 unsigned-varint = "0.8"
 p256 = { version = "0.13", features = ["ecdsa"] }
 wasm-bindgen-test = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+rsqlite-vfs = "0.2.0"
 
 [profile.release]
 opt-level = "z"     # Size-optimize glue, generated types, and C SQLite in WASM
@@ -204,7 +177,6 @@ opt-level = 3
 
 [features]
 default = []
-inventory-worker-tests = []
 # Tests that read recorded transcripts from an unpublished ../catbird-sim checkout.
 catbird-sim-fixtures = []
 

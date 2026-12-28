@@ -3,6 +3,7 @@
 //! Every network call executes strictly outside `WasmAccountDb::write_tx` (`I6`).
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -39,7 +40,9 @@ use catbird_mls::messaging::receive::{
 use catbird_mls::metadata::{
     derive_metadata_key_from_group, encrypt_metadata_snapshot_with_nonce, GroupMetadataV1,
 };
-use catbird_mls::payload_types::{MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload};
+use catbird_mls::payload_types::{
+    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, ReactionAction,
+};
 use catbird_mls::storage::driver_wasm::WasmSqlBackend;
 use catbird_mls::storage::{
     ConversationRow, GroupMetadataRow, KvWriteBatch, KvWriteOverlay, MessageRow, OpenMlsKvProvider,
@@ -2070,6 +2073,22 @@ impl WasmMlsClient {
             .await
     }
 
+    pub(crate) async fn send_reaction_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        emoji: &str,
+        action: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (display_json, frame_json) =
+            canonical_reaction_frame(target_message_id, emoji, action)?;
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
     /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`,
     /// `signedClearEphemeral1` profile). Never writes to the message timeline or Labyrinth
     /// history backup queue, and performs all network I/O outside any SQLite transaction.
@@ -2139,12 +2158,14 @@ impl WasmMlsClient {
                 .to_ascii_lowercase()
                 .starts_with("audio/");
         let embed = if is_audio {
+            let canonical_mime = crate::security_policy::validate_audio_mime(&uploaded.mime_type)
+                .map_err(MLSError::invalid_input)?;
             MLSEmbedData::audio(MLSAudioEmbed {
                 blob_id: uploaded.locator.clone(),
                 key: uploaded.symmetric_key.clone(),
                 iv: uploaded.iv.clone(),
                 sha256: sha256_hex,
-                content_type: uploaded.mime_type.clone(),
+                content_type: canonical_mime,
                 size: uploaded.ciphertext_size,
                 duration_ms: duration_ms.unwrap_or(1_000),
                 waveform: waveform.unwrap_or_default(),
@@ -2192,16 +2213,31 @@ impl WasmMlsClient {
         let msg_uuid = uuid_v4(message_id, "messageId")?;
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         if self.is_auto_labyrinth_flush_enabled()? {
+            let needed_bytes = frame_json.len().saturating_add(512);
             if let Ok((q_items, q_bytes)) = self.require_db_mls()?.backend().labyrinth_queue_usage()
             {
                 if crate::security_policy::check_outbound_archive_queue_capacity(
                     q_items,
                     q_bytes,
-                    frame_json.len().saturating_add(512),
+                    needed_bytes,
                 )
                 .is_err()
                 {
-                    let _ = self.flush_labyrinth_queue_impl().await;
+                    let convo_cid = convo_uuid.hyphenated().to_string();
+                    let _ = self.flush_labyrinth_queue_impl(Some(&convo_cid)).await;
+                    if let Ok((q_items, q_bytes)) =
+                        self.require_db_mls()?.backend().labyrinth_queue_usage()
+                    {
+                        if crate::security_policy::check_outbound_archive_queue_capacity(
+                            q_items,
+                            q_bytes,
+                            needed_bytes,
+                        )
+                        .is_err()
+                        {
+                            let _ = self.flush_labyrinth_queue_impl(None).await;
+                        }
+                    }
                 }
             }
         }
@@ -2323,9 +2359,6 @@ impl WasmMlsClient {
                 .await;
         }
 
-        if self.is_auto_labyrinth_flush_enabled()? {
-            let _ = self.flush_labyrinth_queue_impl().await;
-        }
         Ok(final_row)
     }
 
@@ -3459,17 +3492,19 @@ impl WasmMlsClient {
         let generation = pending.next["generation"].as_i64().unwrap_or_default();
         let epoch = pending.next["epoch"].as_i64().unwrap_or_default();
         let ts = now_ms();
-        db.write_tx(|tx| {
+        let (applied, applied_group_id) = db.write_tx(|tx| {
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))?;
             let convo = tx.get_conversation(cid)?;
             if convo
                 .as_ref()
                 .is_some_and(|c| seq > c.last_seq.saturating_add(1))
             {
-                return Ok(false);
+                return Ok((false, None));
             }
             pending.kv_batch.apply(tx)?;
+            let mut applied_group_id = None;
             if let Some(mut c) = convo {
+                applied_group_id = Some(c.group_id.clone());
                 let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
                 let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
                     .map_err(|e| {
@@ -3513,8 +3548,12 @@ impl WasmMlsClient {
             }
             remove_commit_transition(tx, cid, transition_id)?;
             prune_commit_transitions(tx, cid, generation, epoch, false)?;
-            Ok(true)
-        })
+            Ok((true, applied_group_id))
+        })?;
+        if let Some(gid) = applied_group_id {
+            self.evict_epoch_roster_cache(&gid);
+        }
+        Ok(applied)
     }
 
     /// Close `conversation_id` on `mls-ds` (`O7`, `I14`): a `conversationCloseBody` retiring the
@@ -3989,31 +4028,71 @@ impl WasmMlsClient {
     pub(crate) async fn fulfill_pending_group_leaves_impl(&self) -> Result<u32, MLSError> {
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-        let convos = self
-            .require_db_mls()?
-            .backend()
-            .list_conversations(None, 200)?;
-        let mut open_cids = Vec::with_capacity(convos.len());
-        for convo in convos {
-            if !self.is_conversation_closed(&convo.conversation_id)? {
-                open_cids.push(convo.conversation_id);
+        let open_cids = {
+            let backend = self.require_db_mls()?.backend();
+            let convos = backend.list_conversations(None, 200)?;
+            let mut eligible = Vec::with_capacity(convos.len());
+            for convo in convos {
+                let Ok(convo_uuid) = uuid_v4(&convo.conversation_id, "conversationId") else {
+                    continue;
+                };
+                let canonical_cid = convo_uuid.hyphenated().to_string();
+                if self.is_conversation_closed(&canonical_cid)? {
+                    continue;
+                }
+                let local_kind = backend.get_account_meta(
+                    &crate::security_policy::conversation_kind_key(&canonical_cid),
+                )?;
+                if local_kind.as_deref() != Some("group") {
+                    continue;
+                }
+                let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {
+                    continue;
+                };
+                if local_coords["lifecycle"].as_str() != Some("active") {
+                    continue;
+                }
+                if stored_roster(backend, &canonical_cid)?.is_none() {
+                    continue;
+                }
+                eligible.push(canonical_cid);
             }
+            eligible
+        };
+        const GET_STATE_NSID: &str = "blue.catbird.chat.getConversationState";
+        let total_rooms = open_cids.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_STATE_NSID, total_rooms)
+                .await;
         }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let counts: Vec<u32> = stream::iter(open_cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
-                    self.fulfill_pending_group_leave_for_conversation(
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let leave_fut = self.fulfill_pending_group_leave_for_conversation(
                         session_token,
                         canonical_dev_id,
                         signer,
                         auth_gen,
                         &cid,
-                    )
-                    .await
-                    .unwrap_or(0)
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            leave_fut,
+                            self.warm_service_auth_tokens(session_token, GET_STATE_NSID, remaining),
+                        )
+                        .await;
+                        res
+                    } else {
+                        leave_fut.await
+                    };
+                    res.unwrap_or(0)
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
@@ -4333,13 +4412,40 @@ impl WasmMlsClient {
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        let cids: Vec<String> = convos.into_iter().map(|c| c.conversation_id).collect();
+        const SUBMIT_TRANSITION_NSID: &str = "blue.catbird.chat.submitTransition";
+        let mut estimated_commits = 0usize;
+        let mut cids = Vec::with_capacity(convos.len());
+        for convo in convos {
+            if !self.is_conversation_closed(&convo.conversation_id)?
+                && self
+                    .cached_epoch_roster(&convo.group_id, convo.epoch)
+                    .is_ok_and(|roster| {
+                        roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == target_device_id)
+                    })
+            {
+                estimated_commits += 1;
+            }
+            cids.push(convo.conversation_id);
+        }
+        if estimated_commits > 1 {
+            self.warm_service_auth_tokens(
+                &session_token,
+                SUBMIT_TRANSITION_NSID,
+                estimated_commits,
+            )
+            .await;
+        }
+        let remaining_commits = Rc::new(std::cell::Cell::new(estimated_commits));
         let results: Vec<Result<bool, MLSError>> = stream::iter(cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let target_scoped = &target_scoped;
+                let remaining_commits = Rc::clone(&remaining_commits);
                 async move {
                     let _guard = self.room_sync.acquire(&cid).await;
                     let Some(convo) = self.require_db_mls()?.backend().get_conversation(&cid)?
@@ -4457,17 +4563,31 @@ impl WasmMlsClient {
                             removed_participant_did: None,
                         },
                     })?;
-                    Ok(self
-                        .submit_own_commit(
-                            session_token,
-                            canonical_dev_id,
-                            auth_gen,
-                            signer,
-                            &body,
-                            pending,
+                    let remaining = remaining_commits.get().saturating_sub(1);
+                    remaining_commits.set(remaining);
+                    let submit_fut = self.submit_own_commit(
+                        session_token,
+                        canonical_dev_id,
+                        auth_gen,
+                        signer,
+                        &body,
+                        pending,
+                    );
+                    let res = if estimated_commits > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            submit_fut,
+                            self.warm_service_auth_tokens(
+                                session_token,
+                                SUBMIT_TRANSITION_NSID,
+                                remaining,
+                            ),
                         )
-                        .await
-                        .is_ok())
+                        .await;
+                        res
+                    } else {
+                        submit_fut.await
+                    };
+                    Ok(res.is_ok())
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
@@ -4502,6 +4622,36 @@ fn own_enrolled_device_entry<'a>(
     })
 }
 
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed reaction payload.
+pub(crate) fn canonical_reaction_frame(
+    target_message_id: &str,
+    emoji: &str,
+    action: &str,
+) -> Result<(String, String), MLSError> {
+    let trimmed_target = target_message_id.trim();
+    if trimmed_target.is_empty() {
+        return Err(MLSError::invalid_input("targetMessageId must not be empty"));
+    }
+    let trimmed_emoji = emoji.trim();
+    if trimmed_emoji.is_empty() {
+        return Err(MLSError::invalid_input("emoji must not be empty"));
+    }
+    let reaction_action = match action.trim().to_ascii_lowercase().as_str() {
+        "add" => ReactionAction::Add,
+        "remove" => ReactionAction::Remove,
+        other => {
+            return Err(MLSError::invalid_input(format!(
+                "unsupported reaction action: {other}"
+            )));
+        }
+    };
+    let payload = MLSMessagePayload::reaction(trimmed_target, trimmed_emoji, reaction_action);
+    let display_json = serde_json::to_string(&payload)
+        .map_err(|e| MLSError::Internal(format!("serialize reaction payload: {e}")))?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
 /// Root DIDs of `group`'s members (credential `did#device`), sorted and unique: the send- or
 /// receive-time MLS roster a queued archive item carries.
 pub(crate) fn member_root_dids(group: &MlsGroup) -> Result<Vec<String>, MLSError> {
@@ -4523,6 +4673,61 @@ mod tests {
     use super::*;
     use catbird_mls::MLSMessageType;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn canonical_reaction_frame_serializes_typed_add_and_remove_without_text_wrapper() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+
+        for (action_str, expected_action) in [
+            ("add", ReactionAction::Add),
+            ("remove", ReactionAction::Remove),
+        ] {
+            let (display_json, frame_json) =
+                canonical_reaction_frame(target_id, "❤️", action_str).unwrap();
+            assert_eq!(display_json, frame_json);
+
+            let raw: Value = serde_json::from_str(&frame_json).unwrap();
+            assert_eq!(raw["version"], 1);
+            assert_eq!(raw["messageType"], "reaction");
+            assert!(
+                raw.get("text").is_none(),
+                "reaction frame must not be wrapped in an outer text envelope"
+            );
+            assert_eq!(raw["reaction"]["messageId"], target_id);
+            assert_eq!(raw["reaction"]["emoji"], "❤️");
+            assert_eq!(raw["reaction"]["action"], action_str);
+
+            let decoded: MLSMessagePayload = serde_json::from_str(&frame_json).unwrap();
+            assert_eq!(decoded.version, 1);
+            assert_eq!(decoded.message_type, MLSMessageType::Reaction);
+            assert!(decoded.text.is_none());
+            let reaction = decoded.reaction.expect("reaction payload present");
+            assert_eq!(reaction.message_id, target_id);
+            assert_eq!(reaction.emoji, "❤️");
+            assert_eq!(reaction.action, expected_action);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn canonical_reaction_frame_rejects_invalid_actions_and_empty_fields() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        assert!(canonical_reaction_frame(target_id, "👍", "").is_err());
+        assert!(canonical_reaction_frame(target_id, "👍", "toggle").is_err());
+        assert!(canonical_reaction_frame(target_id, "👍", "unknown").is_err());
+        assert!(canonical_reaction_frame("   ", "👍", "add").is_err());
+        assert!(canonical_reaction_frame(target_id, "   ", "add").is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn canonical_labyrinth_frame_for_text_keeps_wrapping_non_text_json() {
+        let raw_json = r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"❤️","action":"add"}}"#;
+        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(raw_json);
+        let display: Value = serde_json::from_str(&display_json).unwrap();
+        let frame: Value = serde_json::from_str(&frame_json).unwrap();
+        assert_eq!(display["text"], raw_json);
+        assert_eq!(frame["messageType"], "text");
+        assert_eq!(frame["text"], raw_json);
+    }
 
     #[wasm_bindgen_test]
     fn canonical_labyrinth_frame_for_text_preserves_json_looking_text_as_text() {

@@ -2174,6 +2174,10 @@ fn dispatch_fetch_inner(
         "blue.catbird.chat.getConversations" | "blue.catbird.chat.getPendingWelcomes" => {
             WireResponse::json(200, json!({ "items": [], "hasMore": false }))
         }
+        "blue.catbird.chat.requestLeafRecovery" => WireResponse::json(
+            400,
+            json!({ "error": "LeafRecoveryAlreadyOpen", "message": "already open" }),
+        ),
         other => panic!("unexpected XRPC in Wave-2 WASM test fixture: {method} {other} ({url})"),
     }
 }
@@ -3345,6 +3349,39 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     .unwrap();
     assert!(voice_row.plaintext_json.contains(&uploaded_voice.locator));
 
+    // 2b. Disallowed MIME types must be rejected on both upload and audio embed send.
+    for bad_mime in ["text/html", "image/svg+xml", "application/javascript"] {
+        assert!(
+            alice_client
+                .upload_conversation_attachment(cid.into(), opus_bytes, bad_mime.into())
+                .await
+                .is_err(),
+            "upload_conversation_attachment must reject disallowed MIME `{bad_mime}`"
+        );
+        let mut forged_upload = uploaded_voice.clone();
+        forged_upload.mime_type = bad_mime.into();
+        let forged_js = serde_wasm_bindgen::to_value(&forged_upload).unwrap();
+        assert!(
+            alice_client
+                .send_media_attachment_message(
+                    cid.into(),
+                    "00000000-0000-4000-8000-0000000d0409".into(),
+                    String::new(),
+                    forged_js,
+                    None,
+                    None,
+                    None,
+                    Some(1_000),
+                    JsValue::NULL,
+                    None,
+                    None,
+                )
+                .await
+                .is_err(),
+            "send_media_attachment_message must reject disallowed audio MIME `{bad_mime}`"
+        );
+    }
+
     // A joined-room poll with no new entries still flushes old debt. The server can only
     // acknowledge this sequence after its batch is durable; no external flush is required.
     assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
@@ -4078,6 +4115,170 @@ fn add_bob_leaf_to_local_group(alice: &str, alice_dev: &str, bob: &str, bob_dev:
     .unwrap();
 }
 
+/// Restore-then-sync regression test for media whose sanitized display differs from the original
+/// authenticated archive frame: `verify_and_reindex_history` must store sanitized display JSON in
+/// `messages`, preserve the unmodified canonical source bytes in `labyrinth_frame_json`, retain
+/// the matching sanitized display value in `WasmArchiveEvidence.plaintext_json`, and allow the
+/// subsequent live `sync()` cached-entry replay to succeed without an `I13` binding mismatch.
+#[wasm_bindgen_test]
+async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
+    let _fx = install_fixture();
+    let alice = make_did("wave2restoresynca");
+    let bob = make_did("wave2restoresyncb");
+    let alice_dev = "00000000-0000-4000-8000-000000000451";
+    let bob_dev = "00000000-0000-4000-8000-000000000452";
+
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    let _ = bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let _ = enroll(&alice_client).await;
+    let _ = alice_client.enable_labyrinth_live().await.unwrap();
+
+    let cid = "00000000-0000-4000-8000-0000000c0451";
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid.into(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Restore-then-sync sanitized media".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Send a canonical audio media payload containing an unsafe `data:` blob_id and disallowed
+    // `text/html` MIME type so inbound sanitization changes the display JSON relative to the
+    // authenticated archive frame bytes.
+    let crafted_embed = catbird_mls::payload_types::MLSEmbedData::audio(
+        catbird_mls::payload_types::MLSAudioEmbed {
+            blob_id: "data:text/html,<script>alert(1)</script>".into(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "aa".repeat(32),
+            content_type: "text/html".into(),
+            size: 42,
+            duration_ms: 1_500,
+            waveform: vec![0.2, 0.8],
+            transcript: Some("crafted voice".into()),
+        },
+    )
+    .unwrap();
+    let crafted_payload = MLSMessagePayload::text_with_embed("crafted media", crafted_embed);
+    let crafted_json = serde_json::to_string(&crafted_payload).unwrap();
+
+    let mid = "00000000-0000-4000-8000-0000000d0451";
+    let sent_row: MessageRow = serde_wasm_bindgen::from_value(
+        alice_client
+            .send_message(cid.into(), mid.into(), crafted_json.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent_row.seq, 2);
+
+    // Flush the archived batch to Space so `verify_and_reindex_history` can restore it.
+    assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
+    drop(alice_client);
+
+    // Simulate a device that has not yet synced seq 2 and has no local copy of `mid`,
+    // then restores from the archive before live sync replays seq 2.
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            tx.exec_with_text_params("DELETE FROM messages WHERE message_id = ?1", &[(1, mid)])
+                .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+            tx.delete_labyrinth_state_key(&format!("native.message:{cid}:{mid}"))?;
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 1;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+    }
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let reindexed = alice_client
+        .verify_and_reindex_history(cid.into())
+        .await
+        .unwrap();
+    assert_eq!(reindexed, 1);
+
+    let restored_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(restored_msgs.len(), 1);
+    assert_eq!(restored_msgs[0].message_id, mid);
+    let restored_val: Value = serde_json::from_str(&restored_msgs[0].plaintext_json).unwrap();
+    assert_eq!(restored_val["embed"]["data"]["blob_id"], "");
+    assert_eq!(
+        restored_val["embed"]["data"]["content_type"],
+        "audio/webm;codecs=opus"
+    );
+    drop(alice_client);
+
+    // Verify retained archive evidence keeps the unmodified authenticated source bytes alongside
+    // the matching sanitized display value.
+    let expected_sanitized = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let raw = db
+            .backend()
+            .get_labyrinth_state(&format!("native.message:{cid}:{mid}"))
+            .unwrap()
+            .expect("restored archive evidence");
+        let evidence: Value = serde_json::from_slice(&raw).unwrap();
+        let source_frame = evidence["labyrinth_frame_json"].as_str().unwrap();
+        let expected_sanitized =
+            catbird_mls_web::security_policy::sanitize_inbound_media_embed_json(source_frame)
+                .into_owned();
+        assert_ne!(
+            source_frame, expected_sanitized,
+            "test fixture must exercise a media frame whose sanitized display differs from raw source"
+        );
+        assert_eq!(restored_msgs[0].plaintext_json, expected_sanitized);
+        assert_eq!(
+            evidence["plaintext_json"].as_str(),
+            Some(expected_sanitized.as_str())
+        );
+        let source_val: Value = serde_json::from_str(source_frame).unwrap();
+        assert_eq!(
+            source_val["embed"]["data"]["blob_id"],
+            "data:text/html,<script>alert(1)</script>"
+        );
+        assert_eq!(source_val["embed"]["data"]["content_type"], "text/html");
+        expected_sanitized
+    };
+
+    // Live sync replays the already-restored seq 2 entry through cached-entry verification
+    // (`wasm_client_sync.rs`); it must succeed without an `I13` binding mismatch and advance
+    // `last_seq` to 2 while preserving the sanitized display JSON.
+    let alice_client = open_client(&alice, alice_dev).await;
+    alice_client.sync().await.unwrap();
+    let synced_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(synced_msgs.len(), 1);
+    assert_eq!(synced_msgs[0].plaintext_json, expected_sanitized);
+    drop(alice_client);
+
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let convo = db.backend().get_conversation(cid).unwrap().unwrap();
+        assert_eq!(convo.last_seq, 2);
+    }
+
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, alice_dev));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
+}
+
 #[wasm_bindgen_test]
 async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipts() {
     let _fx = install_fixture();
@@ -4526,6 +4727,296 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
         solo_close_before + 1,
         "legitimate solo-admin 1-member group must close via closeConversation"
     );
+}
+
+/// Browser coverage for `restoreArchivedConversations` and `restoreConversationFromOwnerMailbox`:
+/// 1. `pending_approval` gating returns an actionable approval error and skips `sync`.
+/// 2. Restoring a previously absent conversation (both via automatic post-recovery restore and
+///    explicit `restoreArchivedConversations`) materializes local `ConversationRow` metadata and
+///    decrypts archived messages.
+/// 3. Existing local messages are preserved additively while missing archived messages are restored.
+/// 4. Retrying both single-conversation and account-wide restore is idempotent (0 newly restored,
+///    no duplicate rows).
+#[wasm_bindgen_test]
+async fn owner_mailbox_archive_restore_covers_pending_approval_absent_convo_preservation_and_idempotent_retry(
+) {
+    use catbird_mls::storage::ConversationRow;
+    use catbird_mls_web::protocol::LabyrinthArchiveRestoreSummary;
+
+    let _fx = install_fixture();
+    let alice = make_did("wave2restorealice");
+    let bob = make_did("wave2restorebob");
+    let dev1_id = "00000000-0000-4000-8000-000000000501";
+    let dev2_id = "00000000-0000-4000-8000-000000000502";
+    let bob_dev = "00000000-0000-4000-8000-000000000503";
+
+    // Enroll Bob and enable Labyrinth so Alice's archive MEKs include Bob.
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    let _ = bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    // 1. Alice's primary device enrolls, enables Labyrinth, creates a recovery code, creates `cid1`,
+    //    sends two messages, flushes them to the conversation Space, and records a read state so
+    //    `OwnerMailbox` advertises `cid1`.
+    let dev1 = open_client(&alice, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    let _ = dev1.enable_labyrinth_live().await.unwrap();
+    let recovery_code = dev1.create_recovery_code_live().await.unwrap();
+
+    let cid1 = "00000000-0000-4000-8000-0000000c0501";
+    let mid1 = "00000000-0000-4000-8000-0000000d0501";
+    let mid2 = "00000000-0000-4000-8000-0000000d0502";
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = dev1
+        .create_group(
+            cid1.into(),
+            SEQUENCER.into(),
+            peers_js.clone(),
+            Some("Archive Restore Group 1".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid1.into(), mid1.into(), "first archived message".into())
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid1.into(), mid2.into(), "second archived message".into())
+        .await
+        .unwrap();
+    let _ = dev1.flush_labyrinth_queue().await.unwrap();
+    let _ = dev1.advance_read_state(cid1.into(), 2).await.unwrap();
+
+    // 2. Pending approval gating: `dev2` enrolls as `pending_approval` with an empty local DB.
+    //    `restoreArchivedConversations` must surface the actionable approval error, skip `sync`,
+    //    and report zero restored conversations/messages.
+    let dev2 = open_client(&alice, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    assert!(
+        dev2.is_device_pending_approval().unwrap(),
+        "second device must enter pending_approval"
+    );
+    let get_convos_before = device_call_count("blue.catbird.chat.getConversations", dev2_id);
+    let pending_summary: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(dev2.is_device_pending_approval().unwrap());
+    assert_eq!(pending_summary.conversations_discovered, 0);
+    assert_eq!(pending_summary.conversations_restored, 0);
+    assert_eq!(pending_summary.messages_restored, 0);
+    assert!(
+        pending_summary
+            .errors
+            .iter()
+            .any(|err| err.contains("waiting for approval") && err.contains(dev2_id)),
+        "pending_approval restore must report actionable approval error: {:?}",
+        pending_summary.errors
+    );
+    assert_eq!(
+        device_call_count("blue.catbird.chat.getConversations", dev2_id),
+        get_convos_before,
+        "pending_approval restore must not run live sync"
+    );
+
+    // 3. Recovery promotes `dev2` to active and automatically restores the previously absent
+    //    conversation `cid1` (materializing `ConversationRow` + both archived messages).
+    let _ = dev2
+        .restore_with_recovery_code_live(recovery_code)
+        .await
+        .unwrap();
+    assert!(
+        !dev2.is_device_pending_approval().unwrap(),
+        "recovery must promote pending_approval device"
+    );
+    let convos_after_recovery: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(
+        convos_after_recovery
+            .iter()
+            .any(|c| c.conversation_id == cid1),
+        "previously absent conversation {cid1} must be materialized locally after recovery"
+    );
+    let msgs_after_recovery: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(msgs_after_recovery.len(), 2);
+    let texts: BTreeMap<String, String> = msgs_after_recovery
+        .iter()
+        .map(|row| {
+            let payload = MLSMessagePayload::decode(row.plaintext_json.as_bytes()).unwrap();
+            (row.message_id.clone(), payload.text.unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        texts.get(mid1).map(String::as_str),
+        Some("first archived message")
+    );
+    assert_eq!(
+        texts.get(mid2).map(String::as_str),
+        Some("second archived message")
+    );
+
+    // 4. Retrying single-conversation and account-wide restore must be idempotent (0 newly
+    //    restored, no duplicate rows).
+    assert_eq!(
+        dev2.restore_conversation_from_owner_mailbox(cid1.into())
+            .await
+            .unwrap(),
+        0,
+        "retrying single-conversation restore must report 0 newly inserted rows"
+    );
+    let msgs_after_retry: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(
+        msgs_after_retry.len(),
+        2,
+        "retrying restore must not create duplicate rows"
+    );
+
+    // 5. Preserving existing messages: insert a local-only message alongside `mid1`, remove `mid2`
+    //    locally, then run `restoreConversationFromOwnerMailbox(cid1)`. It must restore only `mid2`
+    //    (count == 1) while preserving both `mid1` and the local-only message.
+    let local_only_mid = "00000000-0000-4000-8000-0000000d0599";
+    let local_only_json =
+        serde_json::to_string(&MLSMessagePayload::text("local-only message")).unwrap();
+    drop(dev2);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, dev2_id), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            let mut template = tx.get_message(mid1)?.expect("mid1 exists locally");
+            tx.exec_with_text_params("DELETE FROM messages WHERE message_id = ?1", &[(1, mid2)])
+                .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+            template.message_id = local_only_mid.into();
+            template.seq = 99;
+            template.plaintext_json = local_only_json.clone();
+            tx.insert_message(&template)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let dev2 = open_client(&alice, dev2_id).await;
+    let msgs_before_step5: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let before_ids: Vec<String> = msgs_before_step5
+        .iter()
+        .map(|row| row.message_id.clone())
+        .collect();
+    assert_eq!(
+        msgs_before_step5.len(),
+        2,
+        "expected mid1 + local_only_mid before additive restore, got {before_ids:?}"
+    );
+    assert!(
+        !before_ids.iter().any(|id| id == mid2),
+        "mid2 must be absent locally before additive restore: {before_ids:?}"
+    );
+    let restored_step5 = dev2
+        .restore_conversation_from_owner_mailbox(cid1.into())
+        .await
+        .unwrap();
+    let msgs_preserved: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let preserved_ids: BTreeSet<String> = msgs_preserved
+        .iter()
+        .map(|row| row.message_id.clone())
+        .collect();
+    assert_eq!(
+        restored_step5, 1,
+        "additive restore must insert only the missing archived message; before={before_ids:?}, after={preserved_ids:?}"
+    );
+    assert_eq!(msgs_preserved.len(), 3);
+    assert!(preserved_ids.contains(mid1));
+    assert!(preserved_ids.contains(mid2));
+    assert!(
+        preserved_ids.contains(local_only_mid),
+        "existing local-only message must be preserved during archive restore"
+    );
+    assert_eq!(
+        dev2.restore_conversation_from_owner_mailbox(cid1.into())
+            .await
+            .unwrap(),
+        0,
+        "subsequent retry must remain idempotent with preserved local-only message"
+    );
+    let msgs_preserved_retry: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(msgs_preserved_retry.len(), 3);
+
+    // 6. Explicit `restoreArchivedConversations` discovers and restores a second previously absent
+    //    conversation (`cid2`) created on `dev1`, and retrying it again produces zero duplicates.
+    let cid2 = "00000000-0000-4000-8000-0000000c0502";
+    let mid3 = "00000000-0000-4000-8000-0000000d0503";
+    let _ = dev1
+        .create_group(
+            cid2.into(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Archive Restore Group 2".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = dev1
+        .send_message(cid2.into(), mid3.into(), "second convo archived msg".into())
+        .await
+        .unwrap();
+    let _ = dev1.flush_labyrinth_queue().await.unwrap();
+    let _ = dev1.advance_read_state(cid2.into(), 1).await.unwrap();
+
+    let convos_before_cid2: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(
+        !convos_before_cid2.iter().any(|c| c.conversation_id == cid2),
+        "{cid2} must be absent locally before explicit restoreArchivedConversations"
+    );
+
+    let summary_cid2: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(
+        summary_cid2.errors.is_empty(),
+        "unexpected restore errors: {:?}",
+        summary_cid2.errors
+    );
+    assert!(summary_cid2.conversations_discovered >= 2);
+    assert_eq!(summary_cid2.conversations_restored, 1);
+    assert_eq!(summary_cid2.messages_restored, 1);
+
+    let convos_after_cid2: Vec<ConversationRow> =
+        serde_wasm_bindgen::from_value(dev2.list_conversations(None, 50).unwrap()).unwrap();
+    assert!(convos_after_cid2.iter().any(|c| c.conversation_id == cid1));
+    assert!(convos_after_cid2.iter().any(|c| c.conversation_id == cid2));
+    let cid2_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid2.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(cid2_msgs.len(), 1);
+    assert_eq!(cid2_msgs[0].message_id, mid3);
+
+    let summary_retry: LabyrinthArchiveRestoreSummary =
+        serde_wasm_bindgen::from_value(dev2.restore_archived_conversations().await.unwrap())
+            .unwrap();
+    assert!(
+        summary_retry.errors.is_empty(),
+        "unexpected retry errors: {:?}",
+        summary_retry.errors
+    );
+    assert!(summary_retry.conversations_discovered >= 2);
+    assert_eq!(summary_retry.conversations_restored, 0);
+    assert_eq!(summary_retry.messages_restored, 0);
+    let cid1_final: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid1.into(), None, 50).unwrap()).unwrap();
+    let cid2_final: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(dev2.list_messages(cid2.into(), None, 50).unwrap()).unwrap();
+    assert_eq!(cid1_final.len(), 3);
+    assert_eq!(cid2_final.len(), 1);
+
+    drop(dev1);
+    drop(dev2);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, dev2_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
 }
 
 /// Pending-approval devices must be rejected before any network or archive mutation on both

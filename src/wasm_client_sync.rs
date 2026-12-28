@@ -74,6 +74,30 @@ pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
 const MAX_CONCURRENT_PDS_CAR_PROOFS: usize = 6;
 pub(crate) const MAX_CONCURRENT_PEER_VERIFICATIONS: usize = 4;
 
+struct ReleaseInFlightGuard<'a> {
+    pool: &'a std::cell::RefCell<crate::wasm_client::ServiceAuthTokenPool>,
+    nsid: String,
+    generation: u64,
+    remaining: usize,
+}
+
+impl ReleaseInFlightGuard<'_> {
+    fn release_now(&mut self) {
+        if self.remaining > 0 {
+            let count = std::mem::take(&mut self.remaining);
+            self.pool
+                .borrow_mut()
+                .release_in_flight(&self.nsid, self.generation, count);
+        }
+    }
+}
+
+impl Drop for ReleaseInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
     let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
         .as_array()
@@ -792,7 +816,13 @@ pub(crate) fn apply_verified_roster_effects(
 pub(crate) enum BoundedHttpError {
     Transport(String),
     Timeout(u64),
-    BodyTooLarge { limit: usize },
+    BodyTooLarge {
+        limit: usize,
+    },
+    Redirected {
+        requested_url: String,
+        final_url: String,
+    },
 }
 
 impl std::fmt::Display for BoundedHttpError {
@@ -803,6 +833,13 @@ impl std::fmt::Display for BoundedHttpError {
             Self::BodyTooLarge { limit } => {
                 write!(f, "HTTP response exceeded {limit}-byte streaming ceiling")
             }
+            Self::Redirected {
+                requested_url,
+                final_url,
+            } => write!(
+                f,
+                "HTTP request to `{requested_url}` was redirected to `{final_url}`; redirects are refused"
+            ),
         }
     }
 }
@@ -844,15 +881,25 @@ pub(crate) async fn send_bounded_http_typed(
 ) -> Result<BoundedHttpOutput, BoundedHttpError> {
     use futures_util::StreamExt;
 
-    let req = request.timeout(std::time::Duration::from_millis(timeout_ms));
+    let (client, built) = request
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .build_split();
+    let req = built.map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
+    let requested_url = req.url().as_str().to_owned();
     race_with_timeout(
         async move {
-            let response = req
-                .send()
+            let response = client
+                .execute(req)
                 .await
                 .map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
             let status = response.status().as_u16();
             let final_url = response.url().as_str().to_owned();
+            if !crate::security_policy::endpoints_match(&final_url, &requested_url) {
+                return Err(BoundedHttpError::Redirected {
+                    requested_url,
+                    final_url,
+                });
+            }
             let mut content_type = None;
             let mut headers = Vec::new();
             for (name, value) in response.headers() {
@@ -1194,8 +1241,10 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         };
         let app_bytes = app_msg.into_bytes();
         let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(&app_bytes)?;
-        let (_display_body, json_str, verified_commitment_opt, original_sender_attestation) =
+        let (_display_body, raw_json_str, verified_commitment_opt, original_sender_attestation) =
             extract_plaintext_body_and_verify_aad(&app_bytes, &aad_bytes)?;
+        let json_str =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_json_str).into_owned();
         let verified_commitment = verified_commitment_opt.ok_or_else(|| {
             MLSError::Cryptography(
                 "I13: applicationEntry missing verified AAD archiveCommitment".into(),
@@ -1247,6 +1296,9 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             Some(dids) => dids.to_vec(),
             None => crate::wasm_client_mutations::member_root_dids(group)?,
         };
+        let labyrinth_frame_json = String::from_utf8(inner.canonical_payload_bytes)
+            .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?;
+        let plaintext_json = received_plaintext_json(&labyrinth_frame_json, json_str);
         let evidence_key = format!("native.message:{}:{}", lookup.cid, entry.msg_id);
         let archive = QueuedLabyrinthArchivePayload {
             version: 1,
@@ -1260,9 +1312,8 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             sender_device_id: sender_dev_id.clone(),
             sequencer_did: convo.sequencer_did.clone(),
             space_uri: convo.space_uri.clone(),
-            plaintext_json: json_str.clone(),
-            labyrinth_frame_json: String::from_utf8(inner.canonical_payload_bytes)
-                .map_err(|e| MLSError::Cryptography(format!("application archive frame: {e}")))?,
+            plaintext_json: plaintext_json.clone(),
+            labyrinth_frame_json,
             mls_ciphertext_b64: STANDARD.encode(entry.ct_bytes),
             frame_nonce_b64: Some(STANDARD.encode(inner.frame_nonce)),
             sequencer_receipt_json: Some(stored_receipt),
@@ -1292,7 +1343,7 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
             seq: entry.entry_seq,
             sender_did: sender_did.clone(),
             sender_device_id: sender_dev_id,
-            plaintext_json: json_str,
+            plaintext_json,
             created_at_ms: entry.ts,
             is_own: sender_did == lookup.account_did,
         })?;
@@ -1316,6 +1367,25 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         Ok(())
     })();
     result.map_err(|err| (err, undecryptable))
+}
+
+/// Preserve an authenticated, schema-valid structured `MLSMessagePayload::reaction` frame on the
+/// receive path when pinned `catbird-mls::messaging::receive::parse_canonical_message_body` wraps
+/// JSON without top-level `text`/`content` as `{"text": ...}`. Normal text (including JSON-looking
+/// text) remains wrapped as text.
+fn received_plaintext_json(labyrinth_frame_json: &str, parsed_json: String) -> String {
+    if let Ok(payload) = MLSMessagePayload::decode(labyrinth_frame_json.as_bytes()) {
+        if payload.version == 1
+            && payload.message_type == catbird_mls::MLSMessageType::Reaction
+            && payload.text.is_none()
+            && payload.reaction.as_ref().is_some_and(|reaction| {
+                !reaction.message_id.trim().is_empty() && !reaction.emoji.trim().is_empty()
+            })
+        {
+            return labyrinth_frame_json.to_string();
+        }
+    }
+    parsed_json
 }
 
 impl WasmMlsClient {
@@ -1463,11 +1533,10 @@ impl WasmMlsClient {
         Ok((tok, true))
     }
 
-    /// Pre-warm a 1-slot single-use (`<40s` max age, never reused) `sendMessage` service-auth
-    /// token (`WP-4`, `ENFORCE_JTI=true` safe).
+    /// Pre-warm a single-use (`<40s` max age, never reused) `sendMessage` service-auth
+    /// token in the shared per-NSID pool (`WP-4`, `ENFORCE_JTI=true` safe).
     pub(crate) async fn warm_send_service_auth_impl(&self) -> Result<bool, MLSError> {
         const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
 
         let Some((session_token, _)) = self.live_session() else {
             return Ok(false);
@@ -1476,27 +1545,35 @@ impl WasmMlsClient {
             return Ok(false);
         }
         let scope_key = self.send_auth_scope_key(&session_token);
-        if let Some(existing) = self.warm_send_auth.borrow().as_ref() {
-            let age_ms = now_ms().saturating_sub(existing.minted_at_ms);
-            if existing.scope_key == scope_key && (0..WARM_REFRESH_THRESHOLD_MS).contains(&age_ms) {
-                return Ok(true);
-            }
+        let now = now_ms();
+        let has_fresh = self.service_auth_pool.borrow_mut().has_fresh(
+            SEND_MESSAGE_NSID,
+            &scope_key,
+            now,
+            crate::wasm_client::SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS,
+        );
+        if has_fresh {
+            return Ok(true);
         }
-        if self.warming_send_auth.replace(true) {
+        let Some(generation) = self
+            .service_auth_pool
+            .borrow_mut()
+            .reserve_one_refresh_slot(SEND_MESSAGE_NSID, MAX_CONCURRENT_ROOM_TASKS, now)
+        else {
             return Ok(false);
-        }
-        struct ResetWarming<'a>(&'a std::cell::Cell<bool>);
-        impl Drop for ResetWarming<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = ResetWarming(&self.warming_send_auth);
+        };
+        let mut guard = ReleaseInFlightGuard {
+            pool: &self.service_auth_pool,
+            nsid: SEND_MESSAGE_NSID.to_string(),
+            generation,
+            remaining: 1,
+        };
 
         let minted_at_ms = now_ms();
         let (tok, is_real_service_token) = self
             .mint_fresh_ds_auth_token(&session_token, SEND_MESSAGE_NSID)
             .await?;
+        guard.release_now();
         if !is_real_service_token || self.db.is_none() {
             return Ok(false);
         }
@@ -1506,12 +1583,94 @@ impl WasmMlsClient {
         if self.send_auth_scope_key(&cur_session_token) != scope_key {
             return Ok(false);
         }
-        *self.warm_send_auth.borrow_mut() = Some(crate::wasm_client::WarmSendServiceAuth {
-            scope_key,
-            token: zeroize::Zeroizing::new(tok),
-            minted_at_ms,
-        });
-        Ok(true)
+        let pushed = self.service_auth_pool.borrow_mut().push(
+            SEND_MESSAGE_NSID,
+            crate::wasm_client::PooledServiceAuthToken {
+                scope_key,
+                token: zeroize::Zeroizing::new(tok),
+                minted_at_ms,
+            },
+            generation,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        Ok(pushed)
+    }
+
+    /// Pre-warm up to `min(desired, MAX_CONCURRENT_ROOM_TASKS)` single-use service-auth tokens
+    /// for `nsid`, bounded by both the per-NSID cap and the global pool cap.
+    ///
+    /// Best-effort: transient PDS errors are logged and do not fail the caller's batch sweep.
+    pub(crate) async fn warm_service_auth_tokens(
+        &self,
+        session_token: &str,
+        nsid: &str,
+        desired: usize,
+    ) -> usize {
+        if desired == 0 || self.db.is_none() || self.live_session().is_none() {
+            return 0;
+        }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let (to_spawn, generation) = self.service_auth_pool.borrow_mut().reserve_warm_slots(
+            nsid,
+            desired,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        if to_spawn == 0 {
+            return 0;
+        }
+        let guards: Vec<ReleaseInFlightGuard<'_>> = (0..to_spawn)
+            .map(|_| ReleaseInFlightGuard {
+                pool: &self.service_auth_pool,
+                nsid: nsid.to_string(),
+                generation,
+                remaining: 1,
+            })
+            .collect();
+        let minted: Vec<usize> = stream::iter(guards)
+            .map(|mut guard| {
+                let scope_key = &scope_key;
+                async move {
+                    let minted_at_ms = now_ms();
+                    let res = self.mint_fresh_ds_auth_token(session_token, nsid).await;
+                    guard.release_now();
+                    match res {
+                        Ok((tok, true)) => {
+                            if self.db.is_none() {
+                                return 0;
+                            }
+                            let Some((cur_session_token, _)) = self.live_session() else {
+                                return 0;
+                            };
+                            if self.send_auth_scope_key(&cur_session_token) != *scope_key {
+                                return 0;
+                            }
+                            let pushed = self.service_auth_pool.borrow_mut().push(
+                                nsid,
+                                crate::wasm_client::PooledServiceAuthToken {
+                                    scope_key: scope_key.clone(),
+                                    token: zeroize::Zeroizing::new(tok),
+                                    minted_at_ms,
+                                },
+                                generation,
+                                MAX_CONCURRENT_ROOM_TASKS,
+                                now_ms(),
+                            );
+                            usize::from(pushed)
+                        }
+                        Ok((_, false)) => 0,
+                        Err(error) => {
+                            tracing::debug!(nsid, %error, "bounded service-auth pre-warm failed");
+                            0
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(to_spawn)
+            .collect()
+            .await;
+        minted.into_iter().sum()
     }
 
     pub(crate) async fn mint_ds_auth_token(
@@ -1519,18 +1678,15 @@ impl WasmMlsClient {
         session_token: &str,
         nsid: &str,
     ) -> Result<String, MLSError> {
-        const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_MAX_AGE_MS: i64 = 40_000;
-
-        if nsid == SEND_MESSAGE_NSID {
-            if let Some(warm) = self.warm_send_auth.borrow_mut().take() {
-                let age_ms = now_ms().saturating_sub(warm.minted_at_ms);
-                if warm.scope_key == self.send_auth_scope_key(session_token)
-                    && (0..WARM_MAX_AGE_MS).contains(&age_ms)
-                {
-                    return Ok((*warm.token).clone());
-                }
-            }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let cached = self.service_auth_pool.borrow_mut().pop_valid(
+            nsid,
+            &scope_key,
+            now_ms(),
+            crate::wasm_client::SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+        );
+        if let Some(token) = cached {
+            return Ok((*token).clone());
         }
         let (tok, _) = self.mint_fresh_ds_auth_token(session_token, nsid).await?;
         Ok(tok)
@@ -1954,7 +2110,12 @@ impl WasmMlsClient {
                     "DID document for `{clean_did}` exceeds {MAX_DID_DOCUMENT_BYTES} bytes"
                 )));
             }
-            Ok(out) if out.final_url != url => {
+            Err(BoundedHttpError::Redirected { .. }) => {
+                return Err(MLSError::Cryptography(format!(
+                    "DID document fetch for `{clean_did}` was redirected; redirects are refused"
+                )));
+            }
+            Ok(out) if !crate::security_policy::endpoints_match(&out.final_url, &url) => {
                 return Err(MLSError::Cryptography(format!(
                     "DID document fetch for `{clean_did}` was redirected; redirects are refused"
                 )));
@@ -2005,6 +2166,7 @@ impl WasmMlsClient {
                     let meta_json = serde_json::to_string(&meta).map_err(|e| {
                         MLSError::Internal(format!("serialize DID document cache meta: {e}"))
                     })?;
+                    let mut identity_changed = false;
                     db.write_tx(|tx| {
                         let previous = tx
                             .get_account_meta(&did_doc_meta_key(clean_did))?
@@ -2013,10 +2175,18 @@ impl WasmMlsClient {
                             .and_then(|meta| meta.atproto_key);
                         if previous.is_some() && previous != current_atproto_key {
                             tx.put_account_meta(&did_identity_changed_key(clean_did), "1", now)?;
+                            identity_changed = true;
                         }
                         tx.put_account_meta(&did_doc_cache_key(clean_did), doc_text, now)?;
                         tx.put_account_meta(&did_doc_meta_key(clean_did), &meta_json, now)
                     })?;
+                    if identity_changed {
+                        self.notify_platform_change(
+                            catbird_mls::client::traits::PlatformChangeEvent::PeerIdentityKeyChanged {
+                                peer_did: clean_did.to_owned(),
+                            },
+                        );
+                    }
                 }
                 return Ok((Some(doc_bytes), false));
             }
@@ -2282,6 +2452,9 @@ impl WasmMlsClient {
             BoundedHttpError::BodyTooLarge { .. } => MLSError::Cryptography(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) exceeded {max_bytes}-byte ceiling"
             )),
+            BoundedHttpError::Redirected { .. } => MLSError::Cryptography(format!(
+                "sync.getRecord(at://{did}/{collection}/{rkey}) was redirected; redirects are refused"
+            )),
             other => MLSError::Internal(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) failed: {other}"
             )),
@@ -2419,6 +2592,9 @@ impl WasmMlsClient {
             .map_err(|e| match e {
                 BoundedHttpError::BodyTooLarge { limit } => MLSError::Cryptography(format!(
                     "I4 PDS listRecords({did}, {collection}) exceeded {limit}-byte page ceiling"
+                )),
+                BoundedHttpError::Redirected { .. } => MLSError::Cryptography(format!(
+                    "I4 PDS listRecords({did}, {collection}) was redirected; redirects are refused"
                 )),
                 other => MLSError::Internal(format!(
                     "I4 PDS listRecords({did}, {collection}) failed: {other}"
@@ -3284,6 +3460,11 @@ impl WasmMlsClient {
             BoundedHttpError::BodyTooLarge { limit } => {
                 DeclarationReadError::Invalid(MLSError::Cryptography(format!(
                     "chat.declaration sync.getRecord for `{did}` exceeded {limit}-byte ceiling"
+                )))
+            }
+            BoundedHttpError::Redirected { .. } => {
+                DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                    "chat.declaration sync.getRecord for `{did}` was redirected; redirects are refused"
                 )))
             }
             other => DeclarationReadError::Unreachable(MLSError::Internal(format!(
@@ -4274,24 +4455,46 @@ impl WasmMlsClient {
                     .any(|failure| failure.conversation_id == convo.conversation_id)
             })
             .collect();
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = convos_to_sync.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_ENTRIES_NSID, total_rooms)
+                .await;
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let convo_results: Vec<(String, Result<u32, MLSError>)> = stream::iter(convos_to_sync)
             .map(|convo| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let welcome_pending = welcomed.contains(&convo.conversation_id);
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
                     let cid = convo.conversation_id.clone();
-                    let res = self
-                        .sync_one_conversation(
-                            session_token,
-                            canonical_dev_id,
-                            signer,
-                            auth_gen,
-                            &convo,
-                            welcome_pending,
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let sync_fut = self.sync_one_conversation(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        &convo,
+                        welcome_pending,
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            sync_fut,
+                            self.warm_service_auth_tokens(
+                                session_token,
+                                GET_ENTRIES_NSID,
+                                remaining,
+                            ),
                         )
                         .await;
+                        res
+                    } else {
+                        sync_fut.await
+                    };
                     (cid, res)
                 }
             })
@@ -4332,35 +4535,56 @@ impl WasmMlsClient {
             .list_conversations(None, i64::MAX as usize)?;
         let mut applied = 0u32;
         let mut failures = Vec::new();
-        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
-            .map(|room| async move {
-                let cid = room.conversation_id;
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(0);
-                    };
-                    if self.complete_pending_close(token, &cid).await? {
-                        return Ok(1);
-                    }
-                    if self.is_conversation_closed(&cid)? {
-                        return Ok(0);
-                    }
-                    let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
-                    if !roster
-                        .leaves
-                        .iter()
-                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(0);
-                    }
-                    self.read_room_entries_locked(token, device, signer, &room)
-                        .await
-                        .map(|(count, _)| count)
-                }
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, total_rooms)
                 .await;
-                (cid, outcome)
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
+        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
+            .map(|room| {
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let cid = room.conversation_id;
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let room_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(0);
+                        };
+                        if self.complete_pending_close(token, &cid).await? {
+                            return Ok(1);
+                        }
+                        if self.is_conversation_closed(&cid)? {
+                            return Ok(0);
+                        }
+                        let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                        if !roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(0);
+                        }
+                        self.read_room_entries_locked(token, device, signer, &room)
+                            .await
+                            .map(|(count, _)| count)
+                    };
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        let (outcome, _) = futures_util::future::join(
+                            room_fut,
+                            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, remaining),
+                        )
+                        .await;
+                        outcome
+                    } else {
+                        room_fut.await
+                    };
+                    (cid, outcome)
+                }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()
@@ -4404,34 +4628,67 @@ impl WasmMlsClient {
             }
             return Ok(());
         }
-        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+        if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
+        const ACK_ENTRIES_NSID: &str = "blue.catbird.chat.acknowledgeEntries";
+        let ack_session_token = self.live_session().map(|(tok, _)| tok);
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            if let Some(session_token) = ack_session_token.as_deref() {
+                self.warm_service_auth_tokens(session_token, ACK_ENTRIES_NSID, total_rooms)
+                    .await;
+            }
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
-            .map(|cid| async move {
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(());
+            .map(|cid| {
+                let ack_session_token = ack_session_token.as_deref();
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let ack_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(());
+                        };
+                        if self.is_conversation_closed(&cid)?
+                            || !self
+                                .cached_epoch_roster(&room.group_id, room.epoch)?
+                                .leaves
+                                .iter()
+                                .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(());
+                        }
+                        self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                            .await
                     };
-                    if self.is_conversation_closed(&cid)?
-                        || !self
-                            .cached_epoch_roster(&room.group_id, room.epoch)?
-                            .leaves
-                            .iter()
-                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(());
-                    }
-                    self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
-                        .await
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        if let Some(session_token) = ack_session_token {
+                            let (outcome, _) = futures_util::future::join(
+                                ack_fut,
+                                self.warm_service_auth_tokens(
+                                    session_token,
+                                    ACK_ENTRIES_NSID,
+                                    remaining,
+                                ),
+                            )
+                            .await;
+                            outcome
+                        } else {
+                            ack_fut.await
+                        }
+                    } else {
+                        ack_fut.await
+                    };
+                    outcome.err().map(|error| ConversationSyncFailure {
+                        conversation_id: cid,
+                        error: Box::new(error),
+                    })
                 }
-                .await;
-                outcome.err().map(|error| ConversationSyncFailure {
-                    conversation_id: cid,
-                    error: Box::new(error),
-                })
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()
@@ -4484,12 +4741,6 @@ impl WasmMlsClient {
             .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
         drop(guard);
-        let mut failures = Vec::new();
-        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
-            .await?;
-        if !failures.is_empty() {
-            return Err(MLSError::SyncIncomplete { applied, failures });
-        }
         Ok(applied)
     }
 
@@ -8793,7 +9044,8 @@ impl WasmMlsClient {
             }
         }
         let ts = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
+        let mut leaf_events: Vec<catbird_mls::client::traits::PlatformChangeEvent> = Vec::new();
+        let kicked = self.require_db_mls()?.write_tx(|tx| {
             let mut c = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -8950,6 +9202,42 @@ impl WasmMlsClient {
                                 && member.credential.serialized_content() == own_leaf.as_slice()
                         })
                     });
+                if !kicked {
+                    for add_prop in staged.add_proposals() {
+                        let leaf_node = add_prop.add_proposal().key_package().leaf_node();
+                        if let Ok((added_did, added_dev)) =
+                            crate::security_policy::split_leaf_credential(
+                                leaf_node.credential().serialized_content(),
+                            )
+                        {
+                            if added_did == self.account_did {
+                                if added_dev != canonical_dev_id {
+                                    let expected_hex =
+                                        hex::encode(leaf_node.signature_key().as_slice());
+                                    let recognized = tx.get_account_meta(&format!(
+                                        "recognized_own_device:{added_dev}"
+                                    ))?;
+                                    if recognized.as_deref() != Some(expected_hex.as_str()) {
+                                        leaf_events.push(
+                                            catbird_mls::client::traits::PlatformChangeEvent::UnexpectedOwnLeafAdded {
+                                                conversation_id: cid.to_owned(),
+                                                device_id: added_dev,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                leaf_events.push(
+                                    catbird_mls::client::traits::PlatformChangeEvent::PeerDeviceAdded {
+                                        conversation_id: cid.to_owned(),
+                                        peer_did: added_did,
+                                        device_id: added_dev,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 group
                     .merge_staged_commit(&provider, *staged)
                     .map_err(|e| refused(&format!("merge: {e:?}")))?;
@@ -9055,7 +9343,11 @@ impl WasmMlsClient {
             c.updated_at_ms = ts;
             tx.upsert_conversation(&c)?;
             Ok(kicked)
-        })
+        })?;
+        for event in leaf_events {
+            self.notify_platform_change(event);
+        }
+        Ok(kicked)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9626,23 +9918,63 @@ impl WasmMlsClient {
             } else {
                 &query_pairs
             };
-            let resp = match self
-                .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
-                .await
-            {
-                Err(error)
-                    if !legacy_query
-                        && page_index == 0
-                        && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
-                        && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+            let resp = if page_index > 0 && page_index + 1 < 50 {
+                // Only after `hasMore` was true on a prior page, overlap a 1-token lookahead
+                // mint for the next `getEntries` page with the active page fetch.
+                let (resp, _) = futures_util::future::join(
+                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer),
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+                resp?
+            } else {
+                match self
+                    .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
+                    .await
                 {
-                    // Pre-WP-2 services reject unknown query fields before admitting a read.
-                    legacy_query = true;
-                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, minimal, signer)
+                    Err(error)
+                        if !legacy_query
+                            && page_index == 0
+                            && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
+                            && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+                    {
+                        // Pre-WP-2 services reject unknown query fields before admitting a read.
+                        legacy_query = true;
+                        self.ds_signed_get(
+                            session_token,
+                            canonical_dev_id,
+                            endpoint,
+                            minimal,
+                            signer,
+                        )
                         .await?
+                    }
+                    result => result?,
                 }
-                result => result?,
             };
+            let page_has_more = page_index + 1 < 50
+                && resp
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|entries| {
+                        if entries.is_empty() {
+                            return false;
+                        }
+                        let has_more = resp
+                            .get("hasMore")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(entries.len() >= 100);
+                        let page_max_seq = entries
+                            .iter()
+                            .filter_map(|e| e.get("seq").and_then(|s| s.as_i64()))
+                            .max()
+                            .unwrap_or(cursor_after_seq);
+                        let next_after = resp
+                            .get("nextAfterSeq")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(page_max_seq);
+                        has_more && next_after > cursor_after_seq
+                    });
             let standalone_state;
             let state = if legacy_query && page_index == 0 {
                 standalone_state = match self
@@ -9669,61 +10001,78 @@ impl WasmMlsClient {
             };
             if let Some(cs) = state {
                 pass.conversation_state = Some(cs.clone());
-                let mut all_del_verified = true;
-                let mut verified_del_watermark = deletions_after;
-                let mut page_after = deletions_after;
-                let mut page = cs;
-                let mut overflow;
-                for page_index in 0..=50 {
-                    let (entries, next) = deletion_inventory_page(page, page_after)?;
-                    for (seq, entry) in entries {
-                        match self
-                            .process_account_deletion_impl(
+                let verify_snapshot_deletions = async {
+                    let mut all_del_verified = true;
+                    let mut verified_del_watermark = deletions_after;
+                    let mut page_after = deletions_after;
+                    let mut page = cs;
+                    let mut overflow;
+                    for page_index in 0..=50 {
+                        let (entries, next) = deletion_inventory_page(page, page_after)?;
+                        for (seq, entry) in entries {
+                            match self
+                                .process_account_deletion_impl(
+                                    session_token,
+                                    cid,
+                                    &convo.sequencer_did,
+                                    entry,
+                                    seq,
+                                )
+                                .await
+                            {
+                                Ok(None) if all_del_verified => verified_del_watermark = seq,
+                                Ok(None) => {}
+                                Ok(Some(_)) => all_del_verified = false,
+                                Err(error) => {
+                                    tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
+                                    all_del_verified = false;
+                                }
+                            }
+                        }
+                        let Some(next_after) = next else { break };
+                        if page_index == 50 {
+                            break;
+                        }
+                        page_after = next_after;
+                        let next_str = next_after.to_string();
+                        overflow = match self
+                            .ds_signed_get(
                                 session_token,
-                                cid,
-                                &convo.sequencer_did,
-                                entry,
-                                seq,
+                                canonical_dev_id,
+                                "blue.catbird.chat.getConversationState",
+                                &[
+                                    ("actorDeviceId", canonical_dev_id),
+                                    ("conversationId", cid),
+                                    ("deletionsAfter", &next_str),
+                                ],
+                                signer,
                             )
                             .await
                         {
-                            Ok(None) if all_del_verified => verified_del_watermark = seq,
-                            Ok(None) => {}
-                            Ok(Some(_)) => all_del_verified = false,
+                            Ok(extra) => extra,
                             Err(error) => {
-                                tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
-                                all_del_verified = false;
+                                tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
+                                break;
                             }
-                        }
+                        };
+                        page = &overflow;
                     }
-                    let Some(next_after) = next else { break };
-                    if page_index == 50 {
-                        break;
-                    }
-                    page_after = next_after;
-                    let next_str = next_after.to_string();
-                    overflow = match self
-                        .ds_signed_get(
-                            session_token,
-                            canonical_dev_id,
-                            "blue.catbird.chat.getConversationState",
-                            &[
-                                ("actorDeviceId", canonical_dev_id),
-                                ("conversationId", cid),
-                                ("deletionsAfter", &next_str),
-                            ],
-                            signer,
-                        )
-                        .await
-                    {
-                        Ok(extra) => extra,
-                        Err(error) => {
-                            tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
-                            break;
-                        }
-                    };
-                    page = &overflow;
-                }
+                    Ok::<i64, MLSError>(verified_del_watermark)
+                };
+                let has_snapshot_deletions = cs
+                    .get("accountDeletions")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let verified_del_watermark = if page_has_more && has_snapshot_deletions {
+                    let (res, _) = futures_util::future::join(
+                        verify_snapshot_deletions,
+                        self.warm_service_auth_tokens(session_token, endpoint, 1),
+                    )
+                    .await;
+                    res?
+                } else {
+                    verify_snapshot_deletions.await?
+                };
                 if verified_del_watermark > deletions_after {
                     deletions_after = self.require_db_mls()?.write_tx(|tx| {
                         let durable = tx
@@ -9761,19 +10110,30 @@ impl WasmMlsClient {
                 })
                 .collect();
             deletions.sort_by_key(|(seq, _)| *seq);
-            for (seq, entry) in deletions {
-                if let Err(error) = self
-                    .process_account_deletion_impl(
-                        session_token,
-                        cid,
-                        &convo.sequencer_did,
-                        entry,
-                        seq,
-                    )
-                    .await
-                {
-                    tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+            let verify_standalone_deletions = async {
+                for (seq, entry) in &deletions {
+                    if let Err(error) = self
+                        .process_account_deletion_impl(
+                            session_token,
+                            cid,
+                            &convo.sequencer_did,
+                            entry,
+                            *seq,
+                        )
+                        .await
+                    {
+                        tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+                    }
                 }
+            };
+            if page_has_more && !deletions.is_empty() {
+                futures_util::future::join(
+                    verify_standalone_deletions,
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+            } else {
+                verify_standalone_deletions.await;
             }
             let page_max_seq = page_entries
                 .iter()
@@ -11943,6 +12303,75 @@ mod tests {
                     "Internal error: POST blue.catbird.chat.test returned HTTP {status}: refused"
                 )
             );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn received_plaintext_json_preserves_structured_reactions_and_keeps_json_text_as_text() {
+        let target_id = "00000000-0000-4000-8000-000000000001";
+        for action in ["add", "remove"] {
+            let (_display, frame_json) =
+                crate::wasm_client_mutations::canonical_reaction_frame(target_id, "🐦", action)
+                    .expect("canonical reaction frame");
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                frame_json.as_bytes(),
+            )
+            .expect("core parser wraps reaction");
+            assert!(
+                serde_json::from_str::<Value>(&wrapped)
+                    .unwrap()
+                    .get("text")
+                    .is_some(),
+                "pinned core wraps non-text JSON as text"
+            );
+
+            let preserved = received_plaintext_json(&frame_json, wrapped);
+            assert_eq!(preserved, frame_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "reaction");
+            assert!(parsed.get("text").is_none());
+            assert_eq!(parsed["reaction"]["messageId"], target_id);
+            assert_eq!(parsed["reaction"]["emoji"], "🐦");
+            assert_eq!(parsed["reaction"]["action"], action);
+        }
+
+        // Normal text that looks like JSON (sent via canonical_labyrinth_frame_for_text) stays text.
+        let reaction_looking = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#;
+        for raw_text in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            reaction_looking,
+        ] {
+            let (_display, text_frame) =
+                crate::wasm_client_mutations::canonical_labyrinth_frame_for_text(raw_text);
+            let (_body, parsed_json) =
+                catbird_mls::messaging::receive::parse_canonical_message_body(
+                    text_frame.as_bytes(),
+                )
+                .expect("text frame parses");
+            let preserved = received_plaintext_json(&text_frame, parsed_json.clone());
+            assert_eq!(preserved, parsed_json);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["messageType"], "text");
+            assert_eq!(parsed["text"], raw_text);
+            assert!(parsed.get("reaction").is_none());
+        }
+
+        // Unversioned or arbitrary raw JSON payloads remain wrapped as text.
+        for raw_unwrapped in [
+            r#"{"foo":"bar"}"#,
+            r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"🐦","action":"add"}}"#,
+            r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"   ","emoji":"🐦","action":"add"}}"#,
+        ] {
+            let (_body, wrapped) = catbird_mls::messaging::receive::parse_canonical_message_body(
+                raw_unwrapped.as_bytes(),
+            )
+            .expect("raw json wraps");
+            let preserved = received_plaintext_json(raw_unwrapped, wrapped.clone());
+            assert_eq!(preserved, wrapped);
+            let parsed: Value = serde_json::from_str(&preserved).unwrap();
+            assert_eq!(parsed["text"], raw_unwrapped);
+            assert!(parsed.get("messageType").is_none());
         }
     }
 }

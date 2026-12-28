@@ -1,7 +1,7 @@
 //! Browser WASM `#[wasm_bindgen]` wrapper around unified `catbird_mls::client` + `WasmAccountDb` (`Spec §6.3`, `G2`, `D3`, `D4`, `I6`, `I8`, `I15`, `I16`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
@@ -62,11 +62,178 @@ pub(crate) struct CachedEpochRoster {
     pub(crate) member_dids: Vec<String>,
 }
 
+pub(crate) const SERVICE_AUTH_TOKEN_MAX_AGE_MS: i64 = 40_000;
+pub(crate) const SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
+pub(crate) const MAX_TOTAL_POOLED_AUTH_TOKENS: usize = 24;
+
 #[derive(Clone)]
-pub(crate) struct WarmSendServiceAuth {
+pub(crate) struct PooledServiceAuthToken {
     pub(crate) scope_key: String,
     pub(crate) token: Zeroizing<String>,
     pub(crate) minted_at_ms: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceAuthTokenPool {
+    queued: HashMap<String, VecDeque<PooledServiceAuthToken>>,
+    in_flight: HashMap<String, usize>,
+    generation: u64,
+}
+
+impl ServiceAuthTokenPool {
+    pub(crate) fn evict_expired(&mut self, now: i64, max_age_ms: i64) {
+        self.queued.retain(|_, queue| {
+            queue.retain(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                (0..max_age_ms).contains(&age_ms)
+            });
+            !queue.is_empty()
+        });
+    }
+
+    pub(crate) fn pop_valid(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<Zeroizing<String>> {
+        self.evict_expired(now, max_age_ms);
+        let mut popped = None;
+        let remove_key = if let Some(queue) = self.queued.get_mut(nsid) {
+            while let Some(entry) = queue.pop_front() {
+                if entry.scope_key == scope_key {
+                    popped = Some(entry.token);
+                    break;
+                }
+            }
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.queued.remove(nsid);
+        }
+        popped
+    }
+
+    pub(crate) fn has_fresh(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).is_some_and(|queue| {
+            queue.iter().any(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                entry.scope_key == scope_key && (0..max_age_ms).contains(&age_ms)
+            })
+        })
+    }
+
+    pub(crate) fn in_flight_for(&self, nsid: &str) -> usize {
+        self.in_flight.get(nsid).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn reserve_warm_slots(
+        &mut self,
+        nsid: &str,
+        desired: usize,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> (usize, u64) {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        let nsid_target = desired.min(max_per_nsid);
+        let nsid_needed = nsid_target.saturating_sub(nsid_queued.saturating_add(nsid_in_flight));
+        if nsid_needed == 0 {
+            return (0, self.generation);
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        let global_headroom = MAX_TOTAL_POOLED_AUTH_TOKENS
+            .saturating_sub(total_queued.saturating_add(total_in_flight));
+        let reserved = nsid_needed.min(global_headroom);
+        if reserved > 0 {
+            *self.in_flight.entry(nsid.to_string()).or_insert(0) += reserved;
+        }
+        (reserved, self.generation)
+    }
+
+    pub(crate) fn reserve_one_refresh_slot(
+        &mut self,
+        nsid: &str,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> Option<u64> {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        if nsid_in_flight > 0 || nsid_queued.saturating_add(nsid_in_flight) >= max_per_nsid {
+            return None;
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        if total_queued.saturating_add(total_in_flight) >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return None;
+        }
+        *self.in_flight.entry(nsid.to_string()).or_insert(0) += 1;
+        Some(self.generation)
+    }
+
+    pub(crate) fn release_in_flight(&mut self, nsid: &str, generation: u64, count: usize) {
+        if self.generation != generation || count == 0 {
+            return;
+        }
+        if let Some(slot) = self.in_flight.get_mut(nsid) {
+            *slot = slot.saturating_sub(count);
+            if *slot == 0 {
+                self.in_flight.remove(nsid);
+            }
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        nsid: &str,
+        entry: PooledServiceAuthToken,
+        generation: u64,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let age_ms = now.saturating_sub(entry.minted_at_ms);
+        if !(0..SERVICE_AUTH_TOKEN_MAX_AGE_MS).contains(&age_ms) {
+            return false;
+        }
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        if nsid_queued >= max_per_nsid || total_queued >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return false;
+        }
+        self.queued
+            .entry(nsid.to_string())
+            .or_default()
+            .push_back(entry);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.queued.clear();
+        self.in_flight.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn queued_count(&mut self, nsid: &str, now: i64) -> usize {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).map_or(0, VecDeque::len)
+    }
 }
 
 #[derive(Clone)]
@@ -82,6 +249,12 @@ pub(crate) type SpaceCredentialCacheKey = (String, String, bool);
 pub(crate) struct CachedPdsDeviceKeys {
     pub(crate) pairs: Vec<(String, Vec<u8>)>,
     pub(crate) verified_at_ms: i64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CachedGroupPartridgeFloors {
+    pub(crate) by_root_did:
+        HashMap<String, Result<catbird_mls::client::PartridgeEpochFloorExt, String>>,
 }
 
 /// Only rooms currently being read or awaited need a lock. HTTP views of this client share it.
@@ -214,13 +387,16 @@ pub struct WasmMlsClient {
     /// it. Taken after `archive_flush` only with `try_lock`: its holders may flush.
     pub(crate) recovery_changes: Rc<futures_util::lock::Mutex<()>>,
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
+    pub(crate) peer_floor_cache: Rc<RefCell<HashMap<(Vec<u8>, i64), CachedGroupPartridgeFloors>>>,
+    pub(crate) peer_floor_group_loads: Rc<std::cell::Cell<u64>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
-    pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
-    pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) service_auth_pool: Rc<RefCell<ServiceAuthTokenPool>>,
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
+    pub(crate) platform_change_observer: Rc<RefCell<Option<js_sys::Function>>>,
+    pub(crate) reported_unrecognized_own_devices: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
 }
@@ -314,15 +490,17 @@ impl WasmMlsClient {
     fn clear_in_memory_session_state(&self) {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
-        self.warming_send_auth.set(false);
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
+        *self.platform_change_observer.borrow_mut() = None;
+        self.reported_unrecognized_own_devices.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
+        self.peer_floor_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
     }
 
@@ -368,7 +546,7 @@ impl WasmMlsClient {
         let cleaned = token.map(Zeroizing::new).filter(|s| !s.trim().is_empty());
         let changed = self.auth_token.borrow().as_deref() != cleaned.as_deref();
         if changed || cleaned.is_none() {
-            *self.warm_send_auth.borrow_mut() = None;
+            self.service_auth_pool.borrow_mut().clear();
             self.space_credential_cache.borrow_mut().clear();
         }
         if cleaned.is_none() {
@@ -386,7 +564,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setPetrelAuth)]
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
@@ -409,7 +587,7 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(
             &self.home_ds_endpoint,
@@ -425,7 +603,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = clearPetrelAuth)]
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
@@ -991,6 +1169,28 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendReaction)]
+    pub async fn send_reaction(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        emoji: String,
+        action: String,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_reaction_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                &emoji,
+                &action,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
     #[wasm_bindgen(js_name = sendTyping)]
     pub async fn send_typing(
         &self,
@@ -1200,7 +1400,7 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = flushLabyrinthQueue)]
     pub async fn flush_labyrinth_queue(&self) -> Result<u32, JsValue> {
-        self.flush_labyrinth_queue_impl()
+        self.flush_labyrinth_queue_impl(None)
             .await
             .map_err(mls_to_js_err)
     }
@@ -1413,6 +1613,25 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = restoreConversationFromOwnerMailbox)]
+    pub async fn restore_conversation_from_owner_mailbox(
+        &self,
+        conversation_id: String,
+    ) -> Result<u32, JsValue> {
+        self.restore_conversation_from_owner_mailbox_impl(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = restoreArchivedConversations)]
+    pub async fn restore_archived_conversations(&self) -> Result<JsValue, JsValue> {
+        let summary = self
+            .restore_archived_conversations_impl()
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&summary)
+    }
+
     #[wasm_bindgen(js_name = getReadState)]
     pub async fn get_read_state(&self, conversation_id: String) -> Result<JsValue, JsValue> {
         let out = self
@@ -1569,6 +1788,54 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    /// Register or clear the JS observer callback receiving desktop-compatible
+    /// `PlatformChangeEvent` JSON payloads (`P0 S4`).
+    #[wasm_bindgen(js_name = setPlatformChangeObserver)]
+    pub fn set_platform_change_observer(&self, callback: Option<js_sys::Function>) {
+        *self.platform_change_observer.borrow_mut() = callback;
+    }
+
+    /// Persist or clear the read-only firehose witness base URL in OPFS `account_meta` (`P0 S4`).
+    #[wasm_bindgen(js_name = setWitnessEndpoint)]
+    pub fn set_witness_endpoint(&self, endpoint: Option<String>) -> Result<(), JsValue> {
+        let db = self.require_db()?;
+        let cleaned = endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(catbird_mls::client::witness::validate_witness_endpoint)
+            .transpose()
+            .map_err(mls_to_js_err)?;
+        let ts = now_ms();
+        db.write_tx(|tx| match cleaned.as_deref() {
+            Some(url) => tx.put_account_meta(
+                catbird_mls::client::witness::WITNESS_ENDPOINT_META_KEY,
+                url,
+                ts,
+            ),
+            None => tx.delete_account_meta(catbird_mls::client::witness::WITNESS_ENDPOINT_META_KEY),
+        })
+        .map_err(mls_to_js_err)
+    }
+
+    /// Cross-check verified PDS `authorized_device_keys:{did}` from OPFS SQLite against the
+    /// configured firehose witness snapshot (`P0 S4` / `Y-6`).
+    ///
+    /// Fails safely with `witness_available: false` whenever the witness endpoint is unset,
+    /// invalid, unreachable, returns a non-OK HTTP status, or returns malformed JSON.
+    #[wasm_bindgen(js_name = crossCheckWitness)]
+    pub async fn cross_check_witness(
+        &self,
+        target_did: Option<String>,
+        endpoint_override: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let report = self
+            .cross_check_witness_impl(target_did.as_deref(), endpoint_override.as_deref())
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&report)
+    }
+
     #[wasm_bindgen(js_name = revokeLabyrinthDevice)]
     pub async fn revoke_labyrinth_device(
         &self,
@@ -1600,6 +1867,33 @@ impl WasmMlsClient {
         self.epoch_roster_cache
             .borrow_mut()
             .retain(|(gid, _), _| gid.as_slice() != group_id);
+        self.peer_floor_cache
+            .borrow_mut()
+            .retain(|(gid, _), _| gid.as_slice() != group_id);
+    }
+
+    #[doc(hidden)]
+    pub fn peer_floor_group_load_count(&self) -> u64 {
+        self.peer_floor_group_loads.get()
+    }
+
+    #[doc(hidden)]
+    pub async fn flush_labyrinth_queue_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<u32, JsValue> {
+        self.flush_labyrinth_queue_impl(Some(conversation_id))
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[doc(hidden)]
+    pub fn test_backend(&self) -> Rc<SqliteConn> {
+        self.db
+            .as_ref()
+            .expect("WasmMlsClient handle is open")
+            .backend()
+            .clone()
     }
 
     pub(crate) fn cached_epoch_roster(
@@ -1663,6 +1957,22 @@ impl WasmMlsClient {
     }
 
     #[doc(hidden)]
+    pub async fn warm_service_auth_for_nsid_test(&self, nsid: &str, desired: usize) -> usize {
+        let Some((session_token, _)) = self.live_session() else {
+            return 0;
+        };
+        self.warm_service_auth_tokens(&session_token, nsid, desired)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn pooled_service_auth_count_test(&self, nsid: &str) -> usize {
+        self.service_auth_pool
+            .borrow_mut()
+            .queued_count(nsid, now_ms())
+    }
+
+    #[doc(hidden)]
     pub fn open_with_db_path(
         account_did: String,
         device_id: String,
@@ -1722,14 +2032,180 @@ impl WasmMlsClient {
             archive_flush: Rc::default(),
             recovery_changes: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset,
             pending_erasure_db_path: None,
         })
+    }
+
+    /// Emit a desktop-compatible `PlatformChangeEvent` JSON value to the registered JS observer.
+    ///
+    /// Clones the callback handle before invoking so no `RefCell` borrow is ever held across JS
+    /// execution, and swallows JS callback errors so observer failures never abort MLS sync.
+    pub(crate) fn notify_platform_change(
+        &self,
+        event: catbird_mls::client::traits::PlatformChangeEvent,
+    ) {
+        let callback = self.platform_change_observer.borrow().clone();
+        let Some(callback) = callback else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string(&event) else {
+            return;
+        };
+        let Ok(js_payload) = js_sys::JSON::parse(&json) else {
+            return;
+        };
+        if let Err(err) = callback.call1(&JsValue::NULL, &js_payload) {
+            tracing::warn!(?err, "platform change observer callback threw in JS");
+        }
+    }
+
+    /// Report an unrecognized own device once per handle session, matching desktop
+    /// `CatbirdMlsClient::notify_unrecognized_own_device`.
+    pub(crate) fn notify_unrecognized_own_device(&self, device_id: &str, status: &str) {
+        let first_report = self
+            .reported_unrecognized_own_devices
+            .borrow_mut()
+            .insert(device_id.to_owned());
+        if first_report {
+            self.notify_platform_change(
+                catbird_mls::client::traits::PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                    device_id: device_id.to_owned(),
+                    status: status.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub(crate) async fn cross_check_witness_impl(
+        &self,
+        target_did: Option<&str>,
+        endpoint_override: Option<&str>,
+    ) -> Result<catbird_mls::client::witness::WitnessCrossCheckReport, MLSError> {
+        use catbird_mls::client::witness::{
+            build_witness_actor_url, cross_check_devices_against_witness, witness_anomaly_meta_key,
+            WitnessActorSnapshot, WitnessCrossCheckReport, MAX_WITNESS_RESPONSE_BYTES,
+            WITNESS_ENDPOINT_META_KEY,
+        };
+
+        let normalized_target = match target_did.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(did) => normalize_account_did(did)?,
+            None => self.account_did.clone(),
+        };
+
+        let db = self.require_db_mls()?;
+        let endpoint = match endpoint_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => Some(url.to_owned()),
+            None => db
+                .backend()
+                .get_account_meta(WITNESS_ENDPOINT_META_KEY)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        };
+        let Some(endpoint) = endpoint else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+        let Ok(url) = build_witness_actor_url(&endpoint, &normalized_target) else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+
+        let mut pds_devices = db
+            .backend()
+            .get_account_meta(&format!("authorized_device_keys:{normalized_target}"))?
+            .map(|raw| crate::security_policy::parse_authorized_device_keys_json(&raw))
+            .unwrap_or_default();
+        if pds_devices.is_empty() {
+            let cached_pairs = self
+                .pds_device_key_cache
+                .borrow()
+                .get(&normalized_target)
+                .map(|entry| entry.pairs.clone());
+            if let Some(pairs) = cached_pairs {
+                for (dev_id, pk) in pairs {
+                    if pk.len() == 32 {
+                        pds_devices.insert(dev_id, pk);
+                    }
+                }
+            }
+        }
+
+        let out = match crate::wasm_client_sync::send_bounded_http(
+            self.http.get(&url).header("Accept", "application/json"),
+            MAX_WITNESS_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => return Ok(WitnessCrossCheckReport::default()),
+        };
+        if !(200..300).contains(&out.status) {
+            return Ok(WitnessCrossCheckReport::default());
+        }
+        let Ok(snapshot) = serde_json::from_slice::<WitnessActorSnapshot>(&out.body) else {
+            return Ok(WitnessCrossCheckReport::default());
+        };
+
+        let report =
+            cross_check_devices_against_witness(&normalized_target, &pds_devices, &snapshot);
+
+        if let Some(witness_floor) =
+            catbird_mls::client::partridge_leaf_ext::max_witness_epoch_floor(&snapshot)
+        {
+            let floor_key =
+                catbird_mls::client::partridge_leaf_ext::partridge_witness_epoch_floor_key(
+                    &normalized_target,
+                );
+            let ts = now_ms();
+            let _ = db.write_tx(|tx| {
+                let current = tx
+                    .get_account_meta(&floor_key)?
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if witness_floor > current {
+                    tx.put_account_meta(&floor_key, &witness_floor.to_string(), ts)?;
+                }
+                Ok(())
+            });
+        }
+
+        if report.anomalies_detected {
+            if let Ok(summary_json) = serde_json::to_string(&report) {
+                let ts = now_ms();
+                let _ = db.write_tx(|tx| {
+                    tx.put_account_meta(
+                        &witness_anomaly_meta_key(&normalized_target),
+                        &summary_json,
+                        ts,
+                    )
+                });
+            }
+            if normalized_target == self.account_did {
+                for dev in &report.missing_from_pds_devices {
+                    self.notify_unrecognized_own_device(dev, "witness_only");
+                }
+                for dev in &report.divergent_device_keys {
+                    self.notify_unrecognized_own_device(dev, "witness_divergent");
+                }
+            } else {
+                self.notify_platform_change(
+                    catbird_mls::client::traits::PlatformChangeEvent::PeerIdentityKeyChanged {
+                        peer_did: normalized_target,
+                    },
+                );
+            }
+        }
+
+        Ok(report)
     }
 
     #[doc(hidden)]
@@ -2610,7 +3086,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        CachedSpaceCredential, DidVerifyLocks, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient,
+        CachedSpaceCredential, DidVerifyLocks, PooledServiceAuthToken, RoomSyncLocks,
+        ServiceAuthTokenPool, WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
     };
     use crate::wasm_auth::WasmAuthClient;
     use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
@@ -2685,11 +3162,16 @@ mod tests {
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(
+                std::collections::BTreeSet::new(),
+            )),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
         };
@@ -2702,12 +3184,26 @@ mod tests {
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
 
-        // Populate warm_send_auth and space_credential_cache as would happen during active chat.
-        *client.warm_send_auth.borrow_mut() = Some(WarmSendServiceAuth {
-            scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
-            token: Zeroizing::new("stale-service-jwt".to_string()),
-            minted_at_ms: 1_700_000_000_000,
-        });
+        // Populate service_auth_pool (queued + in-flight) and space_credential_cache as would
+        // happen during active chat.
+        let (reserved, gen_before) = client.service_auth_pool.borrow_mut().reserve_warm_slots(
+            "blue.catbird.chat.sendMessage",
+            1,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        );
+        assert_eq!(reserved, 1);
+        assert!(client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("stale-service-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         client.space_credential_cache.borrow_mut().insert(
             (
                 "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
@@ -2723,9 +3219,36 @@ mod tests {
         );
 
         // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
-        // still clear cached service auth and space credentials.
+        // still invalidate the service auth pool generation and clear space credentials.
         client.bind_petrel_auth(&auth);
-        assert!(client.warm_send_auth.borrow().is_none());
+        assert!(client
+            .service_auth_pool
+            .borrow_mut()
+            .pop_valid(
+                "blue.catbird.chat.sendMessage",
+                "did:web:chat.catbird.blue#atproto_mls",
+                1_700_000_000_000,
+                SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+            )
+            .is_none());
+        assert_eq!(
+            client
+                .service_auth_pool
+                .borrow()
+                .in_flight_for("blue.catbird.chat.sendMessage"),
+            0
+        );
+        assert!(!client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("late-in-flight-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         assert!(client.space_credential_cache.borrow().is_empty());
         assert!(client
             .petrel_auth

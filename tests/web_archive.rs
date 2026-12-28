@@ -22,7 +22,7 @@ use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
 };
 use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
-use catbird_mls::storage::LabyrinthQueueRow;
+use catbird_mls::storage::{GroupMetadataRow, LabyrinthQueueRow};
 use catbird_mls_web::{SqliteConn, WasmMlsClient};
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::{Batch, EpochPublicDef, MailboxKeysRecord, MekDistribution};
@@ -42,7 +42,7 @@ let originalFetch;
 let fx;
 export function installArchiveFixture() {
   originalFetch = globalThis.fetch;
-  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}};
+  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
   globalThis.fetch = async (request) => {
     const reply = (body, status = 200) => {
       const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
@@ -120,6 +120,17 @@ export function installArchiveFixture() {
         if (!ownPds) return denied();
         const input = JSON.parse(text);
         fx.writes.push(input);
+        const isBatchWrite = input.writes.every((w) => w.collection === 'blue.catbird.partridge.batch');
+        if (isBatchWrite && input.writes.length > 1 && fx.alreadyExistsOnBatch) {
+          fx.alreadyExistsOnBatch = false;
+          return reply({error: 'RecordAlreadyExists', message: 'batch conflict'}, 409);
+        }
+        if (isBatchWrite && input.writes.length === 1 && fx.alreadyExistsOnSingleIndex >= 0) {
+          const idx = fx.singleBatchAttempt++;
+          if (idx === fx.alreadyExistsOnSingleIndex) {
+            return reply({error: 'RecordAlreadyExists', message: 'record already exists'}, 409);
+          }
+        }
         return reply({results: input.writes.map((w) => ({$type: 'com.atproto.space.applyWrites#createResult',
           uri: `${input.space}/${input.repo}/${w.collection}/${w.rkey}`, cid: 'bafywrite'}))});
       }
@@ -143,6 +154,11 @@ export function publishMailboxKeys(did, record, cid, ownPds) {
 export function publishEpochHead(did, epoch) { fx.heads[did] = JSON.parse(epoch); }
 export function lastKey() { return fx.lastKey; }
 export function spaceWrites() { return JSON.stringify(fx.writes); }
+export function failBatchApplyWritesAlreadyExists(singleIndex) {
+  fx.alreadyExistsOnBatch = true;
+  fx.alreadyExistsOnSingleIndex = singleIndex;
+  fx.singleBatchAttempt = 0;
+}
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
 export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
@@ -156,6 +172,7 @@ extern "C" {
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
     fn publishEpochHead(did: &str, epoch: &str);
     fn spaceWrites() -> String;
+    fn failBatchApplyWritesAlreadyExists(single_index: i32);
     fn callCount(nsid: &str) -> u32;
     fn restoreFetch();
 }
@@ -812,4 +829,266 @@ async fn flush_holds_old_mailbox_epoch_before_distributing_a_key() {
     drop(client);
     assert_eq!(queued_rows(&alice), 1);
     assert!(space_writes().is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn flush_fails_closed_on_malformed_and_non_object_frame_json() {
+    let _fetch = install();
+    let (alice, bob) = (did("archivemalframealice"), did("archivemalframebob"));
+    let (alice_signer, _) = enroll(&alice, &bob).await;
+
+    for (cid, mid, bad_frame) in [
+        (
+            "00000000-0000-4000-8000-0000000c0201",
+            "00000000-0000-4000-8000-0000000d0201",
+            "{not-valid-json",
+        ),
+        (
+            "00000000-0000-4000-8000-0000000c0202",
+            "00000000-0000-4000-8000-0000000d0202",
+            "[1, 2, 3]",
+        ),
+    ] {
+        queue_own_send_with_frame(
+            &alice,
+            &bob,
+            &alice_signer,
+            cid,
+            mid,
+            1,
+            TEXT,
+            bad_frame.to_string(),
+        );
+    }
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    drop(client);
+
+    assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
+    // Both malformed and non-object frames must tighten policy (recording enabled=false).
+    for cid in [
+        "00000000-0000-4000-8000-0000000c0201",
+        "00000000-0000-4000-8000-0000000c0202",
+    ] {
+        let raw = account_db(&alice)
+            .backend()
+            .get_account_meta(&format!("archive.policy.flips:{cid}"))
+            .unwrap()
+            .expect("malformed/non-object frame must record tightening flip");
+        let flips: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(flips, vec![json!({"seq": 1, "enabled": false})]);
+    }
+}
+
+#[wasm_bindgen_test]
+async fn flush_resolves_seq_zero_from_flips_and_empty_flips_from_group_metadata() {
+    let _fetch = install();
+    let (alice, bob) = (did("archivepolicyalice"), did("archivepolicybob"));
+    let (alice_signer, _) = enroll(&alice, &bob).await;
+
+    // Case 1: seq == 0 with non-empty flips log uses the latest flip without re-querying.
+    let cid_seq_zero = "00000000-0000-4000-8000-0000000c0211";
+    let mid_seq_zero = "00000000-0000-4000-8000-0000000d0211";
+    let mut seq_zero_payload =
+        queue_own_send(&alice, &bob, &alice_signer, cid_seq_zero, mid_seq_zero);
+    seq_zero_payload.seq = 0;
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.dequeue_labyrinth_item(mid_seq_zero)?;
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: mid_seq_zero.into(),
+                conversation_id: cid_seq_zero.into(),
+                group_id_hex: seq_zero_payload.group_id_hex.clone(),
+                seq: 0,
+                payload_bytes: serde_json::to_vec(&seq_zero_payload).unwrap(),
+                created_at_ms: seq_zero_payload.created_at_ms,
+            })?;
+            tx.put_account_meta(
+                &format!("archive.policy.flips:{cid_seq_zero}"),
+                r#"[{"seq":1,"enabled":true},{"seq":2,"enabled":false}]"#,
+                js_sys::Date::now() as i64,
+            )
+        })
+        .unwrap();
+
+    // Case 2: empty flips log falls back directly to group_metadata (`historyBackup: false`).
+    let cid_meta = "00000000-0000-4000-8000-0000000c0212";
+    let mid_meta = "00000000-0000-4000-8000-0000000d0212";
+    queue_own_send(&alice, &bob, &alice_signer, cid_meta, mid_meta);
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.upsert_group_metadata(&GroupMetadataRow {
+                conversation_id: cid_meta.into(),
+                metadata_version: 1,
+                epoch: 1,
+                title: None,
+                description: None,
+                avatar_setter_did: None,
+                avatar_blob_cid: None,
+                avatar_sym_key: None,
+                avatar_sha256: None,
+                avatar_mime_type: None,
+                metadata_json: json!({
+                    "v": 1,
+                    "historyBackup": false
+                })
+                .to_string(),
+                updated_at_ms: js_sys::Date::now() as i64,
+            })
+        })
+        .unwrap();
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    drop(client);
+
+    assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn flush_batches_multiple_items_into_one_apply_writes_request() {
+    let _fetch = install();
+    let (alice, bob) = (did("archivebatchalice"), did("archivebatchbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0221";
+    let mid1 = "00000000-0000-4000-8000-0000000d0221";
+    let mid2 = "00000000-0000-4000-8000-0000000d0222";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    let _ = publish_epoch(&alice, &alice_signer, 1, true, true);
+    let (bob_epoch, bob_keys) = publish_epoch(&bob, &bob_signer, 2, false, true);
+    publish_did_document(&alice);
+    publish_did_document(&bob);
+
+    let frame1 = r#"{"text":"first batched message"}"#;
+    let frame2 = r#"{"text":"second batched message"}"#;
+    let q1 = queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid1,
+        1,
+        frame1,
+        frame1.to_string(),
+    );
+    let q2 = queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid2,
+        2,
+        frame2,
+        frame2.to_string(),
+    );
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 2);
+    drop(client);
+
+    let writes = space_writes();
+    let space = format!("at:space/{SEQUENCER}/blue.catbird.partridge.conversation/{cid}-0");
+    assert_eq!(
+        writes.len(),
+        2,
+        "expected 1 MEK applyWrites + 1 batched batch applyWrites, got {}",
+        writes.len()
+    );
+    assert_eq!(writes[0]["writes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        writes[0]["writes"][0]["collection"].as_str(),
+        Some("blue.catbird.partridge.mek")
+    );
+    let batch_writes = writes[1]["writes"].as_array().unwrap();
+    assert_eq!(batch_writes.len(), 2);
+    assert_eq!(writes[1]["space"].as_str(), Some(space.as_str()));
+    assert_eq!(writes[1]["repo"].as_str(), Some(alice.as_str()));
+
+    let wire: MekDistribution =
+        serde_json::from_value(writes[0]["writes"][0]["value"].clone()).unwrap();
+    let (record, _) = wire.to_record().unwrap();
+    let mek = labyrinth::mek::open(&record, &bob, &bob_epoch, &bob_keys, None).unwrap();
+
+    for (write_item, expected) in batch_writes.iter().zip([q1, q2]) {
+        assert_eq!(
+            write_item["collection"].as_str(),
+            Some("blue.catbird.partridge.batch")
+        );
+        let batch: Batch = serde_json::from_value(write_item["value"].clone()).unwrap();
+        let sealed = batch.to_messages().unwrap();
+        assert_eq!(sealed.len(), 1);
+        let (nonce, frame, _) = labyrinth::message::open_sender_committed_with_binding(
+            &sealed[0],
+            cid,
+            &mek,
+            Some(&space),
+        )
+        .unwrap();
+        assert_eq!(STANDARD.encode(nonce), expected.frame_nonce_b64.unwrap());
+        assert_eq!(frame, expected.labyrinth_frame_json.into_bytes());
+    }
+    assert_eq!(queued_rows(&alice), 0);
+}
+
+#[wasm_bindgen_test]
+async fn flush_record_already_exists_parses_rkey_and_runs_readback_verification() {
+    let _fetch = install();
+    let (alice, bob) = (did("archiveexistsalice"), did("archiveexistsbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0231";
+    let mid1 = "00000000-0000-4000-8000-0000000d0231";
+    let mid2 = "00000000-0000-4000-8000-0000000d0232";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    let _ = publish_epoch(&alice, &alice_signer, 1, true, true);
+    let _ = publish_epoch(&bob, &bob_signer, 2, false, true);
+    publish_did_document(&alice);
+    publish_did_document(&bob);
+
+    queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid1,
+        1,
+        TEXT,
+        TEXT.to_string(),
+    );
+    queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid2,
+        2,
+        TEXT,
+        TEXT.to_string(),
+    );
+
+    // Fail the combined 2-item batch with 409 RecordAlreadyExists so archive_group falls back
+    // to single-item writes; let item 0 succeed and return 409 RecordAlreadyExists on item 1.
+    failBatchApplyWritesAlreadyExists(1);
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    let err = client
+        .flush_labyrinth_queue()
+        .await
+        .expect_err("RecordAlreadyExists read-back must run and fail closed without Space read");
+    drop(client);
+
+    let writes = space_writes();
+    // 0: MEK, 1: combined 2-item batch (409), 2: single item 0 (200), 3: single item 1 (409)
+    assert_eq!(writes.len(), 4);
+    let expected_rkey = writes[3]["writes"][0]["rkey"]
+        .as_str()
+        .expect("single write should carry rkey");
+    let err_msg = err.as_string().unwrap_or_default();
+    assert!(
+        err_msg.contains("RecordAlreadyExists read-back getRecord(")
+            && err_msg.contains(expected_rkey),
+        "expected verify_existing_space_batch_record error with parsed rkey `{expected_rkey}`, got: {err_msg}"
+    );
+    // Item 0 was flushed and dequeued; item 1 remains queued until read-back verification succeeds.
+    assert_eq!(queued_rows(&alice), 1);
 }

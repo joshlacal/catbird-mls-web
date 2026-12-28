@@ -38,6 +38,7 @@ use crate::wasm_client_sync::{
     apply_verified_invite_admission, store_invite_links, stored_invite_links,
     stored_local_coordinates, stored_roster, verify_own_entry_answer, SignedChatSubmission,
 };
+use crate::wasm_util::{random_array, to_js_val};
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
 const PENDING_INVITE_SECRET_UPLOADS: &str = "pending_invite_secret_uploads";
@@ -165,17 +166,6 @@ fn store_invite_response_cursor(
     conversation.updated_at_ms = ts;
     tx.upsert_conversation(&conversation)?;
     Ok(gap)
-}
-
-fn to_js_val<T: serde::Serialize>(val: &T) -> Result<JsValue, JsValue> {
-    serde_wasm_bindgen::to_value(val).map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-fn random_array<const N: usize>() -> Result<[u8; N], MLSError> {
-    let mut out = [0u8; N];
-    getrandom::getrandom(&mut out)
-        .map_err(|e| MLSError::Cryptography(format!("getrandom failed: {e}")))?;
-    Ok(out)
 }
 
 fn parse_url_or_fragment(raw: &str) -> Result<InviteLinkUrlPayload, MLSError> {

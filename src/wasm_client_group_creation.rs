@@ -311,9 +311,7 @@ impl WasmMlsClient {
         )
         .map_err(|e| MLSError::Cryptography(format!("derive staged metadata key: {e}")))?;
 
-        let mut nonce = [0u8; 12];
-        getrandom::getrandom(&mut nonce)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let nonce: [u8; 12] = crate::wasm_util::random_array()?;
         let fresh_operation_id = uuid::Uuid::new_v4().to_string();
         let fresh_metadata = chat_wire::build_encrypted_metadata_snapshot_json_with_nonce(
             &metadata_key,

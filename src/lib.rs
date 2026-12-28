@@ -16,6 +16,7 @@
 // (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
+pub(crate) mod interaction_wire;
 pub mod protocol;
 pub mod security_policy;
 

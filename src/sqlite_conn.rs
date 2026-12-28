@@ -103,6 +103,8 @@ thread_local! {
     static OPEN_DATABASES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static OPFS_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OPFS_OWNER_RELEASE: std::cell::RefCell<Option<js_sys::Function>> = const { std::cell::RefCell::new(None) };
+    static OPFS_OWNER_DONE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
+    static OPFS_PENDING_RELEASE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
     static OPFS_POOL_PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> = std::cell::RefCell::new(None);
     static OPFS_POOL_PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OPFS_INIT_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -139,8 +141,25 @@ pub(crate) fn archive_frame_position(
 fn release_opfs_owner_lock() {
     OPFS_OWNER.with(|owner| owner.set(false));
     let release = OPFS_OWNER_RELEASE.with(|cell| cell.borrow_mut().take());
+    let done = OPFS_OWNER_DONE.with(|cell| cell.borrow_mut().take());
     if let Some(resolve) = release {
         let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+    }
+    if let Some(promise) = done {
+        OPFS_PENDING_RELEASE.with(|cell| {
+            *cell.borrow_mut() = Some(promise);
+        });
+    }
+}
+
+/// Await completion of any asynchronous Web Lock release triggered in this
+/// Worker. Per the Web Locks API, resolving the callback's hold promise releases
+/// the lock asynchronously when the outer `navigator.locks.request()` promise
+/// settles; awaiting it avoids spurious `ifAvailable: true` contention on immediate retry.
+async fn await_pending_opfs_release() {
+    let pending = OPFS_PENDING_RELEASE.with(|cell| cell.borrow_mut().take());
+    if let Some(promise) = pending {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
 }
 
@@ -165,6 +184,10 @@ fn pause_opfs_pool_if_installed() {
 /// hand-off can release the lock cleanly before Worker termination.
 async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+    if OPFS_OWNER.with(std::cell::Cell::get) {
+        return Ok(false);
+    }
+    await_pending_opfs_release().await;
     if OPFS_OWNER.with(std::cell::Cell::get) {
         return Ok(false);
     }
@@ -219,6 +242,7 @@ async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
     let req_result = request
         .call3(&locks, &OPFS_OWNER_LOCK_NAME.into(), &options, &callback)
         .map_err(|_| unavailable("request rejected"))?;
+    let req_promise: Option<js_sys::Promise> = req_result.clone().dyn_into().ok();
     if let Ok(catch_fn) = js_sys::Reflect::get(&req_result, &"catch".into())
         .and_then(|value| value.dyn_into::<js_sys::Function>())
     {
@@ -233,6 +257,19 @@ async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
             message: "Protected OPFS storage lock is held by another Worker".into(),
         });
     }
+    let still_held = OPFS_OWNER_RELEASE.with(|cell| cell.borrow().is_some());
+    if !still_held {
+        if let Some(promise) = req_promise {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        }
+        return Err(WasmSqliteError::Sqlite {
+            code: SQLITE_BUSY,
+            message: "Protected OPFS storage lock was released during acquisition".into(),
+        });
+    }
+    OPFS_OWNER_DONE.with(|cell| {
+        *cell.borrow_mut() = req_promise;
+    });
     OPFS_OWNER.with(|owner| owner.set(true));
     Ok(true)
 }
@@ -893,6 +930,7 @@ impl SqliteConn {
             if acquired_now || OPEN_DATABASES.with(|paths| paths.borrow().is_empty()) {
                 pause_opfs_pool_if_installed();
                 release_opfs_owner_lock();
+                await_pending_opfs_release().await;
             }
             return Err(err);
         }
@@ -913,6 +951,14 @@ impl SqliteConn {
         }
         pause_opfs_pool_if_installed();
         release_opfs_owner_lock();
+        Ok(())
+    }
+
+    /// Async variant of [`Self::release_opfs_owner`] that also awaits settlement
+    /// of the browser Web Locks API request promise before returning.
+    pub async fn release_opfs_owner_async() -> Result<(), WasmSqliteError> {
+        Self::release_opfs_owner()?;
+        await_pending_opfs_release().await;
         Ok(())
     }
 

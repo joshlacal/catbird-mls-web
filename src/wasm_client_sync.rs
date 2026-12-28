@@ -3832,7 +3832,7 @@ impl WasmMlsClient {
             }
             return Ok(());
         }
-        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+        if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
@@ -3912,12 +3912,6 @@ impl WasmMlsClient {
             .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
         drop(guard);
-        let mut failures = Vec::new();
-        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
-            .await?;
-        if !failures.is_empty() {
-            return Err(MLSError::SyncIncomplete { applied, failures });
-        }
         Ok(applied)
     }
 

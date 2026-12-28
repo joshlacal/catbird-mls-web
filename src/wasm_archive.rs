@@ -3505,16 +3505,24 @@ impl WasmMlsClient {
         let local_has_self = {
             let db = self.require_db_mls()?;
             match db.backend().get_conversation(conversation_id)? {
-                Some(convo) => match self.cached_epoch_roster(&convo.group_id, convo.epoch) {
-                    Ok(roster) => Some(
-                        roster
-                            .member_dids
-                            .iter()
-                            .any(|did| did == &self.account_did),
-                    ),
-                    Err(MLSError::GroupNotFound { .. }) => None,
-                    Err(_) => None,
-                },
+                Some(convo) => {
+                    let provider = db.openmls_provider()?;
+                    match MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        Some(_) => match self.cached_epoch_roster(&convo.group_id, convo.epoch) {
+                            Ok(roster) => Some(
+                                roster
+                                    .member_dids
+                                    .iter()
+                                    .any(|did| did == &self.account_did),
+                            ),
+                            Err(MLSError::GroupNotFound { .. }) => None,
+                            Err(err) => return Err(err),
+                        },
+                        None => None,
+                    }
+                }
                 None => None,
             }
         };
@@ -3746,7 +3754,7 @@ impl WasmMlsClient {
                 .collect();
             (local_ids, meta_keys)
         };
-        let read_state_ids: Vec<String> = match self.list_read_states_impl().await {
+        let read_state_ids: Vec<String> = match self.list_read_states_if_enrolled_impl().await {
             Ok(states) => states.into_iter().map(|s| s.conversation_id).collect(),
             Err(err) => {
                 summary.errors.push(format!("list_read_states: {err}"));
@@ -3781,7 +3789,60 @@ impl WasmMlsClient {
         Ok(summary)
     }
 
+    /// Lists `OwnerMailbox` read states only when the archive is already enrolled (`open()`),
+    /// avoiding unintended `enable()` / directory-epoch publication on unapproved devices.
+    async fn list_read_states_if_enrolled_impl(
+        &self,
+    ) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
+        let Some(mut session) = self
+            .wasm_archive_deps()?
+            .open()
+            .await
+            .map_err(wasm_archive_error)?
+        else {
+            return Ok(Vec::new());
+        };
+        let list = session
+            .list_read_states()
+            .await
+            .map_err(wasm_archive_error)?;
+        let records: Vec<MailboxReadStateRecord> = list
+            .into_iter()
+            .map(|s| MailboxReadStateRecord {
+                conversation_id: s.conversation_id,
+                read_through_seq: s.read_through_seq,
+                updated_at: s.updated_at,
+            })
+            .collect();
+        {
+            let mut cache = self.last_read_states.borrow_mut();
+            for rec in &records {
+                cache.insert(rec.conversation_id.clone(), rec.clone());
+            }
+        }
+        Ok(records)
+    }
+
     async fn restore_archived_conversations_after_recovery(&self, flow: &str) {
+        let has_pending_directory_epoch = self
+            .require_db_mls()
+            .ok()
+            .and_then(|db| {
+                db.backend()
+                    .get_labyrinth_state("status_json")
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+            .and_then(|st| st.pending_directory_epoch)
+            .is_some();
+        if self.is_device_pending_approval_impl().unwrap_or(false) || has_pending_directory_epoch {
+            tracing::info!(
+                flow,
+                "deferring post-recovery archive restore while device approval or directory publication is still pending"
+            );
+            return;
+        }
         match self.restore_archived_conversations_impl().await {
             Ok(summary) => {
                 tracing::info!(

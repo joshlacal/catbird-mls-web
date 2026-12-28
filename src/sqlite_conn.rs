@@ -121,45 +121,33 @@ pub fn prefix_upper_bound_str(prefix: &str) -> Option<String> {
     None
 }
 
-/// RAII guard finalizing a prepared `sqlite3_stmt*` on every normal or early-error exit path.
-struct PreparedStmt(*mut sqlite3_stmt);
-
-impl Drop for PreparedStmt {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was produced by a successful `sqlite3_prepare_v2` call, is owned
-            // exclusively by this `PreparedStmt`, and is finalized at most once on drop.
-            unsafe {
-                sqlite3_finalize(self.0);
-            }
-        }
-    }
-}
-
-/// RAII guard for a cached `sqlite3_stmt*` checked out of `SqliteConn::stmt_cache`.
+/// Single RAII owner for every prepared `sqlite3_stmt*` (both cached and uncached).
 ///
-/// Unconditionally resets and clears bindings on every exit path (normal or error)
-/// before returning the statement to the bounded cache (or finalizing it if the cache
-/// is full or already contains an entry for the same SQL).
-struct CachedStmt<'a> {
-    conn: &'a SqliteConn,
+/// Unconditionally resets and clears bindings on every exit path (normal, error, or panic)
+/// so any `SQLITE_STATIC` borrowed slices are released before leaving scope. If `sql_key`
+/// is `Some` and the bounded `stmt_cache` has capacity without an existing entry, the
+/// statement is returned to `stmt_cache`; otherwise it is finalized via `sqlite3_finalize`.
+struct PreparedStmt<'conn, 'bind> {
+    conn: &'conn SqliteConn,
     sql_key: Option<String>,
     stmt: *mut sqlite3_stmt,
+    _bound: std::marker::PhantomData<(&'bind str, &'bind [u8])>,
 }
 
-impl Drop for CachedStmt<'_> {
+impl Drop for PreparedStmt<'_, '_> {
     fn drop(&mut self) {
         if self.stmt.is_null() {
             return;
         }
-        // SAFETY: `self.stmt` is a live `sqlite3_stmt*` checked out exclusively by this guard
-        // for the lifetime of `&'a SqliteConn`. Resetting and clearing bindings releases any
-        // `SQLITE_STATIC` borrowed pointers before the caller's slices go out of scope.
+        // SAFETY: `self.stmt` is a live `sqlite3_stmt*` owned exclusively by this guard
+        // for the lifetime of `&'conn SqliteConn`. Resetting and clearing bindings releases
+        // any `SQLITE_STATIC` borrowed pointers before the caller's `'bind` slices end.
         unsafe {
             sqlite3_reset(self.stmt);
             sqlite3_clear_bindings(self.stmt);
         }
         let Some(key) = self.sql_key.take() else {
+            // SAFETY: Uncached statement is exclusively owned by this guard and finalized once.
             unsafe {
                 sqlite3_finalize(self.stmt);
             }
@@ -178,19 +166,30 @@ impl Drop for CachedStmt<'_> {
     }
 }
 
-/// Typed column reader for a `CachedStmt` positioned on `SQLITE_ROW`.
-struct SqliteRow<'a>(&'a CachedStmt<'a>);
+/// Typed column reader for a `PreparedStmt` positioned on `SQLITE_ROW`.
+struct SqliteRow<'a> {
+    stmt: *mut sqlite3_stmt,
+    _lifetime: std::marker::PhantomData<&'a ()>,
+}
 
-impl SqliteRow<'_> {
+impl<'a> SqliteRow<'a> {
+    #[inline]
+    fn from_stmt(stmt: &'a PreparedStmt<'_, '_>) -> Self {
+        Self {
+            stmt: stmt.stmt,
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+
     #[inline]
     fn text_opt(&self, col: i32) -> Option<String> {
-        // SAFETY: `self.0.stmt` is positioned on `SQLITE_ROW`. Calling `sqlite3_column_text`
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`. Calling `sqlite3_column_text`
         // before `sqlite3_column_bytes` follows SQLite's pointer-stability rule.
-        let ptr = unsafe { sqlite3_column_text(self.0.stmt, col) };
+        let ptr = unsafe { sqlite3_column_text(self.stmt, col) };
         if ptr.is_null() {
             return None;
         }
-        let len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.0.stmt, col) });
+        let len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.stmt, col) });
         if len == 0 {
             return Some(String::new());
         }
@@ -206,12 +205,12 @@ impl SqliteRow<'_> {
 
     #[inline]
     fn blob_opt(&self, col: i32) -> Option<Vec<u8>> {
-        // SAFETY: `self.0.stmt` is positioned on `SQLITE_ROW`.
-        if unsafe { sqlite3_column_type(self.0.stmt, col) } == SQLITE_NULL {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        if unsafe { sqlite3_column_type(self.stmt, col) } == SQLITE_NULL {
             return None;
         }
-        let blob_ptr = unsafe { sqlite3_column_blob(self.0.stmt, col) };
-        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.0.stmt, col) });
+        let blob_ptr = unsafe { sqlite3_column_blob(self.stmt, col) };
+        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.stmt, col) });
         if blob_ptr.is_null() || blob_len == 0 {
             Some(Vec::new())
         } else {
@@ -228,16 +227,16 @@ impl SqliteRow<'_> {
 
     #[inline]
     fn i64(&self, col: i32) -> i64 {
-        // SAFETY: `self.0.stmt` is positioned on `SQLITE_ROW`.
-        unsafe { sqlite3_column_int64(self.0.stmt, col) }
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        unsafe { sqlite3_column_int64(self.stmt, col) }
     }
 
     #[inline]
     fn i64_strict_opt(&self, col: i32) -> Result<Option<i64>, WasmSqliteError> {
-        // SAFETY: `self.0.stmt` is positioned on `SQLITE_ROW`.
-        match unsafe { sqlite3_column_type(self.0.stmt, col) } {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        match unsafe { sqlite3_column_type(self.stmt, col) } {
             SQLITE_NULL => Ok(None),
-            SQLITE_INTEGER => Ok(Some(unsafe { sqlite3_column_int64(self.0.stmt, col) })),
+            SQLITE_INTEGER => Ok(Some(unsafe { sqlite3_column_int64(self.stmt, col) })),
             SQLITE_TEXT => {
                 let raw = self.text(col);
                 raw.parse::<i64>()
@@ -269,9 +268,8 @@ fn bind_text_static(
         ));
     }
     let val_len = sqlite_len_i32(val.len())?;
-    // SAFETY: `stmt` is a live prepared statement; `val` is borrowed for the entire
-    // execution of `stmt` and bindings are cleared by `CachedStmt::drop` (or statement
-    // finalization by `PreparedStmt::drop`) before `val` can go out of scope.
+    // SAFETY: `stmt` is a live prepared statement; `val` is borrowed for `'bind` and bindings
+    // are cleared by `PreparedStmt::drop` before `val` can go out of scope.
     // Rust `&str::as_ptr()` is always non-null even when `val_len == 0`, so empty strings
     // bind as `""` rather than SQL `NULL`.
     let ret =
@@ -1618,22 +1616,13 @@ impl SqliteConn {
         self.kv_delete_scoped(1, "", storage_key)
     }
 
-    /// Check out a prepared statement from `self.stmt_cache`, or prepare it once
-    /// with `sqlite3_prepare_v2` using byte slices (no `CString` allocation).
-    fn prepare_cached(&self, sql: &str) -> Result<CachedStmt<'_>, WasmSqliteError> {
+    /// Compile `sql` into a raw `sqlite3_stmt*` using byte slices (no `CString` allocation),
+    /// rejecting interior NUL bytes to preserve legacy `CString::new` error semantics.
+    fn prepare_raw(&self, sql: &str) -> Result<*mut sqlite3_stmt, WasmSqliteError> {
         if sql.as_bytes().contains(&0) {
             return Err(WasmSqliteError::Serialization(
                 "SQL contains interior NUL byte".into(),
             ));
-        }
-        if let Some(stmt) = self.stmt_cache.borrow_mut().remove(sql) {
-            self.stmt_cache_hits
-                .set(self.stmt_cache_hits.get().saturating_add(1));
-            return Ok(CachedStmt {
-                conn: self,
-                sql_key: Some(sql.to_owned()),
-                stmt,
-            });
         }
         let sql_len = sqlite_len_i32(sql.len())?;
         let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
@@ -1651,50 +1640,60 @@ impl SqliteConn {
         if ret != SQLITE_OK || raw_stmt.is_null() {
             return Err(self.last_error(ret));
         }
+        Ok(raw_stmt)
+    }
+
+    /// Check out a prepared statement from `self.stmt_cache`, or prepare it once via
+    /// `prepare_raw`.
+    fn prepare_cached<'conn, 'bind>(
+        &'conn self,
+        sql: &str,
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
+        if let Some(stmt) = self.stmt_cache.borrow_mut().remove(sql) {
+            self.stmt_cache_hits
+                .set(self.stmt_cache_hits.get().saturating_add(1));
+            return Ok(PreparedStmt {
+                conn: self,
+                sql_key: Some(sql.to_owned()),
+                stmt,
+                _bound: std::marker::PhantomData,
+            });
+        }
+        let raw_stmt = self.prepare_raw(sql)?;
         self.stmt_cache_misses
             .set(self.stmt_cache_misses.get().saturating_add(1));
-        Ok(CachedStmt {
+        Ok(PreparedStmt {
             conn: self,
             sql_key: Some(sql.to_owned()),
             stmt: raw_stmt,
+            _bound: std::marker::PhantomData,
         })
     }
 
     /// Prepare a one-shot statement that bypasses `stmt_cache` (used for dynamic
     /// `IN (...)` batch deletes so variable placeholder counts never pollute the cache).
-    fn prepare_uncached(&self, sql: &str) -> Result<PreparedStmt, WasmSqliteError> {
-        if sql.as_bytes().contains(&0) {
-            return Err(WasmSqliteError::Serialization(
-                "SQL contains interior NUL byte".into(),
-            ));
-        }
-        let sql_len = sqlite_len_i32(sql.len())?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-        // SAFETY: `self.db` is an open `sqlite3*`, `sql.as_ptr()` is valid for `sql_len` bytes,
-        // and `&mut raw_stmt` is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                sql.as_ptr().cast(),
-                sql_len,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        Ok(PreparedStmt(raw_stmt))
+    fn prepare_uncached<'conn, 'bind>(
+        &'conn self,
+        sql: &str,
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
+        let raw_stmt = self.prepare_raw(sql)?;
+        Ok(PreparedStmt {
+            conn: self,
+            sql_key: None,
+            stmt: raw_stmt,
+            _bound: std::marker::PhantomData,
+        })
     }
 
-    /// Execute a cached query and map each row through `decode` using typed column readers.
-    fn query_map<T>(
-        &self,
+    /// Prepare `sql` (reusing `self.stmt_cache`) and bind text, integer, and BLOB parameters
+    /// at their 1-based indices using `SQLITE_STATIC` for borrowed slices.
+    fn prepare_and_bind<'conn, 'bind>(
+        &'conn self,
         sql: &str,
-        text_params: &[(i32, &str)],
+        text_params: &[(i32, &'bind str)],
         int_params: &[(i32, i64)],
-        mut decode: impl FnMut(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
-    ) -> Result<Vec<T>, WasmSqliteError> {
+        blob_params: &[(i32, &'bind [u8])],
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let stmt = self.prepare_cached(sql)?;
@@ -1704,13 +1703,35 @@ impl SqliteConn {
         for &(idx, val) in int_params {
             bind_int64(self, stmt.stmt, idx, val)?;
         }
+        for &(idx, val) in blob_params {
+            bind_blob_static(self, stmt.stmt, idx, val)?;
+        }
+        Ok(stmt)
+    }
+
+    /// Execute a prepared and bound statement expected to complete with `SQLITE_DONE`.
+    fn exec_bound(&self, stmt: PreparedStmt<'_, '_>) -> Result<(), WasmSqliteError> {
+        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
+        let step = unsafe { sqlite3_step(stmt.stmt) };
+        if step != SQLITE_DONE {
+            return Err(self.last_error(step));
+        }
+        Ok(())
+    }
+
+    /// Step all rows from a prepared and bound statement, mapping each `SQLITE_ROW` via `read_row`.
+    fn step_rows<T>(
+        &self,
+        stmt: PreparedStmt<'_, '_>,
+        mut read_row: impl FnMut(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
         let mut rows = Vec::new();
         loop {
             // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
             let step = unsafe { sqlite3_step(stmt.stmt) };
             if step == SQLITE_ROW {
-                let row = SqliteRow(&stmt);
-                rows.push(decode(&row)?);
+                let row = SqliteRow::from_stmt(&stmt);
+                rows.push(read_row(&row)?);
             } else if step == SQLITE_DONE {
                 break;
             } else {
@@ -1718,6 +1739,36 @@ impl SqliteConn {
             }
         }
         Ok(rows)
+    }
+
+    /// Step at most one row from a prepared and bound statement, mapping `SQLITE_ROW` via `read_row`.
+    fn step_one<T>(
+        &self,
+        stmt: PreparedStmt<'_, '_>,
+        read_row: impl FnOnce(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Option<T>, WasmSqliteError> {
+        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
+        let step = unsafe { sqlite3_step(stmt.stmt) };
+        if step == SQLITE_ROW {
+            let row = SqliteRow::from_stmt(&stmt);
+            Ok(Some(read_row(&row)?))
+        } else if step == SQLITE_DONE {
+            Ok(None)
+        } else {
+            Err(self.last_error(step))
+        }
+    }
+
+    /// Execute a cached query and map each row through `decode` using typed column readers.
+    fn query_map<T>(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+        decode: impl FnMut(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_rows(stmt, decode)
     }
 
     /// Execute a cached query expecting at most one row and map it through `decode`.
@@ -1728,25 +1779,8 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         decode: impl FnOnce(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
     ) -> Result<Option<T>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let stmt = self.prepare_cached(sql)?;
-        for &(idx, val) in text_params {
-            bind_text_static(self, stmt.stmt, idx, val)?;
-        }
-        for &(idx, val) in int_params {
-            bind_int64(self, stmt.stmt, idx, val)?;
-        }
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step == SQLITE_ROW {
-            let row = SqliteRow(&stmt);
-            Ok(Some(decode(&row)?))
-        } else if step == SQLITE_DONE {
-            Ok(None)
-        } else {
-            Err(self.last_error(step))
-        }
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_one(stmt, decode)
     }
 
     /// Execute an uncached `DELETE ... IN (...)` batch over `items` in chunks of at most
@@ -1784,7 +1818,7 @@ impl SqliteConn {
 
             let stmt = self.prepare_uncached(&sql)?;
             if let Some(fixed) = fixed_prefix_param {
-                bind_text_static(self, stmt.0, 1, fixed)?;
+                bind_text_static(self, stmt.stmt, 1, fixed)?;
             }
             for (offset, item) in chunk.iter().enumerate() {
                 let param_idx = i32::try_from(first_item_idx + offset).map_err(|_| {
@@ -1793,13 +1827,9 @@ impl SqliteConn {
                         message: "batch delete parameter index overflow".into(),
                     }
                 })?;
-                bind_text_static(self, stmt.0, param_idx, item)?;
+                bind_text_static(self, stmt.stmt, param_idx, item)?;
             }
-            // SAFETY: `stmt.0` is prepared and all parameters are bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step != SQLITE_DONE {
-                return Err(self.last_error(step));
-            }
+            self.exec_bound(stmt)?;
         }
         Ok(())
     }
@@ -1811,25 +1841,11 @@ impl SqliteConn {
         scope: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         const SQL: &str =
             "SELECT value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3";
-        let stmt = self.prepare_cached(SQL)?;
-        bind_int64(self, stmt.stmt, 1, i64::from(version))?;
-        bind_text_static(self, stmt.stmt, 2, scope)?;
-        bind_blob_static(self, stmt.stmt, 3, key)?;
-
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step == SQLITE_ROW {
-            let row = SqliteRow(&stmt);
-            Ok(Some(row.blob(0)))
-        } else if step == SQLITE_DONE {
-            Ok(None)
-        } else {
-            Err(self.last_error(step))
-        }
+        let stmt =
+            self.prepare_and_bind(SQL, &[(2, scope)], &[(1, i64::from(version))], &[(3, key)])?;
+        self.step_one(stmt, |row| Ok(row.blob(0)))
     }
 
     /// Scoped upsert on `(version, scope, key_bytes, value_bytes)` in unified `openmls_kv`.
@@ -1938,24 +1954,8 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let stmt = self.prepare_cached(sql)?;
-        for &(idx, val) in text_params {
-            bind_text_static(self, stmt.stmt, idx, val)?;
-        }
-        for &(idx, val) in int_params {
-            bind_int64(self, stmt.stmt, idx, val)?;
-        }
-        for &(idx, val) in blob_params {
-            bind_blob_static(self, stmt.stmt, idx, val)?;
-        }
-        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.stmt) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, blob_params)?;
+        self.exec_bound(stmt)
     }
 
     pub fn exec_with_text_and_blob_params(
@@ -1985,6 +1985,8 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let _ = sqlite_col_idx(col_count)?;
         self.query_map(sql, text_params, int_params, |row| {
             let mut cols = Vec::with_capacity(col_count);
@@ -2017,6 +2019,8 @@ impl SqliteConn {
         col_count: usize,
         blob_cols: &[usize],
     ) -> Result<Vec<Vec<(Option<String>, Option<Vec<u8>>)>>, WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let _ = sqlite_col_idx(col_count)?;
         let mut blob_mask: u64 = 0;
         for &col_idx in blob_cols {
@@ -2752,7 +2756,7 @@ impl Drop for SqliteConn {
         for (_, stmt) in self.stmt_cache.get_mut().drain() {
             if !stmt.is_null() {
                 // SAFETY: Every pointer in `stmt_cache` was created by `sqlite3_prepare_v2`
-                // on `self.db`, is uniquely owned by `self.stmt_cache` (all `CachedStmt`
+                // on `self.db`, is uniquely owned by `self.stmt_cache` (all `PreparedStmt`
                 // borrows ended before `Drop::drop`), and is finalized exactly once here.
                 unsafe {
                     sqlite3_finalize(stmt);

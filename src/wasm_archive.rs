@@ -114,6 +114,16 @@ impl ChatKeySigner for WebArchiveSigner {
 
 struct WasmArchiveClock;
 
+struct RevocationStatusUpdate<'a> {
+    target_device_id: &'a str,
+    new_epoch_seq: Option<u64>,
+    rotation_exclusions: Option<Vec<LabyrinthRotationExclusion>>,
+    has_rekeyed_passkeys: bool,
+    prior_needs_attention: bool,
+    has_rekeyed_recovery_code: bool,
+    recovery_generation: u64,
+}
+
 impl Clock for WasmArchiveClock {
     fn now_ms(&self) -> u64 {
         now_ms().max(0) as u64
@@ -1911,6 +1921,15 @@ impl WasmMlsClient {
         let status = self
             .save_wasm_archive_status(&session, false, false)
             .await?;
+        self.persist_passkey_status(&status, credential_id, rp_id)
+    }
+
+    fn persist_passkey_status(
+        &self,
+        status: &LabyrinthBackupStatus,
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
         let ts = now_ms();
         self.require_db_mls()?.write_tx(|tx| {
             let mut st = status.clone();
@@ -1976,21 +1995,7 @@ impl WasmMlsClient {
             .await
             .map_err(wasm_archive_error)?;
         let status = self.save_wasm_archive_status(&session, false, true).await?;
-        let updated = self.require_db_mls()?.write_tx(|tx| {
-            let mut status = status.clone();
-            status.has_passkey_prf = true;
-            status
-                .rotation_exclusions
-                .retain(|e| e.recovery_method.as_deref() != Some("passkey"));
-            tx.put_labyrinth_state("passkey_credential_id", credential_id, now_ms())?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                now_ms(),
-            )?;
-            Ok(status)
-        })?;
-        Ok(updated)
+        self.persist_passkey_status(&status, credential_id, None)
     }
 
     /// Reconcile and durably expose the enrolled device's archive state before offering an OTC
@@ -4203,43 +4208,14 @@ impl WasmMlsClient {
             }
         }
 
-        let ts = now_ms();
-        let status_update = self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx
-                .get_labyrinth_state("status_json")?
-                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-            let mut status: LabyrinthBackupStatus =
-                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            status.active_device_ids.retain(|did| did != target_trimmed);
-            if let Some(seq) = new_epoch_seq {
-                status.epoch_seq = seq;
-            }
-            if !collected_exclusions.is_empty() {
-                status.rotation_exclusions = collected_exclusions;
-            }
-            if !rekeyed_passkey_ids.is_empty() {
-                status.has_passkey_prf = false;
-            }
-            status.recovery_needs_attention =
-                prior_needs_attention || rekeyed_recovery_code.is_some();
-            status.recovery_generation = status.recovery_generation.max(recovery_generation);
-            if rekeyed_recovery_code.is_some() {
-                status.has_recovery_code = true;
-            }
-            tx.upsert_mutation_journal(&MutationJournalRow {
-                journal_id: format!("revoke-{target_trimmed}-{}", status.epoch_seq),
-                op_type: "device_revocation".to_string(),
-                epoch_seq: status.epoch_seq,
-                state_json: json!({ "revokedDeviceId": target_trimmed }).to_string(),
-                status: "completed".to_string(),
-                created_at_ms: ts,
-                updated_at_ms: ts,
-            })?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                ts,
-            )
+        let status_update = self.persist_revocation_status(RevocationStatusUpdate {
+            target_device_id: target_trimmed,
+            new_epoch_seq,
+            rotation_exclusions: (!collected_exclusions.is_empty()).then_some(collected_exclusions),
+            has_rekeyed_passkeys: !rekeyed_passkey_ids.is_empty(),
+            prior_needs_attention,
+            has_rekeyed_recovery_code: rekeyed_recovery_code.is_some(),
+            recovery_generation,
         });
         if let Err(error) = status_update {
             tracing::warn!(%error, "chat device revocation committed but UI status update failed");
@@ -4325,37 +4301,14 @@ impl WasmMlsClient {
             fallback_status.has_passkey_prf = false;
         }
 
-        let status = self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx
-                .get_labyrinth_state("status_json")?
-                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-            let mut status: LabyrinthBackupStatus =
-                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            status.active_device_ids.retain(|id| id != target_device_id);
-            status.epoch_seq = new_epoch;
-            status.rotation_exclusions = exclusions;
-            status.recovery_needs_attention =
-                prior_needs_attention || rekeyed_recovery_code.is_some();
-            status.recovery_generation = status.recovery_generation.max(recovery_generation);
-            status.has_recovery_code |= rekeyed_recovery_code.is_some();
-            if !rekeyed_passkey_ids.is_empty() {
-                status.has_passkey_prf = false;
-            }
-            tx.upsert_mutation_journal(&MutationJournalRow {
-                journal_id: format!("revoke-{target_device_id}-{new_epoch}"),
-                op_type: "device_revocation".into(),
-                epoch_seq: new_epoch,
-                state_json: json!({ "revokedDeviceId": target_device_id }).to_string(),
-                status: "completed".into(),
-                created_at_ms: now_ms(),
-                updated_at_ms: now_ms(),
-            })?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                now_ms(),
-            )?;
-            Ok(status)
+        let status = self.persist_revocation_status(RevocationStatusUpdate {
+            target_device_id,
+            new_epoch_seq: Some(new_epoch),
+            rotation_exclusions: Some(exclusions),
+            has_rekeyed_passkeys: !rekeyed_passkey_ids.is_empty(),
+            prior_needs_attention,
+            has_rekeyed_recovery_code: rekeyed_recovery_code.is_some(),
+            recovery_generation,
         });
         let status = match status {
             Ok(status) => status,
@@ -4368,6 +4321,53 @@ impl WasmMlsClient {
             status,
             rekeyed_recovery_code,
             rekeyed_passkey_ids,
+        })
+    }
+
+    fn persist_revocation_status(
+        &self,
+        update: RevocationStatusUpdate<'_>,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            status
+                .active_device_ids
+                .retain(|id| id != update.target_device_id);
+            if let Some(seq) = update.new_epoch_seq {
+                status.epoch_seq = seq;
+            }
+            if let Some(exclusions) = update.rotation_exclusions {
+                status.rotation_exclusions = exclusions;
+            }
+            if update.has_rekeyed_passkeys {
+                status.has_passkey_prf = false;
+            }
+            status.recovery_needs_attention =
+                update.prior_needs_attention || update.has_rekeyed_recovery_code;
+            status.recovery_generation = status.recovery_generation.max(update.recovery_generation);
+            if update.has_rekeyed_recovery_code {
+                status.has_recovery_code = true;
+            }
+            tx.upsert_mutation_journal(&MutationJournalRow {
+                journal_id: format!("revoke-{}-{}", update.target_device_id, status.epoch_seq),
+                op_type: "device_revocation".to_string(),
+                epoch_seq: status.epoch_seq,
+                state_json: json!({ "revokedDeviceId": update.target_device_id }).to_string(),
+                status: "completed".to_string(),
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            })?;
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )?;
+            Ok(status)
         })
     }
 
@@ -4483,9 +4483,7 @@ impl WasmMlsClient {
                         )));
                     }
                 }
-                let mut op_id = [0u8; 16];
-                getrandom::getrandom(&mut op_id)
-                    .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+                let op_id: [u8; 16] = crate::wasm_util::random_array()?;
                 let created_at_ms = now_ms().max(0);
                 let _ =
                     chrono::DateTime::from_timestamp_millis(created_at_ms).ok_or_else(|| {

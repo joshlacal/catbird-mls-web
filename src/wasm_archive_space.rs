@@ -377,13 +377,11 @@ impl WebArchiveGateway {
                     .await
                 {
                     if from_cache {
-                        self.evict_space_credential(&context.space, personal);
                         match self
-                            .space_credential_fresh(&context.space, personal, authority.clone())
+                            .refresh_space_credential(&mut context, personal, authority.clone())
                             .await?
                         {
-                            Ok(fresh_cred) => {
-                                context.credential = fresh_cred;
+                            Ok(()) => {
                                 self.verify_space_inventory(&mut context, authority_kem.clone())
                                     .await?;
                             }
@@ -418,7 +416,7 @@ impl WebArchiveGateway {
             _ => None,
         };
         let req_headers = request.headers;
-        let (mut response, negotiated) = match self
+        let first_read = self
             .space_read(
                 &context,
                 &request.nsid,
@@ -426,49 +424,31 @@ impl WebArchiveGateway {
                 req_headers.clone(),
                 mac_profile,
             )
-            .await
-        {
-            Ok((resp, _neg)) if from_cache && matches!(resp.status, 401 | 403) => {
-                self.evict_space_credential(&context.space, personal);
-                match self
-                    .space_credential_fresh(&context.space, personal, authority)
+            .await;
+        let should_retry_with_fresh_cred = from_cache
+            && match &first_read {
+                Ok((resp, _)) => matches!(resp.status, 401 | 403),
+                Err(_) => true,
+            };
+        let (mut response, negotiated) = if should_retry_with_fresh_cred {
+            match self
+                .refresh_space_credential(&mut context, personal, authority)
+                .await?
+            {
+                Ok(()) => {
+                    self.space_read(
+                        &context,
+                        &request.nsid,
+                        &request.path,
+                        req_headers,
+                        mac_profile,
+                    )
                     .await?
-                {
-                    Ok(fresh_cred) => {
-                        context.credential = fresh_cred;
-                        self.space_read(
-                            &context,
-                            &request.nsid,
-                            &request.path,
-                            req_headers,
-                            mac_profile,
-                        )
-                        .await?
-                    }
-                    Err(denied) => return Ok(denied),
                 }
+                Err(denied) => return Ok(denied),
             }
-            Err(_) if from_cache => {
-                self.evict_space_credential(&context.space, personal);
-                match self
-                    .space_credential_fresh(&context.space, personal, authority)
-                    .await?
-                {
-                    Ok(fresh_cred) => {
-                        context.credential = fresh_cred;
-                        self.space_read(
-                            &context,
-                            &request.nsid,
-                            &request.path,
-                            req_headers,
-                            mac_profile,
-                        )
-                        .await?
-                    }
-                    Err(denied) => return Ok(denied),
-                }
-            }
-            other => other?,
+        } else {
+            first_read?
         };
         if !(200..300).contains(&response.status) {
             return Ok(response);
@@ -504,13 +484,7 @@ impl WebArchiveGateway {
                         .ok_or("wasm_space_missing_request_secret")?,
                 )
                 .await
-                .map_err(|error| {
-                    if error.starts_with("WriterRollback:") {
-                        error
-                    } else {
-                        format!("ArchiveInventoryIncomplete: {error}")
-                    }
-                })?,
+                .map_err(map_inventory_error)?,
             GET_REPO => {
                 let parsed = verify_star(
                     &context,
@@ -647,7 +621,7 @@ impl WebArchiveGateway {
             .http
             .request(method, format!("{}{path}", base.trim_end_matches('/')));
         if !has_auth {
-            req = req.bearer_auth(&self.session_token);
+            req = req.bearer_auth(self.session_token.as_str());
         }
         for (name, value) in headers {
             req = req.header(name, value);
@@ -835,11 +809,31 @@ impl WebArchiveGateway {
         DidDocument::parse_json(did, &bytes).map_err(|e| format!("wasm_space_did_document: {e}"))
     }
 
+    async fn refresh_space_credential(
+        &self,
+        context: &mut ReadContext,
+        personal: bool,
+        authority: DidDocument,
+    ) -> Result<Result<(), LabyrinthSpaceResponse>, String> {
+        self.evict_space_credential(&context.space, personal);
+        match self
+            .space_credential_fresh(&context.space, personal, authority)
+            .await?
+        {
+            Ok(fresh_cred) => {
+                context.credential = fresh_cred;
+                Ok(Ok(()))
+            }
+            Err(denied) => Ok(Err(denied)),
+        }
+    }
+
     fn space_key() -> Result<(P256SecretKey, Zeroizing<[u8; 32]>), String> {
         for _ in 0..128 {
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            getrandom::getrandom(bytes.as_mut())
-                .map_err(|e| format!("wasm_space_getrandom: {e}"))?;
+            let bytes = Zeroizing::new(
+                crate::wasm_util::random_array::<32>()
+                    .map_err(|e| format!("wasm_space_getrandom: {e}"))?,
+            );
             if let Ok(key) = P256SecretKey::from_slice(bytes.as_ref()) {
                 return Ok((key, bytes));
             }
@@ -1270,13 +1264,7 @@ impl WebArchiveGateway {
                 .ok_or("wasm_space_missing_request_secret")?,
         )
         .await
-        .map_err(|error| {
-            if error.starts_with("WriterRollback:") {
-                error
-            } else {
-                format!("ArchiveInventoryIncomplete: {error}")
-            }
-        })?;
+        .map_err(map_inventory_error)?;
         context.writer = writer;
         context.kem_key = kem_key;
         Ok(())
@@ -2363,4 +2351,32 @@ fn decode_component(input: &str) -> Result<String, String> {
         return Err("wasm_space_invalid_query_control_character".into());
     }
     Ok(value)
+}
+
+pub(crate) fn map_inventory_error(error: String) -> String {
+    if error.starts_with("WriterRollback:") {
+        error
+    } else {
+        format!("ArchiveInventoryIncomplete: {error}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_inventory_error;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn map_inventory_error_preserves_writer_rollback() {
+        let err = "WriterRollback: space=s writer=w offered=1 floor=2".to_string();
+        assert_eq!(map_inventory_error(err.clone()), err);
+    }
+
+    #[wasm_bindgen_test]
+    fn map_inventory_error_wraps_other_errors() {
+        assert_eq!(
+            map_inventory_error("missing writer proof".to_string()),
+            "ArchiveInventoryIncomplete: missing writer proof"
+        );
+    }
 }

@@ -1091,6 +1091,84 @@ async fn batched_erasure_deletes_over_500_rows_without_polluting_stmt_cache() {
 }
 
 #[wasm_bindgen_test]
+async fn close_clears_auth_public_api_and_allows_clean_reopen() {
+    use catbird_mls_web::{catbird_mls_check_opt_in_status, WasmMlsClient};
+
+    SqliteConn::initialize_opfs().await.unwrap();
+    let db_path = format!("logout-close-{}.db", uuid::Uuid::new_v4());
+    let key = "ef".repeat(32);
+    let account_did = "did:plc:logoutclosetestabcdefg23";
+    let device_id = uuid::Uuid::new_v4().to_string();
+    let home_ds_did = "did:web:chat.catbird.blue";
+    let home_ds_endpoint = "https://chat.catbird.blue";
+    let pds_endpoint = "https://pds.example";
+
+    let mut client = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id.clone(),
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key.clone(),
+        &db_path,
+    )
+    .await
+    .unwrap();
+
+    // Inject and rotate bearer token while keeping the active session open.
+    client.set_auth_token(Some("initial-session-token".into()));
+    client.set_auth_token(Some("rotated-session-token".into()));
+    client.list_conversations(None, 10).unwrap();
+
+    // Closing the client must clear auth_token, petrel_auth, OTC state, PUBLIC_API_STATE, and DB.
+    client.close();
+
+    // Closed handle rejects DB operations.
+    let closed_err = client
+        .list_conversations(None, 10)
+        .expect_err("closed client must reject DB reads");
+    assert!(
+        closed_err
+            .as_string()
+            .unwrap_or_default()
+            .contains("closed"),
+        "expected closed error, got: {closed_err:?}"
+    );
+
+    // Public API state was also cleared by `close()`.
+    let dids = js_sys::Array::new();
+    dids.push(&"did:plc:bob".into());
+    let opt_in_err = catbird_mls_check_opt_in_status(dids)
+        .await
+        .expect_err("expected Not authenticated after WasmMlsClient::close");
+    assert!(
+        opt_in_err
+            .as_string()
+            .unwrap_or_default()
+            .contains("Not authenticated"),
+        "expected Not authenticated error, got: {opt_in_err:?}"
+    );
+
+    // Reopening the exact same DB path succeeds immediately (OPEN_DATABASES entry was removed).
+    let mut reopened = WasmMlsClient::open_with_db_path_async(
+        account_did.into(),
+        device_id,
+        home_ds_did.into(),
+        home_ds_endpoint.into(),
+        pds_endpoint.into(),
+        key,
+        &db_path,
+    )
+    .await
+    .unwrap();
+    reopened.set_auth_token(Some("fresh-login-token".into()));
+    reopened.list_conversations(None, 10).unwrap();
+    reopened.close();
+
+    SqliteConn::delete_opfs_database(&db_path).unwrap();
+}
+
+#[wasm_bindgen_test]
 fn sqlite_conn_exec_and_query_helpers_cover_bindings_blobs_and_errors() {
     let conn = SqliteConn::open_in_memory(&"bc".repeat(32)).unwrap();
     conn.exec_raw(

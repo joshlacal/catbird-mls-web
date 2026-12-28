@@ -15,7 +15,7 @@ use base64::{
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider as _};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -114,6 +114,16 @@ impl ChatKeySigner for WebArchiveSigner {
 
 struct WasmArchiveClock;
 
+struct RevocationStatusUpdate<'a> {
+    target_device_id: &'a str,
+    new_epoch_seq: Option<u64>,
+    rotation_exclusions: Option<Vec<LabyrinthRotationExclusion>>,
+    has_rekeyed_passkeys: bool,
+    prior_needs_attention: bool,
+    has_rekeyed_recovery_code: bool,
+    recovery_generation: u64,
+}
+
 impl Clock for WasmArchiveClock {
     fn now_ms(&self) -> u64 {
         now_ms().max(0) as u64
@@ -165,7 +175,7 @@ impl StateVault for WasmArchiveVault {
 pub(crate) struct WebArchiveGateway {
     pub(crate) client: WasmMlsClient,
     pub(crate) db: WasmAccountDb<Rc<SqliteConn>>,
-    pub(crate) session_token: String,
+    pub(crate) session_token: Zeroizing<String>,
     pub(crate) device_id: String,
     pub(crate) signer: Arc<WebArchiveSigner>,
     pub(crate) verified_inventories: RefCell<BTreeMap<String, VerifiedArchiveInventory>>,
@@ -616,7 +626,7 @@ impl PublicRepoBackend for WebArchiveGateway {
 struct WasmLocalConversationAuthority {
     client: WasmMlsClient,
     db: WasmAccountDb<Rc<SqliteConn>>,
-    session_token: String,
+    session_token: Zeroizing<String>,
     tombstoned_pds_dids: std::sync::Mutex<BTreeSet<String>>,
     preverified_deleted_dids: BTreeMap<String, u64>,
 }
@@ -1911,6 +1921,15 @@ impl WasmMlsClient {
         let status = self
             .save_wasm_archive_status(&session, false, false)
             .await?;
+        self.persist_passkey_status(&status, credential_id, rp_id)
+    }
+
+    fn persist_passkey_status(
+        &self,
+        status: &LabyrinthBackupStatus,
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
         let ts = now_ms();
         self.require_db_mls()?.write_tx(|tx| {
             let mut st = status.clone();
@@ -1976,21 +1995,7 @@ impl WasmMlsClient {
             .await
             .map_err(wasm_archive_error)?;
         let status = self.save_wasm_archive_status(&session, false, true).await?;
-        let updated = self.require_db_mls()?.write_tx(|tx| {
-            let mut status = status.clone();
-            status.has_passkey_prf = true;
-            status
-                .rotation_exclusions
-                .retain(|e| e.recovery_method.as_deref() != Some("passkey"));
-            tx.put_labyrinth_state("passkey_credential_id", credential_id, now_ms())?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                now_ms(),
-            )?;
-            Ok(status)
-        })?;
-        Ok(updated)
+        self.persist_passkey_status(&status, credential_id, None)
     }
 
     /// Reconcile and durably expose the enrolled device's archive state before offering an OTC
@@ -2034,7 +2039,7 @@ impl WasmMlsClient {
     ) -> Result<OtcInitiatedSession, MLSError> {
         let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
             .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
-        let code_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
+        let code_digest = Zeroizing::new(Sha256::digest(parsed.as_str().as_bytes()).into());
         let now_u64 = now_ms().max(0) as u64;
         let (initiator, session_id_hex, expires_at_ms, ek_len) = self
             .wasm_archive_deps()?
@@ -2191,7 +2196,7 @@ impl WasmMlsClient {
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            match pending.finished_reply_digest {
+            match pending.finished_reply_digest.as_ref() {
                 Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
                     *guard = None;
                     return Err(MLSError::InvalidState(
@@ -2199,7 +2204,7 @@ impl WasmMlsClient {
                             .into(),
                     ));
                 }
-                _ => pending.finished_reply_digest = Some(reply_digest),
+                _ => pending.finished_reply_digest = Some(Zeroizing::new(reply_digest)),
             }
             pending.initiator.clone()
         };
@@ -4194,43 +4199,14 @@ impl WasmMlsClient {
             }
         }
 
-        let ts = now_ms();
-        let status_update = self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx
-                .get_labyrinth_state("status_json")?
-                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-            let mut status: LabyrinthBackupStatus =
-                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            status.active_device_ids.retain(|did| did != target_trimmed);
-            if let Some(seq) = new_epoch_seq {
-                status.epoch_seq = seq;
-            }
-            if !collected_exclusions.is_empty() {
-                status.rotation_exclusions = collected_exclusions;
-            }
-            if !rekeyed_passkey_ids.is_empty() {
-                status.has_passkey_prf = false;
-            }
-            status.recovery_needs_attention =
-                prior_needs_attention || rekeyed_recovery_code.is_some();
-            status.recovery_generation = status.recovery_generation.max(recovery_generation);
-            if rekeyed_recovery_code.is_some() {
-                status.has_recovery_code = true;
-            }
-            tx.upsert_mutation_journal(&MutationJournalRow {
-                journal_id: format!("revoke-{target_trimmed}-{}", status.epoch_seq),
-                op_type: "device_revocation".to_string(),
-                epoch_seq: status.epoch_seq,
-                state_json: json!({ "revokedDeviceId": target_trimmed }).to_string(),
-                status: "completed".to_string(),
-                created_at_ms: ts,
-                updated_at_ms: ts,
-            })?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                ts,
-            )
+        let status_update = self.persist_revocation_status(RevocationStatusUpdate {
+            target_device_id: target_trimmed,
+            new_epoch_seq,
+            rotation_exclusions: (!collected_exclusions.is_empty()).then_some(collected_exclusions),
+            has_rekeyed_passkeys: !rekeyed_passkey_ids.is_empty(),
+            prior_needs_attention,
+            has_rekeyed_recovery_code: rekeyed_recovery_code.is_some(),
+            recovery_generation,
         });
         if let Err(error) = status_update {
             tracing::warn!(%error, "chat device revocation committed but UI status update failed");
@@ -4316,37 +4292,14 @@ impl WasmMlsClient {
             fallback_status.has_passkey_prf = false;
         }
 
-        let status = self.require_db_mls()?.write_tx(|tx| {
-            let raw = tx
-                .get_labyrinth_state("status_json")?
-                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
-            let mut status: LabyrinthBackupStatus =
-                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            status.active_device_ids.retain(|id| id != target_device_id);
-            status.epoch_seq = new_epoch;
-            status.rotation_exclusions = exclusions;
-            status.recovery_needs_attention =
-                prior_needs_attention || rekeyed_recovery_code.is_some();
-            status.recovery_generation = status.recovery_generation.max(recovery_generation);
-            status.has_recovery_code |= rekeyed_recovery_code.is_some();
-            if !rekeyed_passkey_ids.is_empty() {
-                status.has_passkey_prf = false;
-            }
-            tx.upsert_mutation_journal(&MutationJournalRow {
-                journal_id: format!("revoke-{target_device_id}-{new_epoch}"),
-                op_type: "device_revocation".into(),
-                epoch_seq: new_epoch,
-                state_json: json!({ "revokedDeviceId": target_device_id }).to_string(),
-                status: "completed".into(),
-                created_at_ms: now_ms(),
-                updated_at_ms: now_ms(),
-            })?;
-            tx.put_labyrinth_state(
-                "status_json",
-                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
-                now_ms(),
-            )?;
-            Ok(status)
+        let status = self.persist_revocation_status(RevocationStatusUpdate {
+            target_device_id,
+            new_epoch_seq: Some(new_epoch),
+            rotation_exclusions: Some(exclusions),
+            has_rekeyed_passkeys: !rekeyed_passkey_ids.is_empty(),
+            prior_needs_attention,
+            has_rekeyed_recovery_code: rekeyed_recovery_code.is_some(),
+            recovery_generation,
         });
         let status = match status {
             Ok(status) => status,
@@ -4359,6 +4312,53 @@ impl WasmMlsClient {
             status,
             rekeyed_recovery_code,
             rekeyed_passkey_ids,
+        })
+    }
+
+    fn persist_revocation_status(
+        &self,
+        update: RevocationStatusUpdate<'_>,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus =
+                serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            status
+                .active_device_ids
+                .retain(|id| id != update.target_device_id);
+            if let Some(seq) = update.new_epoch_seq {
+                status.epoch_seq = seq;
+            }
+            if let Some(exclusions) = update.rotation_exclusions {
+                status.rotation_exclusions = exclusions;
+            }
+            if update.has_rekeyed_passkeys {
+                status.has_passkey_prf = false;
+            }
+            status.recovery_needs_attention =
+                update.prior_needs_attention || update.has_rekeyed_recovery_code;
+            status.recovery_generation = status.recovery_generation.max(update.recovery_generation);
+            if update.has_rekeyed_recovery_code {
+                status.has_recovery_code = true;
+            }
+            tx.upsert_mutation_journal(&MutationJournalRow {
+                journal_id: format!("revoke-{}-{}", update.target_device_id, status.epoch_seq),
+                op_type: "device_revocation".to_string(),
+                epoch_seq: status.epoch_seq,
+                state_json: json!({ "revokedDeviceId": update.target_device_id }).to_string(),
+                status: "completed".to_string(),
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            })?;
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                ts,
+            )?;
+            Ok(status)
         })
     }
 
@@ -4474,9 +4474,7 @@ impl WasmMlsClient {
                         )));
                     }
                 }
-                let mut op_id = [0u8; 16];
-                getrandom::getrandom(&mut op_id)
-                    .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+                let op_id: [u8; 16] = crate::wasm_util::random_array()?;
                 let created_at_ms = now_ms().max(0);
                 let _ =
                     chrono::DateTime::from_timestamp_millis(created_at_ms).ok_or_else(|| {
@@ -4836,17 +4834,31 @@ impl WasmMlsClient {
                     break;
                 }
                 let remaining_budget = page_limit.saturating_sub(selected.len());
-                let needs_policy_write = decoded.iter().any(|(_, payload)| {
-                    wasm_archive_policy::frame_tightens_policy(&payload.labyrinth_frame_json)
-                });
+                let decoded: Vec<(
+                    String,
+                    QueuedLabyrinthArchivePayload,
+                    wasm_archive_policy::ParsedArchiveFrame,
+                )> = decoded
+                    .into_iter()
+                    .map(|(item_id, payload)| {
+                        let parsed = wasm_archive_policy::ParsedArchiveFrame::parse(
+                            &payload.labyrinth_frame_json,
+                        );
+                        (item_id, payload, parsed)
+                    })
+                    .collect();
+                let needs_policy_write =
+                    decoded.iter().any(|(_, _, frame)| frame.tightens_policy());
                 let page_selected: Vec<(String, QueuedLabyrinthArchivePayload)> =
                     if !needs_policy_write {
                         let backend = db.backend();
                         let mut candidates =
                             Vec::with_capacity(decoded.len().min(remaining_budget));
                         let mut to_dequeue = Vec::new();
-                        for (item_id, payload) in decoded {
-                            if wasm_archive_policy::should_enqueue(backend, &payload)? {
+                        for (item_id, payload, frame) in decoded {
+                            if wasm_archive_policy::should_enqueue_parsed(
+                                backend, &payload, &frame,
+                            )? {
                                 if candidates.len() < remaining_budget {
                                     candidates.push((item_id, payload));
                                 }
@@ -4865,13 +4877,16 @@ impl WasmMlsClient {
                         candidates
                     } else {
                         db.write_tx(|tx| {
-                            for (_, payload) in &decoded {
-                                wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
+                            for (_, payload, frame) in &decoded {
+                                wasm_archive_policy::observe_frame_tighten_only_parsed(
+                                    tx, payload, frame,
+                                )?;
                             }
                             let mut allowed_items =
                                 Vec::with_capacity(decoded.len().min(remaining_budget));
-                            for (item_id, payload) in decoded {
-                                if wasm_archive_policy::should_enqueue(tx, &payload)? {
+                            for (item_id, payload, frame) in decoded {
+                                if wasm_archive_policy::should_enqueue_parsed(tx, &payload, &frame)?
+                                {
                                     if allowed_items.len() < remaining_budget {
                                         allowed_items.push((item_id, payload));
                                     }
@@ -5067,8 +5082,32 @@ impl WasmMlsClient {
             }
         };
 
-        let mut prepared_writes: Vec<(&str, &QueuedLabyrinthArchivePayload, Vec<u8>, Value)> =
-            Vec::with_capacity(items.len());
+        #[derive(serde::Deserialize)]
+        struct SingleApplyWritesBody {
+            #[serde(default)]
+            writes: Vec<Box<RawValue>>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct BatchApplyWritesBody<'a> {
+            space: &'a str,
+            repo: &'a str,
+            validate: bool,
+            writes: Vec<&'a RawValue>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ApplyWriteRkey {
+            #[serde(default)]
+            rkey: Option<String>,
+        }
+
+        let mut prepared_writes: Vec<(
+            &str,
+            &QueuedLabyrinthArchivePayload,
+            Vec<u8>,
+            Box<RawValue>,
+        )> = Vec::with_capacity(items.len());
         let mut covered_item_ids: Vec<&str> = Vec::new();
         for (item_id, payload) in items {
             // A concurrent sync may have erased this item while recipient keys were fetched.
@@ -5087,13 +5126,12 @@ impl WasmMlsClient {
                     "archive batch Space differs from its MEK's Space".into(),
                 ));
             }
-            let parsed_body: Value = serde_json::from_slice(&body)
+            let parsed_body: SingleApplyWritesBody = serde_json::from_slice(&body)
                 .map_err(|e| MLSError::Internal(format!("parse applyWrites body: {e}")))?;
             let write_item = parsed_body
-                .get("writes")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .cloned()
+                .writes
+                .into_iter()
+                .next()
                 .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
             prepared_writes.push((item_id.as_str(), payload, body, write_item));
         }
@@ -5110,13 +5148,14 @@ impl WasmMlsClient {
         let mut flushed = 0u32;
         for chunk in prepared_writes.chunks(MAX_ITEMS_PER_APPLY_WRITES) {
             if chunk.len() > 1 {
-                let combined_writes: Vec<&Value> = chunk.iter().map(|(_, _, _, w)| w).collect();
-                let combined_body = serde_json::to_vec(&json!({
-                    "space": space,
-                    "repo": self.account_did,
-                    "validate": false,
-                    "writes": combined_writes,
-                }))
+                let combined_writes: Vec<&RawValue> =
+                    chunk.iter().map(|(_, _, _, w)| w.as_ref()).collect();
+                let combined_body = serde_json::to_vec(&BatchApplyWritesBody {
+                    space,
+                    repo: &self.account_did,
+                    validate: false,
+                    writes: combined_writes,
+                })
                 .map_err(|e| MLSError::Internal(format!("serialize batch applyWrites: {e}")))?;
                 let (status, _) = self
                     .pds_post_json(session_token, APPLY_WRITES, combined_body)
@@ -5147,15 +5186,16 @@ impl WasmMlsClient {
                     continue;
                 }
                 if crate::security_policy::is_record_already_exists_response(status, &response) {
-                    let rkey = write_item["rkey"]
-                        .as_str()
+                    let rkey = serde_json::from_str::<ApplyWriteRkey>(write_item.get())
+                        .ok()
+                        .and_then(|w| w.rkey)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
                             MLSError::Internal("applyWrites write item missing rkey".into())
                         })?;
                     match self
                         .verify_existing_space_batch_record(
-                            gateway, space, rkey, payload, &mek, signer,
+                            gateway, space, &rkey, payload, &mek, signer,
                         )
                         .await
                     {

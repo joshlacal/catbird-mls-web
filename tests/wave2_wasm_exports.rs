@@ -139,6 +139,10 @@ struct Wave2World {
     mailbox_keys: BTreeMap<(String, String), StoredRecord>,
     chat_devices: BTreeMap<(String, String), StoredRecord>,
     chat_device_revocations: BTreeMap<(String, String), StoredRecord>,
+    /// Adversarial PDS duplicate `createRecord` + `getRecord` response for `deviceRevocation`
+    /// that is not listed in `listRecords`, isolating `publish_pds_device_revocation` checks.
+    forged_duplicate_device_revocation: BTreeMap<(String, String), StoredRecord>,
+    omit_from_get_own_devices: BTreeSet<String>,
     chat_declarations: BTreeMap<String, StoredRecord>,
     ds_devices: BTreeMap<String, Vec<EnrolledDevice>>,
     epoch_heads: BTreeMap<String, Vec<EpochPublicDef>>,
@@ -918,6 +922,7 @@ fn dispatch_fetch_inner(
                         w.chat_devices.contains_key(&key)
                     } else if collection == "blue.catbird.chat.deviceRevocation" {
                         w.chat_device_revocations.contains_key(&key)
+                            || w.forged_duplicate_device_revocation.contains_key(&key)
                     } else if collection == "blue.catbird.chat.declaration" {
                         w.chat_declarations.contains_key(repo)
                     } else {
@@ -1022,7 +1027,9 @@ fn dispatch_fetch_inner(
                 } else if collection == "blue.catbird.chat.device" {
                     w.chat_devices.get(&(repo.clone(), rkey.clone()))
                 } else if collection == "blue.catbird.chat.deviceRevocation" {
-                    w.chat_device_revocations.get(&(repo.clone(), rkey.clone()))
+                    w.forged_duplicate_device_revocation
+                        .get(&(repo.clone(), rkey.clone()))
+                        .or_else(|| w.chat_device_revocations.get(&(repo.clone(), rkey.clone())))
                 } else {
                     None
                 };
@@ -1599,22 +1606,25 @@ fn dispatch_fetch_inner(
                     .get(&account)
                     .into_iter()
                     .flatten()
+                    .filter(|d| !w.omit_from_get_own_devices.contains(&d.device_id))
                     .map(|d| {
-                        let mut item = json!({
-                            "device": {
-                                "deviceId": d.device_id,
-                                "keyId": d.key_id,
-                                "signaturePublicKey": { "$bytes": d.signature_public_key_b64 },
-                                "authGeneration": d.auth_generation,
-                                "status": d.status,
-                                "verificationTier": "verified",
-                                "availablePackageCount": d.key_packages.len(),
-                                "reservedPackageCount": 0,
-                                "createdAt": "2026-11-14T00:00:00.000Z",
-                                "updatedAt": "2026-11-14T00:00:00.000Z",
-                                "isCurrentDevice": d.device_id == caller_dev,
-                            }
+                        let mut device_json = json!({
+                            "deviceId": d.device_id,
+                            "keyId": d.key_id,
+                            "authGeneration": d.auth_generation,
+                            "status": d.status,
+                            "verificationTier": "verified",
+                            "availablePackageCount": d.key_packages.len(),
+                            "reservedPackageCount": 0,
+                            "createdAt": "2026-11-14T00:00:00.000Z",
+                            "updatedAt": "2026-11-14T00:00:00.000Z",
+                            "isCurrentDevice": d.device_id == caller_dev,
                         });
+                        if !d.signature_public_key_b64.is_empty() {
+                            device_json["signaturePublicKey"] =
+                                json!({ "$bytes": d.signature_public_key_b64 });
+                        }
+                        let mut item = json!({ "device": device_json });
                         if d.device_id == caller_dev && d.dr_revision > 0 {
                             item["directRequestKeyPool"] = json!({
                                 "enabled": true,
@@ -4518,6 +4528,326 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
     );
 }
 
+/// Pending-approval devices must be rejected before any network or archive mutation on both
+/// `revokeDevice` and `revokeLabyrinthDevice`.
+#[wasm_bindgen_test]
+async fn pending_device_cannot_revoke_device_or_labyrinth_device() {
+    let _fx = install_fixture();
+    let did = make_did("wave2pendingrev");
+    let dev1_id = "00000000-0000-4000-8000-000000000501";
+    let dev2_id = "00000000-0000-4000-8000-000000000502";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+
+    let dev2 = open_client(&did, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    assert!(dev2.is_device_pending_approval().unwrap());
+
+    let calls_before = WORLD.with(|c| c.borrow().calls.clone());
+    let revoke_err = dev2
+        .revoke_device(dev1_id.into())
+        .await
+        .expect_err("pending device must not revokeDevice")
+        .as_string()
+        .unwrap();
+    assert!(
+        revoke_err.contains("DevicePendingApproval"),
+        "unexpected revokeDevice error: {revoke_err}"
+    );
+    WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
+
+    let lab_err = dev2
+        .revoke_labyrinth_device("11".repeat(32))
+        .await
+        .expect_err("pending device must not revokeLabyrinthDevice")
+        .as_string()
+        .unwrap();
+    assert!(
+        lab_err.contains("DevicePendingApproval"),
+        "unexpected revokeLabyrinthDevice error: {lab_err}"
+    );
+    WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
+
+    drop(dev1);
+    drop(dev2);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
+/// `revokeDevice` must verify target keys against CAR-proof-verified PDS `blue.catbird.chat.device`
+/// records, failing closed when `getOwnDevices` tampers with or omits the key, when the PDS record
+/// is missing, or when a retry entry in `web.unfinished_device_removals` mismatches PDS.
+#[wasm_bindgen_test]
+async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
+    let _fx = install_fixture();
+    let did = make_did("wave2revpdsverify");
+    let dev1_id = "00000000-0000-4000-8000-000000000511";
+    let dev2_id = "00000000-0000-4000-8000-000000000512";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    add_archive_sibling(&dev1, &did, dev2_id).await;
+    // Sync so `dev1` anchors `dev2`'s epoch before we simulate an interrupted retry where
+    // `getOwnDevices` omits `dev2`.
+    dev1.enable_labyrinth_live().await.unwrap();
+    let epoch_before = archive_status(&dev1).epoch_seq;
+
+    let (real_b64, real_hex) = WORLD.with(|c| {
+        let w = c.borrow();
+        let d = w.ds_devices[&did]
+            .iter()
+            .find(|d| d.device_id == dev2_id)
+            .expect("dev2 in ds_devices");
+        (
+            d.signature_public_key_b64.clone(),
+            hex::encode(&d.signature_public_key),
+        )
+    });
+
+    // 1. Tampered `getOwnDevices` key fails closed before DS revocation or archive rotation.
+    let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64 = STANDARD.encode([0xAAu8; 32]);
+    });
+    let tamper_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("tampered getOwnDevices key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        tamper_err.contains("mismatched with verified PDS record"),
+        "unexpected tamper error: {tamper_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+    assert!(!WORLD.with(|c| c
+        .borrow()
+        .chat_device_revocations
+        .contains_key(&(did.clone(), dev2_id.to_owned()))));
+
+    // 2. Omitted `getOwnDevices` key fails closed instead of skipping Labyrinth rotation.
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64.clear();
+    });
+    let omitted_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("omitted getOwnDevices key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        omitted_err.contains("missing or mismatched with verified PDS record"),
+        "unexpected omitted-key error: {omitted_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+
+    // 3. Missing PDS `blue.catbird.chat.device` record fails closed.
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let d = w
+            .ds_devices
+            .get_mut(&did)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap();
+        d.signature_public_key_b64 = real_b64.clone();
+    });
+    let saved_pds_record = WORLD.with(|c| {
+        c.borrow_mut()
+            .chat_devices
+            .remove(&(did.clone(), dev2_id.to_owned()))
+            .expect("dev2 PDS device record")
+    });
+    let missing_pds_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("missing PDS device record must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        missing_pds_err.contains("missing verified PDS blue.catbird.chat.device record"),
+        "unexpected missing-PDS error: {missing_pds_err}"
+    );
+    assert_eq!(
+        call_count("blue.catbird.chat.revokeDevice"),
+        revoke_calls_before
+    );
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .chat_devices
+            .insert((did.clone(), dev2_id.to_owned()), saved_pds_record);
+    });
+
+    // 4. Retry path when `getOwnDevices` omits the target: `web.unfinished_device_removals` is
+    //    cross-checked against PDS (tampered fails closed, matching succeeds).
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .omit_from_get_own_devices
+            .insert(dev2_id.to_owned());
+    });
+    drop(dev1);
+    account_db(&did, dev1_id)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                "web.unfinished_device_removals",
+                &json!({ dev2_id: "bb".repeat(32) }).to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    let dev1 = open_client(&did, dev1_id).await;
+    let retry_mismatch_err = dev1
+        .revoke_device(dev2_id.into())
+        .await
+        .expect_err("tampered unfinished_device_removals key must fail closed")
+        .as_string()
+        .unwrap();
+    assert!(
+        retry_mismatch_err.contains("mismatched with verified PDS record"),
+        "unexpected retry mismatch error: {retry_mismatch_err}"
+    );
+    assert_eq!(archive_status(&dev1).epoch_seq, epoch_before);
+    drop(dev1);
+
+    account_db(&did, dev1_id)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                "web.unfinished_device_removals",
+                &json!({ dev2_id: real_hex }).to_string(),
+                2,
+            )
+        })
+        .unwrap();
+    let dev1 = open_client(&did, dev1_id).await;
+    let retry_report: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(retry_report.ds_revoked);
+    assert!(retry_report.pds_record_deleted);
+    assert!(retry_report.labyrinth_rotated);
+    assert!(archive_status(&dev1).epoch_seq > epoch_before);
+
+    drop(dev1);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
+/// A pre-existing duplicate `blue.catbird.chat.deviceRevocation` record on the PDS signed by an
+/// unverified DS-only key must be rejected (`pds_record_deleted == false`), whereas a duplicate
+/// record signed by a PDS-verified sibling key is accepted on retry.
+#[wasm_bindgen_test]
+async fn revoke_device_rejects_forged_duplicate_pds_revocation_signed_by_unverified_ds_key() {
+    let _fx = install_fixture();
+    let did = make_did("wave2forgedrev");
+    let dev1_id = "00000000-0000-4000-8000-000000000521";
+    let dev2_id = "00000000-0000-4000-8000-000000000522";
+    let rogue_dev_id = "00000000-0000-4000-8000-000000000529";
+
+    let dev1 = open_client(&did, dev1_id).await;
+    let _ = enroll(&dev1).await;
+    dev1.enable_labyrinth_live().await.unwrap();
+    let _bootstrap = dev1.create_recovery_code_live().await.unwrap();
+    let dev2 = open_client(&did, dev2_id).await;
+    let _ = enroll(&dev2).await;
+    dev1.approve_device(dev2_id.into()).await.unwrap();
+    let _ = enroll(&dev2).await;
+    drop(dev2);
+
+    // Inject an unverified DS-only device (present in `getOwnDevices`, absent from PDS
+    // `blue.catbird.chat.device`) and plant a duplicate `deviceRevocation` signed by that key.
+    let rogue_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    let rogue_pk = rogue_signer.public().to_vec();
+    let forged_create = chat_wire::build_pds_device_revocation_create_record_body_at(
+        &did,
+        rogue_dev_id,
+        dev2_id,
+        "2026-11-16T00:00:00.000Z",
+        &rogue_signer,
+        Some("revoked_by_sibling"),
+    )
+    .unwrap();
+    let forged_create_json: Value = serde_json::from_slice(&forged_create).unwrap();
+    let forged_record = canonical_record(&forged_create_json["record"]).unwrap();
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        w.ds_devices
+            .entry(did.clone())
+            .or_default()
+            .push(EnrolledDevice {
+                device_id: rogue_dev_id.to_owned(),
+                key_id: hex::encode(&Sha256::digest(&rogue_pk)[..16]),
+                signature_public_key_b64: STANDARD.encode(&rogue_pk),
+                signature_public_key: rogue_pk,
+                auth_generation: 1,
+                status: "active".to_owned(),
+                dr_revision: 0,
+                key_packages: Vec::new(),
+                joined_seq: 1,
+                removed_seq: None,
+                revoked_at: None,
+            });
+        w.forged_duplicate_device_revocation
+            .insert((did.clone(), dev2_id.to_owned()), forged_record);
+    });
+
+    // DS revocation completes, but the forged duplicate PDS record must NOT be accepted as
+    // verified (`pds_record_deleted == false`).
+    let forged_report: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(forged_report.ds_revoked);
+    assert!(
+        !forged_report.pds_record_deleted,
+        "duplicate PDS deviceRevocation signed by unverified DS key must not be accepted"
+    );
+
+    // Removing the forged record and retrying publishes a valid PDS revocation signed by `dev1`,
+    // and a subsequent retry accepts the duplicate signed by the PDS-verified `dev1` key even
+    // though `dev2` is now already revoked on both DS and PDS.
+    WORLD.with(|c| {
+        c.borrow_mut()
+            .forged_duplicate_device_revocation
+            .remove(&(did.clone(), dev2_id.to_owned()));
+    });
+    let published: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(published.pds_record_deleted);
+
+    let retry: DeviceRevocationReport =
+        serde_wasm_bindgen::from_value(dev1.revoke_device(dev2_id.into()).await.unwrap()).unwrap();
+    assert!(retry.pds_record_deleted);
+
+    drop(dev1);
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev1_id));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&did, dev2_id));
+}
+
 // The transcript is in catbird-sim, which is not published, so a clean checkout cannot build this.
 // With that repository beside this one, run it with `--features catbird-sim-fixtures`.
 #[cfg(feature = "catbird-sim-fixtures")]
@@ -4544,4 +4874,86 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .as_string()
         .unwrap_or_default()
         .contains("wire_digest_blake3 mismatch"));
+}
+
+#[wasm_bindgen_test]
+fn wave2_serde_json_raw_value_regressions() {
+    use catbird_mls_web::verify_golden_transcript_json;
+
+    // 1. Deeply nested `$serde_json::private::RawValue` payload must be rejected gracefully
+    //    without overflowing the WASM stack (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+    let depth = 512;
+    let mut nested_raw_value = String::with_capacity(depth * 40);
+    for _ in 0..depth {
+        nested_raw_value.push_str(r#"{"$serde_json::private::RawValue":"#);
+    }
+    nested_raw_value.push_str("null");
+    for _ in 0..depth {
+        nested_raw_value.push('}');
+    }
+    assert!(
+        verify_golden_transcript_json(&nested_raw_value).is_err(),
+        "nested $serde_json::private::RawValue payload must fail closed"
+    );
+
+    // 2. `verify_golden_transcript_json` must preserve exact non-alphabetical key order in
+    //    `wire_frames` when computing `wire_digest_blake3` without `serde_json/raw_value`.
+    let wire_frames_raw = concat!(
+        r#"[{"url":"https://ds.example/xrpc/test","status":200,"seq":1,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let wire_digest = blake3::hash(wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let post_state_bytes = serde_json::to_vec(&json!({
+        "conversations": [],
+        "devices": [],
+        "assertions": {},
+    }))
+    .unwrap();
+    let post_state_digest = blake3::hash(&post_state_bytes).to_hex().to_string();
+    let synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"raw-order","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        wire_frames_raw, wire_digest, post_state_digest
+    );
+    let report_js =
+        verify_golden_transcript_json(&synthetic).expect("verify synthetic golden transcript");
+    let report: Value = serde_wasm_bindgen::from_value(report_js).unwrap();
+    assert_eq!(report["index"], 1);
+    assert_eq!(report["wireFrameCount"], 1);
+    assert_eq!(report["wireDigestBlake3"], wire_digest);
+
+    // 3. Duplicate fields inside a `wire_frames` entry (e.g. two `seq` entries) must still be
+    //    rejected by the typed `GoldenWireFrameView` decoder rather than silently deduplicated
+    //    through `serde_json::Value`.
+    let dup_wire_frames_raw = concat!(
+        r#"[{"seq":1,"seq":2,"url":"https://ds.example/xrpc/test","status":200,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let dup_wire_digest = blake3::hash(dup_wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let dup_synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"dup-frame-field","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        dup_wire_frames_raw, dup_wire_digest, post_state_digest
+    );
+    let dup_err = verify_golden_transcript_json(&dup_synthetic)
+        .expect_err("duplicate frame field in wire_frames must fail closed");
+    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    assert!(
+        dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
+        "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
 }

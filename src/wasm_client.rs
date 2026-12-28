@@ -914,13 +914,39 @@ impl WasmMlsClient {
     }
 
     /// Publish an MLS-authenticated policy change. The control message itself never enters
-    /// history backup, while its sequenced setting applies to later messages.
+    /// history backup, while its sequenced setting applies to later messages. Any active
+    /// member (including either peer in a direct conversation) may tighten backup to off;
+    /// loosening backup to on requires a verified active admin in the stored roster.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
     pub async fn set_history_backup_enabled(
         &self,
         conversation_id: String,
         enabled: bool,
     ) -> Result<JsValue, JsValue> {
+        let canonical_cid = uuid_v4(&conversation_id)
+            .ok_or_else(|| {
+                mls_to_js_err(MLSError::invalid_input("conversationId must be a UUIDv4"))
+            })?
+            .to_string();
+        if enabled {
+            let db = self.require_db_mls().map_err(mls_to_js_err)?;
+            let roster = crate::wasm_client_sync::stored_roster(db.backend(), &canonical_cid)
+                .map_err(mls_to_js_err)?;
+            if !crate::security_policy::is_verified_active_admin(roster.as_ref(), &self.account_did)
+            {
+                let err = if roster.is_none() {
+                    MLSError::RosterUnverified {
+                        conversation_id: canonical_cid,
+                    }
+                } else {
+                    MLSError::insufficient_permissions(format!(
+                        "{} is not an active admin of {canonical_cid}",
+                        self.account_did
+                    ))
+                };
+                return Err(mls_to_js_err(err));
+            }
+        }
         let frame = serde_json::json!({
             "version": 1,
             "messageType": "system",
@@ -931,7 +957,7 @@ impl WasmMlsClient {
         });
         let row = self
             .send_message_impl(
-                &conversation_id,
+                &canonical_cid,
                 &uuid::Uuid::new_v4().to_string(),
                 &frame.to_string(),
             )
@@ -1815,7 +1841,7 @@ struct GoldenTranscriptRawEnvelope {
     slug: String,
     category: String,
     seed: u64,
-    wire_frames: Box<serde_json::value::RawValue>,
+    wire_frames: serde_json::Value,
     wire_digest_blake3: String,
     conversations: serde_json::Value,
     devices: serde_json::Value,
@@ -1999,7 +2025,10 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_bytes = minify_validated_json_raw(env.wire_frames.get());
+    let wire_frames_raw =
+        crate::security_policy::extract_top_level_json_field_raw(raw_json, "wire_frames")
+            .map_err(|e| JsValue::from_str(&format!("extract wire_frames raw slice: {e}")))?;
+    let wire_bytes = minify_validated_json_raw(wire_frames_raw);
     let computed_wire_blake3 = blake3::hash(&wire_bytes).to_hex().to_string();
     if computed_wire_blake3 != env.wire_digest_blake3 {
         return Err(JsValue::from_str(&format!(
@@ -2022,9 +2051,8 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_frames_val: serde_json::Value = serde_json::from_str(env.wire_frames.get())
-        .map_err(|e| JsValue::from_str(&format!("parse wire_frames value: {e}")))?;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(env.wire_frames.get())
+    let wire_frames_val = env.wire_frames;
+    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(wire_frames_raw)
         .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
     let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
         .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;

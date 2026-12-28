@@ -1752,26 +1752,21 @@ impl WasmMlsClient {
             }
         }
 
-        let resp = match self
-            .http
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
+        let out = match crate::wasm_client_sync::send_bounded_http(
+            self.http.get(&url).header("Accept", "application/json"),
+            MAX_WITNESS_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
         {
-            Ok(resp) => resp,
+            Ok(out) => out,
             Err(_) => return Ok(WitnessCrossCheckReport::default()),
         };
-        if !resp.status().is_success() {
+        if !(200..300).contains(&out.status) {
             return Ok(WitnessCrossCheckReport::default());
         }
-        let Ok(body) = resp.bytes().await else {
-            return Ok(WitnessCrossCheckReport::default());
-        };
-        if body.len() > MAX_WITNESS_RESPONSE_BYTES {
-            return Ok(WitnessCrossCheckReport::default());
-        }
-        let Ok(snapshot) = serde_json::from_slice::<WitnessActorSnapshot>(&body) else {
+        let Ok(snapshot) = serde_json::from_slice::<WitnessActorSnapshot>(&out.body) else {
             return Ok(WitnessCrossCheckReport::default());
         };
 

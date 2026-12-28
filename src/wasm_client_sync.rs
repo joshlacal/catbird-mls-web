@@ -8775,27 +8775,10 @@ impl WasmMlsClient {
             .to_owned();
 
         if event_type.ends_with("typingEvent") {
-            let cid = payload
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let sender_did = payload
-                .pointer("/signedTyping/body/actorDid")
-                .or_else(|| payload.get("actorDid"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let is_typing = payload
-                .pointer("/signedTyping/body/isTyping")
-                .or_else(|| payload.get("isTyping"))
-                .and_then(Value::as_bool);
-            return Ok(json!({
-                "eventType": event_type,
-                "conversationId": cid,
-                "applied": 0u32,
-                "usedInlineEntry": false,
-                "typingSenderDid": sender_did,
-                "isTyping": is_typing,
-            }));
+            return Ok(crate::interaction_wire::parse_typing_event_payload(
+                &event_type,
+                payload,
+            ));
         }
         if event_type.ends_with("watermarkEvent") {
             return Ok(json!({

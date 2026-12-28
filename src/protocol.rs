@@ -132,6 +132,48 @@ pub fn validate_local_state_generation(
     Ok(LocalStateOpenAction::OpenExisting)
 }
 
+/// Summary of an account-wide `OwnerMailbox` archive restore pass, matching desktop
+/// `catmos`'s `LabyrinthArchiveRestoreSummary` JSON contract.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LabyrinthArchiveRestoreSummary {
+    pub conversations_discovered: u32,
+    pub conversations_restored: u32,
+    pub messages_restored: u32,
+    pub errors: Vec<String>,
+}
+
+/// Merge candidate conversation IDs from local conversations, `conversation_kind:*`
+/// `account_meta` keys, and `OwnerMailbox` read states into a deterministic deduplicated list.
+pub fn collect_archive_candidate_conversation_ids(
+    local_ids: impl IntoIterator<Item = String>,
+    account_meta_kind_keys: impl IntoIterator<Item = String>,
+    read_state_ids: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for id in local_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            ids.insert(trimmed.to_owned());
+        }
+    }
+    for key in account_meta_kind_keys {
+        if let Some(cid) = key.strip_prefix("conversation_kind:") {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_owned());
+            }
+        }
+    }
+    for id in read_state_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            ids.insert(trimmed.to_owned());
+        }
+    }
+    ids.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +454,48 @@ mod tests {
             .expect_err("incomplete legacy schema must be rejected");
         assert_eq!(partial.found_format, 0);
         assert_eq!(partial.found_generation, None);
+    }
+
+    #[test]
+    fn collect_archive_candidate_conversation_ids_merges_and_deduplicates() {
+        let candidates = collect_archive_candidate_conversation_ids(
+            vec![
+                " convo-b ".to_string(),
+                "".to_string(),
+                "convo-a".to_string(),
+            ],
+            vec![
+                "conversation_kind:convo-c".to_string(),
+                "conversation_kind: convo-a ".to_string(),
+                "conversation_kind:   ".to_string(),
+                "other_meta:ignored".to_string(),
+            ],
+            vec![
+                "convo-d".to_string(),
+                "convo-b".to_string(),
+                "  ".to_string(),
+            ],
+        );
+        assert_eq!(candidates, vec!["convo-a", "convo-b", "convo-c", "convo-d"]);
+    }
+
+    #[test]
+    fn archive_restore_summary_serializes_as_camel_case() {
+        let summary = LabyrinthArchiveRestoreSummary {
+            conversations_discovered: 3,
+            conversations_restored: 2,
+            messages_restored: 17,
+            errors: vec!["convo-3: timeout".to_string()],
+        };
+        let value = serde_json::to_value(&summary).expect("serialize summary");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "conversationsDiscovered": 3,
+                "conversationsRestored": 2,
+                "messagesRestored": 17,
+                "errors": ["convo-3: timeout"],
+            })
+        );
     }
 }

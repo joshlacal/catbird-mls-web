@@ -2127,6 +2127,29 @@ impl SqliteConn {
         .map_err(map_wasm_mls_err)
     }
 
+    /// List all `(key, value_json)` rows in `account_meta` whose key starts with `prefix`.
+    pub fn list_account_meta_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, catbird_mls::MLSError> {
+        let rows = self
+            .query_text(
+                "SELECT key, value_json FROM account_meta \
+                 WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key ASC",
+                &[(1, prefix)],
+                2,
+            )
+            .map_err(map_wasm_mls_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|mut r| {
+                let value = r.pop().flatten()?;
+                let key = r.pop().flatten()?;
+                Some((key, value))
+            })
+            .collect())
+    }
+
     /// Upgrade earlier browser databases that removed display rows but retained receipt-backed
     /// decrypted frames. The caller commits the scrub and its completion flag together.
     pub fn repair_legacy_erasure_evidence(&self, ts: i64) -> Result<(), catbird_mls::MLSError> {

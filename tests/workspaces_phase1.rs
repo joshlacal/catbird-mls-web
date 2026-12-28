@@ -286,4 +286,27 @@ fn security_parity_binding_transition_timeline_and_join_add_guard() {
         ),
         JoinAddAdmissionDecision::Refused { .. }
     ));
+
+    // Burst-join recovery parity (#88/#89): once the server lists this device's own leaf
+    // (`holds_leaf == true`), an open `joinAdd`/`add` record is superseded so
+    // `ensure_own_leaf_recovery` falls through to `replace`, whereas `replace` stays open.
+    use catbird_mls::client::chat_wire::own_leaf_recovery_superseded_by_own_leaf;
+    let join_add = json!({ "recoveryKind": "joinAdd" });
+    let add = json!({ "recoveryKind": "add" });
+    let missing_kind = json!({});
+    let replace = json!({ "recoveryKind": "replace" });
+    assert!(!own_leaf_recovery_superseded_by_own_leaf(&join_add, false));
+    assert!(!own_leaf_recovery_superseded_by_own_leaf(&add, false));
+    assert!(!own_leaf_recovery_superseded_by_own_leaf(
+        &missing_kind,
+        false
+    ));
+    assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, false));
+    assert!(own_leaf_recovery_superseded_by_own_leaf(&join_add, true));
+    assert!(own_leaf_recovery_superseded_by_own_leaf(&add, true));
+    assert!(own_leaf_recovery_superseded_by_own_leaf(
+        &missing_kind,
+        true
+    ));
+    assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, true));
 }

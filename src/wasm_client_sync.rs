@@ -4623,6 +4623,11 @@ impl WasmMlsClient {
             return Ok(());
         }
         let db = self.require_db_mls()?;
+        let holds_leaf = state["leaves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let key = chat_wire::own_leaf_recovery_key(cid);
         let now = now_ms();
         let record = db
@@ -4630,16 +4635,12 @@ impl WasmMlsClient {
             .get_account_meta(&key)?
             .map(|raw| serde_json::from_str::<Value>(&raw))
             .transpose()?;
-        if record
-            .is_some_and(|record| chat_wire::own_leaf_recovery_open(&record, &current, cid, now))
-        {
+        if record.is_some_and(|record| {
+            !chat_wire::own_leaf_recovery_superseded_by_own_leaf(&record, holds_leaf)
+                && chat_wire::own_leaf_recovery_open(&record, &current, cid, now)
+        }) {
             return Ok(());
         }
-        let holds_leaf = state["leaves"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let recovery_kind = if holds_leaf { "replace" } else { "add" };
         let own_admission_proof: Option<Value> = if recovery_kind == "add" {
             db.backend()
@@ -4679,9 +4680,11 @@ impl WasmMlsClient {
                 &current,
             )?,
             Err(error) => match refusal_code(&error).as_deref() {
-                Some("LeafRecoveryAlreadyOpen") => {
-                    json!({ "boundCoordinate": current, "expiresAtMs": now + 300_000 })
-                }
+                Some("LeafRecoveryAlreadyOpen") => json!({
+                    "boundCoordinate": current,
+                    "recoveryKind": recovery_kind,
+                    "expiresAtMs": now + 300_000,
+                }),
                 Some("StaleCoordinates") => return Ok(()),
                 _ => return Err(error),
             },

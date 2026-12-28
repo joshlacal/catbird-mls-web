@@ -1,5 +1,5 @@
 {
-  "coreRevision": "d42e937b35fc5611e6ac3e2cd7d9f70c7f0b0db6",
+  "coreRevision": "d21a6c5460f4ad8d06c350149d4483a1a975ee6c",
   "artifacts": [
     {
       "target": "src/generated/blue.catbird.chat.defs.json",
@@ -26,7 +26,7 @@
     }
   ],
   "wasmPackage": {
-    "coreRevision": "d42e937b35fc5611e6ac3e2cd7d9f70c7f0b0db6",
+    "coreRevision": "d21a6c5460f4ad8d06c350149d4483a1a975ee6c",
     "catbirdAtprotoRevision": "50cef8447a46bbd53d78ee069868c7672f964950",
     "labyrinthRevision": "5d8836571cb256a34945c00a15f5414379fad3a5",
     "petrelRevision": "e3c7df15838a70c047e57b8998be92f7414e4a7b",
@@ -35,7 +35,7 @@
     "files": {
       "catbird_mls_web.d.ts": "c22fc71b73558bafa42743777f1362140b32d53e80bc58baa882e952504ffcf7",
       "catbird_mls_web.js": "3bf21d19ad27ea40164bbeecd7b0400690909e4e284c123bf63fac5713a07f41",
-      "catbird_mls_web_bg.wasm": "115d7efc2a95689089ab4a8f109bbfbedd861454b0f00e04798c09954309e920",
+      "catbird_mls_web_bg.wasm": "7b5f6d4625a6867531b7c845aa14e0e7e478ef51b7dd8efcae9ddda56cda8cc5",
       "catbird_mls_web_bg.wasm.d.ts": "0f3e8ea7cd193b0979049ba91aba9a6b0ebb3f163102f05fb982158c76c56fc3",
       "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
     }

@@ -1319,9 +1319,9 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
 }
 
 impl WasmMlsClient {
-    pub(crate) fn effective_auth_token(&self) -> Option<String> {
+    pub(crate) fn effective_auth_token(&self) -> Option<zeroize::Zeroizing<String>> {
         if self.petrel_auth.borrow().is_some() {
-            return Some("__petrel_oauth__".to_string());
+            return Some(zeroize::Zeroizing::new("__petrel_oauth__".to_string()));
         }
         if let Some(tok) = self
             .auth_token
@@ -1342,7 +1342,7 @@ impl WasmMlsClient {
         Some(uuid.hyphenated().to_string())
     }
 
-    pub(crate) fn live_session(&self) -> Option<(String, String)> {
+    pub(crate) fn live_session(&self) -> Option<(zeroize::Zeroizing<String>, String)> {
         Some((
             self.effective_auth_token()?,
             self.canonical_uuid_v4_device_id()?,
@@ -1350,7 +1350,9 @@ impl WasmMlsClient {
     }
 
     /// Live session for sends and group creation; there is no local-only fallback.
-    pub(crate) fn require_live_session(&self) -> Result<(String, String), MLSError> {
+    pub(crate) fn require_live_session(
+        &self,
+    ) -> Result<(zeroize::Zeroizing<String>, String), MLSError> {
         let device = self
             .canonical_uuid_v4_device_id()
             .ok_or_else(|| MLSError::invalid_input("device_id must be a UUIDv4"))?;

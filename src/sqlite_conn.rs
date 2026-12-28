@@ -11,6 +11,7 @@
 
 use sqlite_wasm_rs::*;
 use std::ffi::CString;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -973,10 +974,13 @@ impl SqliteConn {
                 "database key must be 64 hexadecimal characters".into(),
             ));
         }
-        let decoded_key = hex::decode(key)
-            .map_err(|e| WasmSqliteError::Serialization(format!("invalid hex key: {e}")))?;
-        let mut key_bytes = [0u8; 32];
+        let decoded_key = Zeroizing::new(
+            hex::decode(key)
+                .map_err(|e| WasmSqliteError::Serialization(format!("invalid hex key: {e}")))?,
+        );
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         key_bytes.copy_from_slice(&decoded_key);
+        drop(decoded_key);
 
         if OPEN_DATABASES.with(|paths| paths.borrow().contains(db_path)) {
             return Err(WasmSqliteError::Sqlite {
@@ -1031,8 +1035,13 @@ impl SqliteConn {
         // recovery and flushes the OPFS slot header when unlinking the rollback journal;
         // opfs_sector512_vfs keeps JOURNAL_HDR_SZ = 512 != page_size so sqlite3mc never
         // encrypts multi-chunk rollback journal headers.
-        let init_pragmas = catbird_mls::storage::wasm_sqlite3mc_init_pragmas(&key_bytes);
-        conn.exec_raw(&init_pragmas)?;
+        let init_pragmas = Zeroizing::new(catbird_mls::storage::wasm_sqlite3mc_init_pragmas(
+            &key_bytes,
+        ));
+        drop(key_bytes);
+        let pragma_res = conn.exec_raw_secret(&init_pragmas);
+        drop(init_pragmas);
+        pragma_res?;
         // Force key validation now, before callers can reserve remote work.
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
         // Ensure the unified 15-table schema (`Spec §6.1`) and enforce the
@@ -1185,10 +1194,13 @@ impl SqliteConn {
                 "database key must be 64 hexadecimal characters".into(),
             ));
         }
-        let decoded_key = hex::decode(key)
-            .map_err(|e| WasmSqliteError::Serialization(format!("invalid hex key: {e}")))?;
-        let mut key_bytes = [0u8; 32];
+        let decoded_key = Zeroizing::new(
+            hex::decode(key)
+                .map_err(|e| WasmSqliteError::Serialization(format!("invalid hex key: {e}")))?,
+        );
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         key_bytes.copy_from_slice(&decoded_key);
+        drop(decoded_key);
 
         let mut db: *mut sqlite3 = std::ptr::null_mut();
         // SAFETY: `c":memory:"` is a static NUL-terminated C string, `&mut db` is a valid out-
@@ -1218,8 +1230,12 @@ impl SqliteConn {
             db,
             db_path: ":memory:".to_owned(),
         };
-        let init_pragmas = catbird_mls::storage::wasm_sqlite3mc_init_pragmas(&key_bytes);
-        let _ = conn.exec_raw(&init_pragmas);
+        let init_pragmas = Zeroizing::new(catbird_mls::storage::wasm_sqlite3mc_init_pragmas(
+            &key_bytes,
+        ));
+        drop(key_bytes);
+        let _ = conn.exec_raw_secret(&init_pragmas);
+        drop(init_pragmas);
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
         conn.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
         conn.stamp_local_state_generation()?;
@@ -1286,6 +1302,38 @@ impl SqliteConn {
                 std::ptr::null_mut(),
             )
         };
+        if ret != SQLITE_OK {
+            return Err(self.last_error(ret));
+        }
+        Ok(())
+    }
+
+    /// Execute a SQL statement containing secret key material (such as `PRAGMA key`)
+    /// using a `Zeroizing` NUL-terminated buffer so the copy passed to C SQLite is
+    /// wiped immediately after `sqlite3_exec` returns, even on error paths.
+    fn exec_raw_secret(&self, sql: &str) -> Result<(), WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        if sql.as_bytes().contains(&0) {
+            return Err(WasmSqliteError::Serialization(
+                "interior NUL byte in SQL statement".into(),
+            ));
+        }
+        let mut buf = Zeroizing::new(Vec::with_capacity(sql.len() + 1));
+        buf.extend_from_slice(sql.as_bytes());
+        buf.push(0);
+        // SAFETY: `self.db` is an open `sqlite3*`, `buf` contains no interior NULs and is
+        // NUL-terminated, and optional callback/errmsg pointers are null.
+        let ret = unsafe {
+            sqlite3_exec(
+                self.db,
+                buf.as_ptr().cast(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        drop(buf);
         if ret != SQLITE_OK {
             return Err(self.last_error(ret));
         }

@@ -175,7 +175,7 @@ impl StateVault for WasmArchiveVault {
 pub(crate) struct WebArchiveGateway {
     pub(crate) client: WasmMlsClient,
     pub(crate) db: WasmAccountDb<Rc<SqliteConn>>,
-    pub(crate) session_token: String,
+    pub(crate) session_token: Zeroizing<String>,
     pub(crate) device_id: String,
     pub(crate) signer: Arc<WebArchiveSigner>,
     pub(crate) verified_inventories: RefCell<BTreeMap<String, VerifiedArchiveInventory>>,
@@ -626,7 +626,7 @@ impl PublicRepoBackend for WebArchiveGateway {
 struct WasmLocalConversationAuthority {
     client: WasmMlsClient,
     db: WasmAccountDb<Rc<SqliteConn>>,
-    session_token: String,
+    session_token: Zeroizing<String>,
     tombstoned_pds_dids: std::sync::Mutex<BTreeSet<String>>,
     preverified_deleted_dids: BTreeMap<String, u64>,
 }
@@ -2039,7 +2039,7 @@ impl WasmMlsClient {
     ) -> Result<OtcInitiatedSession, MLSError> {
         let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
             .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
-        let code_digest: [u8; 32] = Sha256::digest(parsed.as_str().as_bytes()).into();
+        let code_digest = Zeroizing::new(Sha256::digest(parsed.as_str().as_bytes()).into());
         let now_u64 = now_ms().max(0) as u64;
         let (initiator, session_id_hex, expires_at_ms, ek_len) = self
             .wasm_archive_deps()?
@@ -2196,7 +2196,7 @@ impl WasmMlsClient {
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            match pending.finished_reply_digest {
+            match pending.finished_reply_digest.as_ref() {
                 Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
                     *guard = None;
                     return Err(MLSError::InvalidState(
@@ -2204,7 +2204,7 @@ impl WasmMlsClient {
                             .into(),
                     ));
                 }
-                _ => pending.finished_reply_digest = Some(reply_digest),
+                _ => pending.finished_reply_digest = Some(Zeroizing::new(reply_digest)),
             }
             pending.initiator.clone()
         };

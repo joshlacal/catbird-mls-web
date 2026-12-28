@@ -357,13 +357,14 @@ pub(crate) fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Resu
     let entry = answer
         .get("entry")
         .ok_or_else(|| refused("missing entry".into()))?;
-    let submitted_signed = serde_json::to_vec(&chat_wire::normalize_signed_mutation_presentation(
-        signed, kind,
-    )?)?;
-    let returned_signed = serde_json::to_vec(&chat_wire::normalize_signed_mutation_presentation(
-        &entry["signedRequest"],
-        kind,
-    )?)?;
+    let submitted_signed = serde_json::to_vec(
+        &chat_wire::normalize_signed_mutation_presentation(signed, kind)
+            .map_err(|e| refused(format!("submitted signedRequest: {e}")))?,
+    )?;
+    let returned_signed = serde_json::to_vec(
+        &chat_wire::normalize_signed_mutation_presentation(&entry["signedRequest"], kind)
+            .map_err(|e| refused(format!("entry signedRequest: {e}")))?,
+    )?;
     let body = &signed["body"];
     let expected_coordinate = body
         .get("next")
@@ -372,11 +373,38 @@ pub(crate) fn verify_own_entry_answer(answer: &Value, submitted: &Value) -> Resu
         .or_else(|| body.get("prior"))
         .or_else(|| entry.get("next"))
         .ok_or_else(|| refused("signed request has no coordinate".into()))?;
+    let answer_coordinate = if kind == SignedMutationKind::LeaveRequest {
+        if answer
+            .pointer("/leaveRequest/leaveRequestId")
+            .and_then(Value::as_str)
+            != body["leaveRequestId"].as_str()
+            || answer
+                .pointer("/leaveRequest/requesterDid")
+                .and_then(Value::as_str)
+                != body["actorDid"].as_str()
+        {
+            return Err(refused(
+                "durableLeaveRequestResult leaveRequest does not match signed request".into(),
+            ));
+        }
+        answer
+            .pointer("/leaveRequest/prior")
+            .ok_or_else(|| refused("missing leaveRequest.prior coordinates".into()))?
+    } else {
+        answer
+            .get("coordinates")
+            .ok_or_else(|| refused("missing coordinates".into()))?
+    };
+    let canonical_answer_coord =
+        chat_wire::canonicalize_wire_coordinate(answer_coordinate, None)
+            .map_err(|e| refused(format!("invalid answer coordinates: {e}")))?;
+    let canonical_expected_coord =
+        chat_wire::canonicalize_wire_coordinate(expected_coordinate, None)
+            .map_err(|e| refused(format!("invalid expected coordinates: {e}")))?;
     if entry["$type"] != entry_kind
         || returned_signed != submitted_signed
         || entry["conversationId"] != expected_coordinate["conversationId"]
-        || chat_wire::canonicalize_wire_coordinate(&answer["coordinates"], None)?
-            != chat_wire::canonicalize_wire_coordinate(expected_coordinate, None)?
+        || canonical_answer_coord != canonical_expected_coord
     {
         return Err(refused(
             "its entry or coordinates are not this device's signed request".into(),
@@ -1628,6 +1656,7 @@ impl WasmMlsClient {
                 | CanonicalOperation::CreateConversation
                 | CanonicalOperation::AcceptConversation
                 | CanonicalOperation::RevokeInviteLink
+                | CanonicalOperation::RequestLeave
         )
         .then(|| serde_json::from_slice::<Value>(&request))
         .transpose()?;
@@ -1642,6 +1671,13 @@ impl WasmMlsClient {
         if let Some(submitted) = &own_request {
             let answer = match operation {
                 CanonicalOperation::CreateConversation => &answer_value["result"],
+                CanonicalOperation::RequestLeave => {
+                    answer_value.get("result").ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "unverified answer to own request: missing result".into(),
+                        )
+                    })?
+                }
                 _ => &answer_value,
             };
             verify_own_entry_answer(answer, submitted)?;
@@ -8370,7 +8406,7 @@ impl WasmMlsClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_verified_prior_leave_request(
+    pub(crate) async fn resolve_verified_prior_leave_request(
         &self,
         session_token: &str,
         sequencer_did: &str,

@@ -4448,6 +4448,7 @@ pub(crate) fn member_root_dids(group: &MlsGroup) -> Result<Vec<String>, MLSError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catbird_mls::MLSMessageType;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -4462,16 +4463,40 @@ mod tests {
             "hello"
         );
 
-        for raw_json in [
-            r#"{"foo":"bar"}"#,
-            r#"{"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"add"}}"#,
-        ] {
+        let unversioned_reaction = r#"{"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"add"}}"#;
+        // Direct decode through the pinned payload decoder rejects unversioned reaction JSON
+        // because `MLSMessagePayload` requires `version`, while versioned reaction JSON decodes
+        // as `MLSMessageType::Reaction`.
+        assert!(MLSMessagePayload::decode(unversioned_reaction.as_bytes()).is_err());
+        let versioned_reaction = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m-1","emoji":"❤️","action":"add"}}"#;
+        let decoded_versioned = MLSMessagePayload::decode(versioned_reaction.as_bytes())
+            .expect("versioned reaction JSON decodes");
+        assert_eq!(decoded_versioned.version, 1);
+        assert_eq!(decoded_versioned.message_type, MLSMessageType::Reaction);
+        assert_eq!(
+            decoded_versioned
+                .reaction
+                .as_ref()
+                .map(|r| (r.message_id.as_str(), r.emoji.as_str())),
+            Some(("m-1", "❤️"))
+        );
+
+        for raw_json in [r#"{"foo":"bar"}"#, unversioned_reaction, versioned_reaction] {
             let (display, frame) = canonical_labyrinth_frame_for_text(raw_json);
             let display_val: Value = serde_json::from_str(&display).unwrap();
             let frame_val: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(display_val["text"], raw_json);
             assert_eq!(frame_val["messageType"], "text");
             assert_eq!(frame_val["text"], raw_json);
+
+            // Round-trip the canonical frame through the pinned payload decoder: JSON-looking
+            // ordinary text (including Catmos's unversioned reaction JSON) stays `Text`.
+            let decoded = MLSMessagePayload::decode(frame.as_bytes())
+                .expect("canonical frame decodes via MLSMessagePayload");
+            assert_eq!(decoded.version, 1);
+            assert_eq!(decoded.message_type, MLSMessageType::Text);
+            assert_eq!(decoded.text.as_deref(), Some(raw_json));
+            assert!(decoded.reaction.is_none());
         }
     }
 

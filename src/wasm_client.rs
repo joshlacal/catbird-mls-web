@@ -98,13 +98,6 @@ pub(crate) struct CachedGroupPartridgeFloors {
         HashMap<String, Result<catbird_mls::client::PartridgeEpochFloorExt, String>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct CachedVerifiedPeerDirectory {
-    pub(crate) epoch: labyrinth::mailbox::EpochPublic,
-    pub(crate) devices: Vec<(String, Vec<u8>)>,
-    pub(crate) verified_at_ms: i64,
-}
-
 /// Only rooms currently being read or awaited need a lock. HTTP views of this client share it.
 #[derive(Clone, Default)]
 pub(crate) struct RoomSyncLocks(
@@ -155,8 +148,6 @@ pub struct WasmMlsClient {
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
-    pub(crate) verified_peer_directory_cache:
-        Rc<RefCell<HashMap<String, CachedVerifiedPeerDirectory>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
 }
@@ -253,7 +244,7 @@ impl WasmMlsClient {
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
         self.space_credential_cache.borrow_mut().clear();
-        self.clear_peer_caches();
+        self.pds_device_key_cache.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
         *self.pending_otc_initiator.borrow_mut() = None;
@@ -610,12 +601,16 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = approveDevice)]
     pub async fn approve_device(&self, target_device_id: String) -> Result<(), JsValue> {
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         let res = self
             .approve_device_impl(&target_device_id)
             .await
             .map_err(mls_to_js_err);
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         res
     }
 
@@ -626,7 +621,9 @@ impl WasmMlsClient {
         target_signature_public_key: &[u8],
         target_auth_generation: i64,
     ) -> Result<(), JsValue> {
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         let res = self
             .approve_device_with_key_impl(
                 &target_device_id,
@@ -635,7 +632,9 @@ impl WasmMlsClient {
             )
             .await
             .map_err(mls_to_js_err);
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         res
     }
 
@@ -677,12 +676,16 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = revokeDevice)]
     pub async fn revoke_device(&self, target_device_id: String) -> Result<JsValue, JsValue> {
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         let report = self
             .revoke_device_impl(&target_device_id)
             .await
             .map_err(mls_to_js_err)?;
-        self.invalidate_peer_caches_for(&self.account_did);
+        self.pds_device_key_cache
+            .borrow_mut()
+            .remove(&self.account_did);
         to_js_val(&report)
     }
 
@@ -1462,7 +1465,7 @@ impl WasmMlsClient {
         *self.warm_send_auth.borrow_mut() = None;
         self.warming_send_auth.set(false);
         self.space_credential_cache.borrow_mut().clear();
-        self.clear_peer_caches();
+        self.pds_device_key_cache.borrow_mut().clear();
         self.epoch_roster_cache.borrow_mut().clear();
         self.peer_floor_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
@@ -1485,16 +1488,6 @@ impl WasmMlsClient {
         self.peer_floor_cache
             .borrow_mut()
             .retain(|(gid, _), _| gid.as_slice() != group_id);
-    }
-
-    pub(crate) fn invalidate_peer_caches_for(&self, did: &str) {
-        self.pds_device_key_cache.borrow_mut().remove(did);
-        self.verified_peer_directory_cache.borrow_mut().remove(did);
-    }
-
-    pub(crate) fn clear_peer_caches(&self) {
-        self.pds_device_key_cache.borrow_mut().clear();
-        self.verified_peer_directory_cache.borrow_mut().clear();
     }
 
     #[doc(hidden)]
@@ -1645,7 +1638,6 @@ impl WasmMlsClient {
             warming_send_auth: Rc::new(std::cell::Cell::new(false)),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
-            verified_peer_directory_cache: Rc::new(RefCell::new(HashMap::new())),
             local_state_was_reset,
             pending_erasure_db_path: None,
         })

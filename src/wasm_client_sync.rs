@@ -2599,7 +2599,7 @@ impl WasmMlsClient {
             }
         }
         if pairs.is_empty() {
-            self.invalidate_peer_caches_for(did);
+            self.pds_device_key_cache.borrow_mut().remove(did);
         } else {
             let mut cache = self.pds_device_key_cache.borrow_mut();
             if cache.len() >= 256 && !cache.contains_key(did) {
@@ -2650,13 +2650,13 @@ impl WasmMlsClient {
         {
             Ok((Some(found), _)) => Ok(found),
             Ok((None, _)) => {
-                self.invalidate_peer_caches_for(did);
+                self.pds_device_key_cache.borrow_mut().remove(did);
                 Err(MLSError::insufficient_permissions(format!(
                     "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
                 )))
             }
             Err(err) => {
-                self.invalidate_peer_caches_for(did);
+                self.pds_device_key_cache.borrow_mut().remove(did);
                 Err(err)
             }
         }
@@ -3528,7 +3528,7 @@ impl WasmMlsClient {
             return Ok(0);
         };
         // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
-        self.clear_peer_caches();
+        self.pds_device_key_cache.borrow_mut().clear();
         if let Err(error) = self.retry_pending_wasm_archive_on_sync().await {
             tracing::warn!(
                 %error,
@@ -9674,9 +9674,9 @@ impl WasmMlsClient {
                     .or_else(|| entry.get("actorDid"))
                     .and_then(Value::as_str)
                 {
-                    self.invalidate_peer_caches_for(del_did);
+                    self.pds_device_key_cache.borrow_mut().remove(del_did);
                 } else {
-                    self.clear_peer_caches();
+                    self.pds_device_key_cache.borrow_mut().clear();
                 }
                 if let Some(reason) = self
                     .process_account_deletion_impl(
@@ -10485,7 +10485,7 @@ impl WasmMlsClient {
                 break;
             }
             if kind == SignedMutationKind::ResetActivation {
-                self.clear_peer_caches();
+                self.pds_device_key_cache.borrow_mut().clear();
                 self.apply_reset_activation(cid, &verified, entry_seq, canonical_dev_id)?;
                 pass.was_retired = true;
                 pass.max_seq = pass.max_seq.max(entry_seq);

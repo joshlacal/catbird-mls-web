@@ -69,9 +69,7 @@ use labyrinth::store::{MailboxDirectory, ThreadStore as _, TimeRange};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_archive_space::{VerifiedArchiveInventory, WASM_UNAUTHENTICATED_DENIAL};
-use crate::wasm_client::{
-    now_ms, CachedGroupPartridgeFloors, CachedVerifiedPeerDirectory, WasmMlsClient,
-};
+use crate::wasm_client::{now_ms, CachedGroupPartridgeFloors, WasmMlsClient};
 
 const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
 const MAILBOX_KEYS_RELAY: &str = "blue.catbird.partridge.getMailboxKeysRecord";
@@ -80,7 +78,6 @@ const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
 const MAX_CONCURRENT_PEER_RESOLUTIONS: usize = 6;
 const MAX_CONCURRENT_POST_FLUSH_ACKS: usize = 6;
 const MAX_PEER_FLOOR_CACHE_ENTRIES: usize = 512;
-const MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES: usize = 256;
 /// Removals that were started but whose backup key change is not known to be done, as device ID
 /// to hex chat public key.
 const UNFINISHED_DEVICE_REMOVALS: &str = "web.unfinished_device_removals";
@@ -838,7 +835,6 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
                 .await
                 .map_err(OrchestratorError::Mls)?;
             if tombstoned {
-                self.client.invalidate_peer_caches_for(did);
                 self.tombstoned_pds_dids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5019,6 +5015,10 @@ impl WasmMlsClient {
                 );
                 groups.entry(key).or_default().push((item_id, payload));
             }
+            let mut verified_peer_cache: BTreeMap<
+                String,
+                (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
+            > = BTreeMap::new();
             for ((cid, space, ..), items) in groups {
                 match self
                     .archive_group(
@@ -5028,6 +5028,7 @@ impl WasmMlsClient {
                         &signer,
                         &space,
                         &items,
+                        &mut verified_peer_cache,
                     )
                     .await
                 {
@@ -5089,59 +5090,6 @@ impl WasmMlsClient {
         first_error.map_or(Ok(flushed), Err)
     }
 
-    async fn resolve_verified_peer_directory_entry(
-        &self,
-        session_token: &str,
-        directory: &CompositeDirectory,
-        did: &str,
-    ) -> Result<Option<(EpochPublic, Vec<(String, Vec<u8>)>)>, MLSError> {
-        let lab =
-            |error: labyrinth::Error| MLSError::Cryptography(format!("Labyrinth archive: {error}"));
-        let epoch_opt = directory.latest(did).await.map_err(lab)?;
-        let Some(epoch) = epoch_opt else {
-            return Ok(None);
-        };
-        let devices = self
-            .verify_peer_device_keys_via_pds(session_token, did)
-            .await?;
-        if !devices
-            .iter()
-            .any(|(_, key)| *key == epoch.attestation.transport_public_key)
-            && !(did == self.account_did && self.is_own_epoch_awaiting_removal(&epoch)?)
-        {
-            return Err(MLSError::Cryptography(format!(
-                "[CB-18] epoch of {did} is not attested by one of its chat devices"
-            )));
-        }
-        Ok(Some((epoch, devices)))
-    }
-
-    fn cache_verified_peer_directory_entry(
-        &self,
-        did: &str,
-        epoch: &EpochPublic,
-        devices: &[(String, Vec<u8>)],
-        ts_ms: i64,
-    ) {
-        let mut cache = self.verified_peer_directory_cache.borrow_mut();
-        if cache.len() >= MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES && !cache.contains_key(did) {
-            cache.retain(|_, entry| {
-                crate::security_policy::is_pds_device_key_cache_fresh(ts_ms, entry.verified_at_ms)
-            });
-            if cache.len() >= MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES {
-                cache.clear();
-            }
-        }
-        cache.insert(
-            did.to_owned(),
-            CachedVerifiedPeerDirectory {
-                epoch: epoch.clone(),
-                devices: devices.to_vec(),
-                verified_at_ms: ts_ms,
-            },
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn archive_group(
         &self,
@@ -5151,6 +5099,7 @@ impl WasmMlsClient {
         signer: &Arc<WebArchiveSigner>,
         space: &str,
         items: &[(String, QueuedLabyrinthArchivePayload)],
+        verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
     ) -> Result<(u32, bool), MLSError> {
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
@@ -5163,85 +5112,71 @@ impl WasmMlsClient {
         let lab =
             |error: labyrinth::Error| MLSError::Cryptography(format!("Labyrinth archive: {error}"));
 
-        let now = now_ms();
         let mut active_member_dids: Vec<&str> =
             Vec::with_capacity(first.expected_member_dids.len());
-        let mut cached_by_did: HashMap<String, CachedVerifiedPeerDirectory> = HashMap::new();
         let mut uncached_dids: Vec<String> = Vec::new();
         let mut uncached_seen: BTreeSet<String> = BTreeSet::new();
-        {
-            let cache = self.verified_peer_directory_cache.borrow();
-            for did in &first.expected_member_dids {
-                let deletion = chat_wire::account_deletion_key(cid, did);
-                if db.backend().get_labyrinth_state(&deletion)?.is_some() {
-                    continue;
-                }
-                active_member_dids.push(did.as_str());
-                if let Some(cached) = cache.get(did).filter(|entry| {
-                    crate::security_policy::is_pds_device_key_cache_fresh(now, entry.verified_at_ms)
-                }) {
-                    cached_by_did.insert(did.clone(), cached.clone());
-                } else if uncached_seen.insert(did.clone()) {
-                    uncached_dids.push(did.clone());
-                }
+        for did in &first.expected_member_dids {
+            let deletion = chat_wire::account_deletion_key(cid, did);
+            if db.backend().get_labyrinth_state(&deletion)?.is_some() {
+                continue;
+            }
+            active_member_dids.push(did.as_str());
+            if !verified_peer_cache.contains_key(did) && uncached_seen.insert(did.clone()) {
+                uncached_dids.push(did.clone());
             }
         }
 
-        let resolved_uncached: Vec<(
-            String,
-            Result<Option<(EpochPublic, Vec<(String, Vec<u8>)>)>, MLSError>,
-        )> = stream::iter(uncached_dids)
-            .map(|did| async move {
-                let res = self
-                    .resolve_verified_peer_directory_entry(session_token, directory, &did)
+        if !uncached_dids.is_empty() {
+            let resolved_uncached: Vec<(
+                String,
+                Result<(Option<EpochPublic>, Vec<(String, Vec<u8>)>), MLSError>,
+            )> = stream::iter(uncached_dids)
+                .map(|did| async move {
+                    let res = async {
+                        let epoch_opt = directory.latest(&did).await.map_err(lab)?;
+                        let devices = if epoch_opt.is_some() {
+                            self.verify_peer_device_keys_via_pds(session_token, &did)
+                                .await?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((epoch_opt, devices))
+                    }
                     .await;
-                (did, res)
-            })
-            .buffer_unordered(MAX_CONCURRENT_PEER_RESOLUTIONS)
-            .collect()
-            .await;
-
-        let mut fresh_by_did: HashMap<String, Option<EpochPublic>> = HashMap::new();
-        let verified_ts = now_ms();
-        for (did, res) in resolved_uncached {
-            match res? {
-                Some((epoch, devices)) => {
-                    self.cache_verified_peer_directory_entry(&did, &epoch, &devices, verified_ts);
-                    fresh_by_did.insert(did, Some(epoch));
-                }
-                None => {
-                    fresh_by_did.insert(did, None);
-                }
+                    (did, res)
+                })
+                .buffer_unordered(MAX_CONCURRENT_PEER_RESOLUTIONS)
+                .collect()
+                .await;
+            for (did, res) in resolved_uncached {
+                verified_peer_cache.insert(did, res?);
             }
         }
 
         let mut recipients: Vec<(String, EpochPublic)> = Vec::new();
-        let mut recipient_from_cache: Vec<bool> = Vec::new();
         for did in active_member_dids {
-            if let Some(cached) = cached_by_did.get(did) {
-                if !cached
-                    .devices
-                    .iter()
-                    .any(|(_, key)| *key == cached.epoch.attestation.transport_public_key)
-                    && !(did == self.account_did
-                        && self.is_own_epoch_awaiting_removal(&cached.epoch)?)
-                {
-                    return Err(MLSError::Cryptography(format!(
-                        "[CB-18] epoch of {did} is not attested by one of its chat devices"
-                    )));
-                }
-                recipients.push((did.to_owned(), cached.epoch.clone()));
-                recipient_from_cache.push(true);
-            } else if let Some(Some(epoch)) = fresh_by_did.get(did) {
-                recipients.push((did.to_owned(), epoch.clone()));
-                recipient_from_cache.push(false);
-            } else {
+            let (epoch_opt, devices) = verified_peer_cache
+                .get(did)
+                .ok_or_else(|| MLSError::Internal(format!("missing resolved peer {did}")))?;
+            let Some(epoch) = epoch_opt else {
                 tracing::warn!(
                     conversation_id = cid,
                     did = %did,
                     "labyrinth: member never enrolled; excluded from the archive MEK"
                 );
+                continue;
+            };
+            if !devices
+                .iter()
+                .any(|(_, key)| *key == epoch.attestation.transport_public_key)
+                && !(did == self.account_did && self.is_own_epoch_awaiting_removal(epoch)?)
+            {
+                return Err(MLSError::Cryptography(format!(
+                    "[CB-18] epoch of {did} is not attested by one of its chat devices"
+                )));
             }
+            recipients.push((did.to_owned(), epoch.clone()));
         }
         if recipients.is_empty() {
             return Err(MLSError::Cryptography(
@@ -5249,32 +5184,8 @@ impl WasmMlsClient {
             ));
         }
 
-        for idx in 0..recipients.len() {
-            let (did, epoch) = &recipients[idx];
-            if let Err(floor_err) = self.check_mailbox_floor(did, epoch, None) {
-                if !recipient_from_cache[idx] {
-                    return Err(lab(floor_err));
-                }
-                // A cached directory entry may predate an MLS Commit that raised this peer's
-                // floor; evict and re-verify fresh before rejecting as a rollback.
-                let did_owned = did.clone();
-                self.invalidate_peer_caches_for(&did_owned);
-                let Some((fresh_epoch, fresh_devices)) = self
-                    .resolve_verified_peer_directory_entry(session_token, directory, &did_owned)
-                    .await?
-                else {
-                    return Err(lab(floor_err));
-                };
-                self.check_mailbox_floor(&did_owned, &fresh_epoch, None)
-                    .map_err(lab)?;
-                self.cache_verified_peer_directory_entry(
-                    &did_owned,
-                    &fresh_epoch,
-                    &fresh_devices,
-                    now_ms(),
-                );
-                recipients[idx].1 = fresh_epoch;
-            }
+        for (did, epoch) in &recipients {
+            self.check_mailbox_floor(did, epoch, None).map_err(lab)?;
         }
         let heads: Vec<[u8; 32]> = recipients.iter().map(|(_, epoch)| epoch.head).collect();
         let mek_key = format!("web.transport_mek:{cid}");
@@ -5591,7 +5502,6 @@ impl WasmMlsClient {
             warming_send_auth: Rc::clone(&self.warming_send_auth),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
-            verified_peer_directory_cache: Rc::clone(&self.verified_peer_directory_cache),
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
         }

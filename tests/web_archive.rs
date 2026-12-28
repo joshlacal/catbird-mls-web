@@ -146,6 +146,7 @@ export function faultDidDoc(did, fault) {
   }
 }
 export function publishRepoProof(uri, cid, proof) { fx.cids[uri] = cid; fx.proofs[uri] = proof; }
+export function deleteRecord(uri) { delete fx.records[uri]; delete fx.cids[uri]; delete fx.proofs[uri]; }
 export function recordJson(uri) { return JSON.stringify(fx.records[uri]); }
 export function publishMailboxKeys(did, record, cid, ownPds) {
   (ownPds ? fx.ownPds : fx.relay)[did] = {value: JSON.parse(record), cid};
@@ -163,6 +164,7 @@ extern "C" {
     fn publishDidDoc(did: &str, doc: &str);
     fn faultDidDoc(did: &str, fault: &str);
     fn publishRepoProof(uri: &str, cid: &str, proof: &str);
+    fn deleteRecord(uri: &str);
     fn recordJson(uri: &str) -> String;
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
     fn publishEpochHead(did: &str, epoch: &str);
@@ -329,17 +331,30 @@ impl labyrinth::sign::TransportSigner for Device<'_> {
     }
 }
 
-/// Epoch 0 of `did`, attested by its device, as `mailboxKeys/self` (on the own PDS or behind
+/// Epoch `seq` of `did`, attested by its device, as `mailboxKeys/self` (on the own PDS or behind
 /// the relay) and, with `ds_head`, as its `mls-ds` head.
-fn publish_epoch(
+fn publish_epoch_seq(
     did: &str,
     device: &SignatureKeyPair,
+    seq: u64,
+    previous: Option<([u8; 32], &MailboxKeys)>,
     seed: u8,
     own_pds: bool,
     ds_head: bool,
 ) -> (EpochPublic, MailboxKeys) {
-    let keys = MailboxKeys::derive(&[seed; 32], 0);
-    let epoch = EpochPublic::sign(did, 0, &keys, [seed; 32], None, None, &Device(device)).unwrap();
+    let keys = MailboxKeys::derive(&[seed; 32], seq);
+    let prev_head = previous.map(|(head, _)| head);
+    let prev_sig = previous.map(|(_, prev_keys)| &prev_keys.sig_secret);
+    let epoch = EpochPublic::sign(
+        did,
+        seq,
+        &keys,
+        [seed; 32],
+        prev_head,
+        prev_sig,
+        &Device(device),
+    )
+    .unwrap();
     let record = MailboxKeysRecord::from_public(&epoch, None, "2026-11-07T00:00:00.000Z".into());
     let value = serde_json::to_value(&record).unwrap();
     let cid = publish_record_proof(did, labyrinth::records::nsid::MAILBOX_KEYS, "self", &value);
@@ -349,6 +364,18 @@ fn publish_epoch(
         publishEpochHead(did, &serde_json::to_string(&head).unwrap());
     }
     (epoch, keys)
+}
+
+/// Epoch 0 of `did`, attested by its device, as `mailboxKeys/self` (on the own PDS or behind
+/// the relay) and, with `ds_head`, as its `mls-ds` head.
+fn publish_epoch(
+    did: &str,
+    device: &SignatureKeyPair,
+    seed: u8,
+    own_pds: bool,
+    ds_head: bool,
+) -> (EpochPublic, MailboxKeys) {
+    publish_epoch_seq(did, device, 0, None, seed, own_pds, ds_head)
 }
 
 fn sequencer_key() -> p256::ecdsa::SigningKey {
@@ -841,7 +868,7 @@ async fn flush_holds_old_mailbox_epoch_before_distributing_a_key() {
 }
 
 #[wasm_bindgen_test]
-async fn flush_caches_peer_floors_and_directory_invalidates_on_epoch_change_and_acks() {
+async fn flush_caches_peer_floors_invalidates_on_epoch_change_and_acks() {
     use catbird_mls::client::partridge_leaf_ext as floors;
     use catbird_mls::storage::{ConversationRow, OpenMlsKvProvider, OpenMlsKvStorage};
     use openmls::prelude::{
@@ -1018,16 +1045,15 @@ async fn flush_caches_peer_floors_and_directory_invalidates_on_epoch_change_and_
         1,
         "warm flush must perform zero MlsGroup::load SQLite calls"
     );
-    assert_eq!(
-        callCount("blue.catbird.partridge.getEpochHead"),
-        head_calls_after_cold,
-        "warm flush must reuse verified peer directory cache across consecutive flushes"
+    assert!(
+        callCount("blue.catbird.partridge.getEpochHead") > head_calls_after_cold,
+        "separate flushes must re-verify peer epoch heads fresh"
     );
-    assert_eq!(
-        callCount("blue.catbird.partridge.getMailboxKeysRecord"),
-        relay_calls_after_cold,
-        "warm flush must not re-fetch cached peer mailboxKeys record"
+    assert!(
+        callCount("blue.catbird.partridge.getMailboxKeysRecord") > relay_calls_after_cold,
+        "separate flushes must re-verify peer mailboxKeys records fresh"
     );
+    let head_calls_after_warm = callCount("blue.catbird.partridge.getEpochHead");
     assert_eq!(
         ackedSeq(cid),
         2,
@@ -1102,8 +1128,273 @@ async fn flush_caches_peer_floors_and_directory_invalidates_on_epoch_change_and_
         "MLS epoch change must trigger exactly one MlsGroup::load recomputation"
     );
     assert!(
-        callCount("blue.catbird.partridge.getEpochHead") > head_calls_after_cold,
-        "floor mismatch on cached peer must evict and re-verify directory fresh before rejecting"
+        callCount("blue.catbird.partridge.getEpochHead") > head_calls_after_warm,
+        "next flush must verify peer directory fresh before rejecting rolled-back epoch"
+    );
+    assert_eq!(
+        ackedSeq(cid),
+        2,
+        "I14: unflushed seq=3 must remain clamped out of acknowledgeEntries"
+    );
+    drop(client);
+    assert_eq!(queued_rows(&alice), 1);
+}
+
+#[wasm_bindgen_test]
+async fn flush_re_verifies_peer_mailbox_rotation_and_device_revocation_without_epoch_change() {
+    use catbird_mls::client::partridge_leaf_ext as floors;
+    use catbird_mls::storage::{ConversationRow, OpenMlsKvProvider, OpenMlsKvStorage};
+    use openmls::prelude::{
+        BasicCredential, CredentialWithKey, GroupId, KeyPackage, MlsGroup, MlsGroupCreateConfig,
+    };
+
+    let _fetch = install();
+    let (alice, bob) = (did("rotationalice"), did("rotationbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0150";
+    let mid1 = "00000000-0000-4000-8000-0000000d0151";
+    let mid2 = "00000000-0000-4000-8000-0000000d0152";
+    let mid3 = "00000000-0000-4000-8000-0000000d0153";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 21, true, true);
+    let (bob_epoch_0, bob_keys_0) = publish_epoch(&bob, &bob_signer, 22, false, true);
+
+    // Build a real 2-member MLS group whose local epoch stays UNCHANGED across all flushes.
+    let cs = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
+    let group_id_bytes = vec![0x55u8; 32];
+    let bob_genesis = floors::derive_partridge_genesis_id(&bob_epoch_0.head);
+    let bob_floor_v0 = floors::PartridgeEpochFloorExt {
+        genesis_id: bob_genesis,
+        epoch_floor: 0,
+        epoch_pk_hash: floors::derive_partridge_epoch_pk_hash(&bob_epoch_0.keys.enc.to_bytes()),
+    };
+    let bob_provider = openmls_libcrux_crypto::Provider::new().unwrap();
+    let bob_cred = CredentialWithKey {
+        credential: BasicCredential::new(format!("{bob}#{BOB_DEVICE}").into_bytes()).into(),
+        signature_key: bob_signer.public().into(),
+    };
+    let bob_kp =
+        floors::apply_partridge_leaf_ext_to_kp_builder(KeyPackage::builder(), Some(&bob_floor_v0))
+            .unwrap()
+            .build(cs, &bob_provider, &bob_signer, bob_cred)
+            .unwrap()
+            .key_package()
+            .clone();
+    let alice_cred = CredentialWithKey {
+        credential: BasicCredential::new(format!("{alice}#{ALICE_DEVICE}").into_bytes()).into(),
+        signature_key: alice_signer.public().into(),
+    };
+    let create_cfg = floors::apply_partridge_leaf_ext_to_group_config_builder(
+        MlsGroupCreateConfig::builder()
+            .ciphersuite(cs)
+            .use_ratchet_tree_extension(true),
+        None,
+    )
+    .unwrap()
+    .build();
+    let space = format!("at:space/{SEQUENCER}/blue.catbird.partridge.conversation/{cid}-0");
+    {
+        let db = account_db(&alice);
+        let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(db.backend())).unwrap();
+        let mut alice_group = MlsGroup::new_with_group_id(
+            &provider,
+            &alice_signer,
+            &create_cfg,
+            GroupId::from_slice(&group_id_bytes),
+            alice_cred,
+        )
+        .unwrap();
+        alice_group
+            .add_members(&provider, &alice_signer, &[bob_kp])
+            .unwrap();
+        alice_group.merge_pending_commit(&provider).unwrap();
+        let epoch_now = alice_group.epoch().as_u64() as i64;
+        db.write_tx(|tx| {
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: cid.to_string(),
+                group_id: group_id_bytes.clone(),
+                generation: 0,
+                epoch: epoch_now,
+                last_seq: 1,
+                sequencer_did: SEQUENCER.to_string(),
+                space_uri: Some(space.clone()),
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 1,
+            })
+        })
+        .unwrap();
+    }
+
+    // Flush #1: distributes MEK #1 wrapped to Bob's epoch 0.
+    queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid1,
+        1,
+        TEXT,
+        TEXT.to_string(),
+    );
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 1);
+    assert_eq!(client.peer_floor_group_load_count(), 1);
+    assert_eq!(ackedSeq(cid), 1);
+
+    let writes_after_1: Vec<Value> = serde_json::from_str(&spaceWrites()).unwrap();
+    assert_eq!(writes_after_1.len(), 2, "flush #1 writes MEK #1 + Batch #1");
+    let wire1: MekDistribution =
+        serde_json::from_value(writes_after_1[0]["writes"][0]["value"].clone()).unwrap();
+    let (record1, _) = wire1.to_record().unwrap();
+    let mek1 = labyrinth::mek::open(&record1, &bob, &bob_epoch_0, &bob_keys_0, None).unwrap();
+    let batch1: Batch =
+        serde_json::from_value(writes_after_1[1]["writes"][0]["value"].clone()).unwrap();
+    let sealed1 = batch1.to_messages().unwrap();
+    assert_eq!(sealed1[0].mek_id, record1.mek_id);
+    assert!(
+        labyrinth::message::open_sender_committed_with_binding(
+            &sealed1[0],
+            cid,
+            &mek1,
+            Some(&space)
+        )
+        .is_ok(),
+        "Bob must open batch #1 with epoch 0 keys"
+    );
+
+    // Peer update #1 (local MLS group epoch UNCHANGED): Bob independently rotates his mailbox to
+    // epoch 1. Flush #2 must re-fetch Bob's directory fresh, keep peer_floor_cache warm (0 extra
+    // MlsGroup::load calls), and wrap a new MEK #2 to Bob's rotated epoch 1 head.
+    let (bob_epoch_1, bob_keys_1) = publish_epoch_seq(
+        &bob,
+        &bob_signer,
+        1,
+        Some((bob_epoch_0.head, &bob_keys_0)),
+        22,
+        false,
+        true,
+    );
+    assert_ne!(bob_epoch_1.head, bob_epoch_0.head);
+    {
+        let db = WasmAccountDb::new(client.test_backend());
+        db.write_tx(|tx| {
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 2;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+        let queued2 = build_queued_own_send(
+            &alice,
+            &bob,
+            &alice_signer,
+            cid,
+            mid2,
+            2,
+            TEXT,
+            TEXT.to_string(),
+        );
+        db.write_tx(|tx| {
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: mid2.into(),
+                conversation_id: cid.into(),
+                group_id_hex: queued2.group_id_hex.clone(),
+                seq: 2,
+                payload_bytes: serde_json::to_vec(&queued2).unwrap(),
+                created_at_ms: queued2.created_at_ms,
+            })
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        client
+            .flush_labyrinth_queue_for_conversation(cid)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        client.peer_floor_group_load_count(),
+        1,
+        "local MLS group epoch did not change so peer_floor_cache must remain warm"
+    );
+    assert_eq!(ackedSeq(cid), 2);
+
+    let writes_after_2: Vec<Value> = serde_json::from_str(&spaceWrites()).unwrap();
+    assert_eq!(
+        writes_after_2.len(),
+        4,
+        "flush #2 must distribute a fresh MEK #2 for Bob's rotated mailbox + Batch #2"
+    );
+    let wire2: MekDistribution =
+        serde_json::from_value(writes_after_2[2]["writes"][0]["value"].clone()).unwrap();
+    let (record2, _) = wire2.to_record().unwrap();
+    assert_ne!(record2.mek_id, record1.mek_id);
+    assert!(
+        labyrinth::mek::open(&record2, &bob, &bob_epoch_0, &bob_keys_0, None).is_err(),
+        "new MEK #2 must not be wrapped for Bob's rotated-out epoch 0"
+    );
+    let mek2 = labyrinth::mek::open(&record2, &bob, &bob_epoch_1, &bob_keys_1, None)
+        .expect("Bob must open new MEK #2 with rotated epoch 1 keys");
+    let batch2: Batch =
+        serde_json::from_value(writes_after_2[3]["writes"][0]["value"].clone()).unwrap();
+    let sealed2 = batch2.to_messages().unwrap();
+    assert_eq!(sealed2[0].mek_id, record2.mek_id);
+    assert!(
+        labyrinth::message::open_sender_committed_with_binding(
+            &sealed2[0],
+            cid,
+            &mek2,
+            Some(&space)
+        )
+        .is_ok(),
+        "Bob must open batch #2 with rotated epoch 1 MEK"
+    );
+
+    // Peer update #2 (local MLS group epoch STILL UNCHANGED): Bob's chat device record is removed
+    // from PDS. Flush #3 must re-verify Bob's PDS device records fresh and refuse to distribute.
+    deleteRecord(&format!("at://{bob}/blue.catbird.chat.device/{BOB_DEVICE}"));
+    {
+        let db = WasmAccountDb::new(client.test_backend());
+        db.write_tx(|tx| {
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 3;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+        let queued3 = build_queued_own_send(
+            &alice,
+            &bob,
+            &alice_signer,
+            cid,
+            mid3,
+            3,
+            TEXT,
+            TEXT.to_string(),
+        );
+        db.write_tx(|tx| {
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: mid3.into(),
+                conversation_id: cid.into(),
+                group_id_hex: queued3.group_id_hex.clone(),
+                seq: 3,
+                payload_bytes: serde_json::to_vec(&queued3).unwrap(),
+                created_at_ms: queued3.created_at_ms,
+            })
+        })
+        .unwrap();
+    }
+    assert!(
+        client
+            .flush_labyrinth_queue_for_conversation(cid)
+            .await
+            .is_err(),
+        "flush #3 must reject distribution once Bob's chat device is removed/revoked on PDS"
+    );
+    let writes_after_3: Vec<Value> = serde_json::from_str(&spaceWrites()).unwrap();
+    assert_eq!(
+        writes_after_3.len(),
+        4,
+        "rejected flush #3 must not write anything to Spaces"
     );
     assert_eq!(
         ackedSeq(cid),

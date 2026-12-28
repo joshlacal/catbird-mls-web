@@ -3488,6 +3488,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
                     Some(1_000),
                     JsValue::NULL,
                     None,
+                    None,
                 )
                 .await
                 .is_err(),

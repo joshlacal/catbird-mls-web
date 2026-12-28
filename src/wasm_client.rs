@@ -340,6 +340,9 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
+        *self.warm_send_auth.borrow_mut() = None;
+        self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         crate::sync_public_api_petrel_auth(
             &self.home_ds_endpoint,
             &self.home_ds_did,
@@ -348,9 +351,6 @@ impl WasmMlsClient {
         if same {
             return;
         }
-        *self.warm_send_auth.borrow_mut() = None;
-        self.space_credential_cache.borrow_mut().clear();
-        self.invalidate_archive_gateway();
         *self.petrel_auth.borrow_mut() = Some(Rc::clone(&auth.inner));
     }
 
@@ -2497,8 +2497,17 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
 
 #[cfg(test)]
 mod tests {
-    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use js_sys::Function;
     use wasm_bindgen_test::wasm_bindgen_test;
+    use zeroize::Zeroizing;
+
+    use super::{CachedSpaceCredential, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient};
+    use crate::wasm_auth::WasmAuthClient;
+    use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
     #[wasm_bindgen_test]
     fn uuid_v4_matching_is_spelling_independent() {
@@ -2537,5 +2546,97 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[wasm_bindgen_test]
+    fn bind_petrel_auth_clears_cached_credentials_even_for_reused_handle() {
+        let dummy_dispatch = Function::new_no_args("return null;");
+        let auth = WasmAuthClient::new(
+            None,
+            None,
+            None,
+            None,
+            dummy_dispatch.clone(),
+            dummy_dispatch,
+        )
+        .expect("construct WasmAuthClient");
+
+        let client = WasmMlsClient {
+            account_did: "did:plc:alice123456789012345678".to_string(),
+            account_did_hash: "0".repeat(64),
+            device_id: "device-test-1".to_string(),
+            home_ds_did: "did:web:chat.catbird.blue".to_string(),
+            home_ds_endpoint: "https://chat.catbird.blue".to_string(),
+            pds_endpoint: "https://bsky.social".to_string(),
+            auth_token: RefCell::new(None),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: None,
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
+            recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(Cell::new(false)),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            local_state_was_reset: false,
+            pending_erasure_db_path: None,
+        };
+
+        // Initial bind attaches the handle.
+        client.bind_petrel_auth(&auth);
+        let generation_after_first_bind = client.archive_gateway_generation.get();
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
+
+        // Populate warm_send_auth and space_credential_cache as would happen during active chat.
+        *client.warm_send_auth.borrow_mut() = Some(WarmSendServiceAuth {
+            scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+            token: Zeroizing::new("stale-service-jwt".to_string()),
+            minted_at_ms: 1_700_000_000_000,
+        });
+        client.space_credential_cache.borrow_mut().insert(
+            (
+                "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
+                    .to_string(),
+                "did:plc:alice123456789012345678".to_string(),
+                true,
+            ),
+            CachedSpaceCredential {
+                jwt: Zeroizing::new("stale-space-jwt".to_string()),
+                key_bytes: Zeroizing::new([0x42; 32]),
+                expires_at: 1_800_000_000,
+            },
+        );
+
+        // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
+        // still clear cached service auth, space credentials, archive gateway, and mailbox session.
+        client.bind_petrel_auth(&auth);
+        assert!(client.warm_send_auth.borrow().is_none());
+        assert!(client.space_credential_cache.borrow().is_empty());
+        assert_eq!(
+            client.archive_gateway_generation.get(),
+            generation_after_first_bind + 1
+        );
+        assert!(client.archive_gateway.borrow().is_none());
+        assert!(client
+            .mailbox_session
+            .try_lock()
+            .is_some_and(|guard| guard.is_none()));
+        assert!(client
+            .petrel_auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
     }
 }

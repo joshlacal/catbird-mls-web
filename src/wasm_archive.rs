@@ -1042,8 +1042,10 @@ fn wasm_restore_copies(
         }
         MLSMessagePayload::decode(&message.frame)
             .map_err(|e| MLSError::Cryptography(format!("invalid canonical archive frame: {e}")))?;
-        let plaintext_json =
+        let raw_frame_json =
             String::from_utf8(message.frame).map_err(|e| MLSError::Cryptography(e.to_string()))?;
+        let plaintext_json =
+            crate::security_policy::sanitize_inbound_media_embed_json(&raw_frame_json).into_owned();
         let row = MessageRow {
             message_id: message.message_id.clone(),
             conversation_id: conversation_id.into(),
@@ -1082,7 +1084,7 @@ fn wasm_restore_copies(
             message_id: row.message_id.clone(),
             conversation_id: conversation_id.into(),
             plaintext_json: None,
-            labyrinth_frame_json: row.plaintext_json.clone(),
+            labyrinth_frame_json: raw_frame_json,
             frame_nonce_b64: Some(STANDARD.encode(nonce)),
             sequencer_receipt_json: Some(
                 serde_json::to_string(&stored).map_err(|e| MLSError::Internal(e.to_string()))?,
@@ -3459,11 +3461,13 @@ impl WasmMlsClient {
                 "attachment plaintext must not be empty",
             ));
         }
+        let canonical_mime = crate::security_policy::validate_media_attachment_mime(&mime_type)
+            .map_err(MLSError::invalid_input)?;
         let encrypted = catbird_mls::blob_crypto::encrypt_blob(plaintext)
             .map_err(|e| MLSError::Cryptography(format!("encrypt attachment: {e}")))?;
         let meta = labyrinth::attachment::AttachmentCiphertextMeta::from_ciphertext(
             &encrypted.ciphertext,
-            (!mime_type.is_empty()).then(|| mime_type.clone()),
+            Some(canonical_mime.clone()),
         )
         .map_err(|e| MLSError::invalid_input(format!("attachment metadata: {e}")))?;
         self.pin_wasm_conversation(conversation_id)?;
@@ -3493,7 +3497,7 @@ impl WasmMlsClient {
             iv: encrypted.iv,
             ciphertext_sha256: meta.sha256.to_vec(),
             ciphertext_size: meta.ciphertext_size,
-            mime_type,
+            mime_type: canonical_mime,
         })
     }
 

@@ -3419,6 +3419,38 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     .unwrap();
     assert!(voice_row.plaintext_json.contains(&uploaded_voice.locator));
 
+    // 2b. Disallowed MIME types must be rejected on both upload and audio embed send.
+    for bad_mime in ["text/html", "image/svg+xml", "application/javascript"] {
+        assert!(
+            alice_client
+                .upload_conversation_attachment(cid.into(), opus_bytes, bad_mime.into())
+                .await
+                .is_err(),
+            "upload_conversation_attachment must reject disallowed MIME `{bad_mime}`"
+        );
+        let mut forged_upload = uploaded_voice.clone();
+        forged_upload.mime_type = bad_mime.into();
+        let forged_js = serde_wasm_bindgen::to_value(&forged_upload).unwrap();
+        assert!(
+            alice_client
+                .send_media_attachment_message(
+                    cid.into(),
+                    "00000000-0000-4000-8000-0000000d0409".into(),
+                    String::new(),
+                    forged_js,
+                    None,
+                    None,
+                    None,
+                    Some(1_000),
+                    JsValue::NULL,
+                    None,
+                )
+                .await
+                .is_err(),
+            "send_media_attachment_message must reject disallowed audio MIME `{bad_mime}`"
+        );
+    }
+
     // A joined-room poll with no new entries still flushes old debt. The server can only
     // acknowledge this sequence after its batch is durable; no external flush is required.
     assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);

@@ -926,6 +926,217 @@ pub fn validate_optional_raster_image_mime(
     }
 }
 
+/// Audio MIME types permitted for voice message attachments.
+/// Active or scriptable formats such as `text/html` and `image/svg+xml` are explicitly excluded.
+pub const ALLOWED_AUDIO_MIMES: &[&str] = &[
+    "audio/webm",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/wav",
+    "audio/flac",
+];
+
+const AUDIO_CONTAINER_MIMES: &[&str] = &["audio/webm", "audio/ogg", "audio/mp4"];
+const ALLOWED_AUDIO_CODECS: &[&str] = &[
+    "opus",
+    "vorbis",
+    "flac",
+    "aac",
+    "mp4a.40.2",
+    "mp4a.40.5",
+    "mp4a.40.29",
+    "pcm",
+];
+const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/webm;codecs=opus";
+const DEFAULT_SAFE_IMAGE_MIME: &str = "image/jpeg";
+
+/// Validate and canonicalize an audio MIME type against [`ALLOWED_AUDIO_MIMES`].
+///
+/// Rejects control characters (including CR/LF/NUL/tabs), empty values, active or non-allowlisted
+/// media types, and arbitrary parameters. Container formats (`audio/webm`, `audio/ogg`,
+/// `audio/mp4`) may optionally carry a single safe `codecs=...` parameter.
+pub fn validate_audio_mime(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("audio content type contains control characters".into());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err("audio content type is empty".into());
+    }
+    let mut parts = trimmed.split(';');
+    let base_raw = parts.next().unwrap_or("").trim_matches(' ');
+    let base = base_raw.to_ascii_lowercase();
+    let Some(&canonical_base) = ALLOWED_AUDIO_MIMES.iter().find(|&&m| m == base) else {
+        return Err(format!("disallowed audio content type: {trimmed}"));
+    };
+
+    let Some(param_part) = parts.next() else {
+        return Ok(canonical_base.to_string());
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "audio content type has unsupported parameters: {trimmed}"
+        ));
+    }
+    if !AUDIO_CONTAINER_MIMES.contains(&canonical_base) {
+        return Err(format!(
+            "audio content type must not include parameters: {trimmed}"
+        ));
+    }
+    let param = param_part.trim_matches(' ');
+    let Some((name, value)) = param.split_once('=') else {
+        return Err(format!(
+            "audio content type has malformed parameter: {trimmed}"
+        ));
+    };
+    if !name.trim_matches(' ').eq_ignore_ascii_case("codecs") {
+        return Err(format!(
+            "audio content type only permits codecs parameter: {trimmed}"
+        ));
+    }
+    let mut codec_str = value.trim_matches(' ');
+    if codec_str.len() >= 2 && codec_str.starts_with('"') && codec_str.ends_with('"') {
+        codec_str = codec_str[1..codec_str.len() - 1].trim_matches(' ');
+    }
+    if codec_str.is_empty() {
+        return Err(format!("audio content type has empty codecs: {trimmed}"));
+    }
+    let mut canonical_codecs = Vec::new();
+    for raw_codec in codec_str.split(',') {
+        let codec = raw_codec.trim_matches(' ').to_ascii_lowercase();
+        if !ALLOWED_AUDIO_CODECS.contains(&codec.as_str()) {
+            return Err(format!("disallowed audio codec in content type: {trimmed}"));
+        }
+        canonical_codecs.push(codec);
+    }
+    Ok(format!(
+        "{canonical_base};codecs={}",
+        canonical_codecs.join(",")
+    ))
+}
+
+/// Validate a media attachment upload MIME type against either [`ALLOWED_RASTER_IMAGE_MIMES`] or
+/// [`ALLOWED_AUDIO_MIMES`], returning the canonical lowercase MIME string.
+pub fn validate_media_attachment_mime(raw: &str) -> Result<String, String> {
+    if let Ok(img) = validate_raster_image_mime(raw) {
+        return Ok(img.to_string());
+    }
+    if let Ok(audio) = validate_audio_mime(raw) {
+        return Ok(audio);
+    }
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("attachment content type contains control characters".into());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err("attachment content type is empty".into());
+    }
+    Err(format!("disallowed attachment content type: {trimmed}"))
+}
+
+/// Returns `true` when `raw` is a safe wire attachment locator (`at:...`, `demo:...`, or an opaque
+/// identifier without a URI scheme) and rejects browser-resolvable URI schemes such as `data:`,
+/// `blob:`, `http:`, `https:`, `javascript:`, `vbscript:`, `file:`, or protocol-relative `//`.
+pub fn is_safe_attachment_blob_id(raw: &str) -> bool {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return false;
+    }
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        let mut chars = prefix.chars();
+        let is_uri_scheme = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_uri_scheme {
+            return prefix.eq_ignore_ascii_case("at") || prefix.eq_ignore_ascii_case("demo");
+        }
+    }
+    true
+}
+
+fn sanitize_embed_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    is_audio: bool,
+) -> bool {
+    let mut changed = false;
+    for key in ["blob_id", "blobId"] {
+        if let Some(val) = obj.get_mut(key) {
+            let safe = val
+                .as_str()
+                .map(is_safe_attachment_blob_id)
+                .unwrap_or(false);
+            if !safe && val.as_str() != Some("") {
+                *val = serde_json::Value::String(String::new());
+                changed = true;
+            }
+        }
+    }
+    for key in ["content_type", "contentType"] {
+        if let Some(val) = obj.get_mut(key) {
+            let valid = if is_audio {
+                val.as_str()
+                    .and_then(|s| validate_audio_mime(s).ok())
+                    .is_some()
+            } else {
+                val.as_str()
+                    .and_then(|s| validate_raster_image_mime(s).ok())
+                    .is_some()
+            };
+            if !valid {
+                let fallback = if is_audio {
+                    DEFAULT_SAFE_AUDIO_MIME
+                } else {
+                    DEFAULT_SAFE_IMAGE_MIME
+                };
+                *val = serde_json::Value::String(fallback.to_string());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Validate inbound decrypted MLS `plaintext_json` and neutralize any image/audio embed containing
+/// disallowed `blob_id` URI schemes (such as `data:`, `blob:`, `http:`, `https:`, `javascript:`)
+/// or non-allowlisted MIME types before consumers read it from SQLite.
+///
+/// Valid messages (including non-media messages and compliant image/audio embeds) are returned
+/// untouched via `Cow::Borrowed` so archive frame equality is preserved.
+pub fn sanitize_inbound_media_embed_json(plaintext_json: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(plaintext_json) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let Some(embed) = parsed.get_mut("embed").and_then(|v| v.as_object_mut()) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let Some(embed_type) = embed.get("type").and_then(|v| v.as_str()) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let is_audio = match embed_type {
+        "image" => false,
+        "audio" => true,
+        _ => return std::borrow::Cow::Borrowed(plaintext_json),
+    };
+    let mut changed = false;
+    if let Some(data_obj) = embed.get_mut("data").and_then(|v| v.as_object_mut()) {
+        changed |= sanitize_embed_fields(data_obj, is_audio);
+    } else {
+        changed |= sanitize_embed_fields(embed, is_audio);
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    }
+    match serde_json::to_string(&parsed) {
+        Ok(sanitized) => std::borrow::Cow::Owned(sanitized),
+        Err(_) => std::borrow::Cow::Borrowed(plaintext_json),
+    }
+}
+
 /// Returns `true` only when `roster` is a verified stored roster in which `actor_did` is an
 /// active admin. Used to gate `MetadataTransition` loosening of `historyBackup` from `false` to
 /// `true` (`17596a00` / SOL `a070d8e3`): both non-admin members and devices with an unverified
@@ -1604,5 +1815,164 @@ mod tests {
             !metadata_transition_may_loosen_history_backup(None, "did:plc:admin"),
             "missing stored roster must fail closed even for an admin actor"
         );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn allows_and_canonicalizes_audio_mimes_with_safe_codecs() {
+        assert_eq!(validate_audio_mime("audio/webm").unwrap(), "audio/webm");
+        assert_eq!(
+            validate_audio_mime("AUDIO/WEBM; codecs=opus").unwrap(),
+            "audio/webm;codecs=opus"
+        );
+        assert_eq!(
+            validate_audio_mime("  audio/ogg; codecs=\"opus\"  ").unwrap(),
+            "audio/ogg;codecs=opus"
+        );
+        assert_eq!(validate_audio_mime("audio/mpeg").unwrap(), "audio/mpeg");
+        assert_eq!(validate_audio_mime("audio/mp4").unwrap(), "audio/mp4");
+        assert_eq!(
+            validate_audio_mime("audio/mp4; codecs=mp4a.40.2").unwrap(),
+            "audio/mp4;codecs=mp4a.40.2"
+        );
+        assert_eq!(validate_audio_mime("audio/aac").unwrap(), "audio/aac");
+        assert_eq!(validate_audio_mime("audio/wav").unwrap(), "audio/wav");
+        assert_eq!(validate_audio_mime("audio/flac").unwrap(), "audio/flac");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn rejects_disallowed_and_control_char_audio_mimes() {
+        for bad in [
+            "",
+            "   ",
+            "text/html",
+            "image/svg+xml",
+            "image/png",
+            "application/javascript",
+            "application/octet-stream",
+            "audio/x-evil",
+            "audio/webm\r\n",
+            "audio/webm\0",
+            "\taudio/webm",
+            "audio/webm; charset=utf-8",
+            "audio/webm; codecs=evil",
+            "audio/webm; codecs=opus; extra=1",
+            "audio/wav; codecs=opus",
+            "audio/mpeg; codecs=opus",
+        ] {
+            assert!(
+                validate_audio_mime(bad).is_err(),
+                "expected audio MIME `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_media_attachment_mime_accepts_images_and_audio_only() {
+        assert_eq!(
+            validate_media_attachment_mime("image/png").unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            validate_media_attachment_mime("audio/webm; codecs=opus").unwrap(),
+            "audio/webm;codecs=opus"
+        );
+        for bad in [
+            "",
+            "text/html",
+            "image/svg+xml",
+            "application/javascript",
+            "application/octet-stream",
+            "audio/webm\r\n",
+        ] {
+            assert!(
+                validate_media_attachment_mime(bad).is_err(),
+                "expected attachment MIME `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn sanitize_inbound_media_embed_neutralizes_unsafe_uris_and_mimes() {
+        // Valid Space locator and allowlisted MIME stays untouched (Borrowed)
+        let valid_img = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "image",
+                "data": {
+                    "blob_id": "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1",
+                    "content_type": "image/png"
+                }
+            }
+        })
+        .to_string();
+        let out_valid = sanitize_inbound_media_embed_json(&valid_img);
+        assert!(matches!(out_valid, std::borrow::Cow::Borrowed(_)));
+
+        // Malicious data: blob_id and text/html MIME in audio embed are neutralized
+        let crafted_audio = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "audio",
+                "data": {
+                    "blob_id": "data:text/html,<script>alert(1)</script>",
+                    "content_type": "text/html"
+                }
+            }
+        })
+        .to_string();
+        let out_audio = sanitize_inbound_media_embed_json(&crafted_audio);
+        let parsed_audio: serde_json::Value = serde_json::from_str(&out_audio).unwrap();
+        assert_eq!(parsed_audio["embed"]["data"]["blob_id"], "");
+        assert_eq!(
+            parsed_audio["embed"]["data"]["content_type"],
+            "audio/webm;codecs=opus"
+        );
+
+        // Malicious blob: blob_id and image/svg+xml MIME in image embed are neutralized
+        let crafted_img = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "image",
+                "data": {
+                    "blob_id": "blob:https://catmos.catbird.blue/evil",
+                    "content_type": "image/svg+xml"
+                }
+            }
+        })
+        .to_string();
+        let out_img = sanitize_inbound_media_embed_json(&crafted_img);
+        let parsed_img: serde_json::Value = serde_json::from_str(&out_img).unwrap();
+        assert_eq!(parsed_img["embed"]["data"]["blob_id"], "");
+        assert_eq!(parsed_img["embed"]["data"]["content_type"], "image/jpeg");
+
+        // Safe locators vs unsafe schemes
+        assert!(is_safe_attachment_blob_id(
+            "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:a|bafy1"
+        ));
+        assert!(is_safe_attachment_blob_id("demo:voice-blob-1"));
+        assert!(is_safe_attachment_blob_id("bafyreiabc123"));
+        for bad in [
+            "",
+            "data:text/html,hi",
+            "DATA:image/png;base64,AA==",
+            "blob:https://example.com/1",
+            "http://evil.example/a.png",
+            "https://evil.example/a.png",
+            "javascript:alert(1)",
+            "//evil.example/a.png",
+            "at://bad\r\nline",
+        ] {
+            assert!(
+                !is_safe_attachment_blob_id(bad),
+                "expected blob_id `{bad:?}` to be rejected"
+            );
+        }
     }
 }

@@ -798,7 +798,13 @@ pub(crate) fn apply_verified_roster_effects(
 pub(crate) enum BoundedHttpError {
     Transport(String),
     Timeout(u64),
-    BodyTooLarge { limit: usize },
+    BodyTooLarge {
+        limit: usize,
+    },
+    Redirected {
+        requested_url: String,
+        final_url: String,
+    },
 }
 
 impl std::fmt::Display for BoundedHttpError {
@@ -809,6 +815,13 @@ impl std::fmt::Display for BoundedHttpError {
             Self::BodyTooLarge { limit } => {
                 write!(f, "HTTP response exceeded {limit}-byte streaming ceiling")
             }
+            Self::Redirected {
+                requested_url,
+                final_url,
+            } => write!(
+                f,
+                "HTTP request to `{requested_url}` was redirected to `{final_url}`; redirects are refused"
+            ),
         }
     }
 }
@@ -850,15 +863,25 @@ pub(crate) async fn send_bounded_http_typed(
 ) -> Result<BoundedHttpOutput, BoundedHttpError> {
     use futures_util::StreamExt;
 
-    let req = request.timeout(std::time::Duration::from_millis(timeout_ms));
+    let (client, built) = request
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .build_split();
+    let req = built.map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
+    let requested_url = req.url().as_str().to_owned();
     race_with_timeout(
         async move {
-            let response = req
-                .send()
+            let response = client
+                .execute(req)
                 .await
                 .map_err(|e| BoundedHttpError::Transport(e.to_string()))?;
             let status = response.status().as_u16();
             let final_url = response.url().as_str().to_owned();
+            if !crate::security_policy::endpoints_match(&final_url, &requested_url) {
+                return Err(BoundedHttpError::Redirected {
+                    requested_url,
+                    final_url,
+                });
+            }
             let mut content_type = None;
             let mut headers = Vec::new();
             for (name, value) in response.headers() {
@@ -1957,7 +1980,12 @@ impl WasmMlsClient {
                     "DID document for `{clean_did}` exceeds {MAX_DID_DOCUMENT_BYTES} bytes"
                 )));
             }
-            Ok(out) if out.final_url != url => {
+            Err(BoundedHttpError::Redirected { .. }) => {
+                return Err(MLSError::Cryptography(format!(
+                    "DID document fetch for `{clean_did}` was redirected; redirects are refused"
+                )));
+            }
+            Ok(out) if !crate::security_policy::endpoints_match(&out.final_url, &url) => {
                 return Err(MLSError::Cryptography(format!(
                     "DID document fetch for `{clean_did}` was redirected; redirects are refused"
                 )));
@@ -2222,6 +2250,9 @@ impl WasmMlsClient {
             BoundedHttpError::BodyTooLarge { .. } => MLSError::Cryptography(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) exceeded {max_bytes}-byte ceiling"
             )),
+            BoundedHttpError::Redirected { .. } => MLSError::Cryptography(format!(
+                "sync.getRecord(at://{did}/{collection}/{rkey}) was redirected; redirects are refused"
+            )),
             other => MLSError::Internal(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) failed: {other}"
             )),
@@ -2359,6 +2390,9 @@ impl WasmMlsClient {
             .map_err(|e| match e {
                 BoundedHttpError::BodyTooLarge { limit } => MLSError::Cryptography(format!(
                     "I4 PDS listRecords({did}, {collection}) exceeded {limit}-byte page ceiling"
+                )),
+                BoundedHttpError::Redirected { .. } => MLSError::Cryptography(format!(
+                    "I4 PDS listRecords({did}, {collection}) was redirected; redirects are refused"
                 )),
                 other => MLSError::Internal(format!(
                     "I4 PDS listRecords({did}, {collection}) failed: {other}"
@@ -2846,6 +2880,11 @@ impl WasmMlsClient {
             BoundedHttpError::BodyTooLarge { limit } => {
                 DeclarationReadError::Invalid(MLSError::Cryptography(format!(
                     "chat.declaration sync.getRecord for `{did}` exceeded {limit}-byte ceiling"
+                )))
+            }
+            BoundedHttpError::Redirected { .. } => {
+                DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                    "chat.declaration sync.getRecord for `{did}` was redirected; redirects are refused"
                 )))
             }
             other => DeclarationReadError::Unreachable(MLSError::Internal(format!(

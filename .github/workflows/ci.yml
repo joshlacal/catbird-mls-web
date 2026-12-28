@@ -1,12 +1,16 @@
 name: CI
 
 # Fast Linux verification for catbird-mls-web pull requests and main pushes:
-#   1. Tooling config guardrails (no Unix wasm-ar override in .cargo/config.toml).
+#   1. Tooling config guardrails (no Unix wasm-ar override in .cargo/config.toml)
+#      and versioned main ruleset checks.
 #   2. Formatting and wasm32 Clippy lints.
-#   3. Native unit tests and sealed sibling provenance checks (using Git fallback
-#      when .jj is absent).
+#   3. Native unit tests, Node bridge tests, and sealed sibling provenance checks
+#      (using Git fallback when .jj is absent).
 #   4. Browser tests in headless Firefox.
-#   5. RustSec dependency vulnerability audit (`cargo audit`).
+#   5. Release WASM packaging (`./build.sh`), `pkg/` provenance verification
+#      (`scripts/check-pkg-provenance.py --no-hashes`), and TypeScript bridge check
+#      against generated `pkg/catbird_mls_web.d.ts` (`./test-ts.sh --skip-build`).
+#   6. RustSec dependency vulnerability audit (`cargo audit`).
 
 'on':
   push:
@@ -54,47 +58,56 @@ jobs:
           path: catbird-mls-web
           persist-credentials: false
 
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catbird-mls-web/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 061810ff8a32c7aff06b36250c1564902f7296f7
+          ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
+          ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+          ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: 619743d72809d85a1a95cb99f984430582d9da20
+          ref: ${{ env.PETREL_CATBIRD_REF }}
           path: PetrelCatbird
           persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
 
       - name: Install Rust toolchain
         working-directory: catbird-mls-web
         run: |
           set -euo pipefail
           rustup toolchain install
-          rustup component add rustfmt clippy llvm-tools
+          rustup component add llvm-tools
 
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
@@ -105,6 +118,10 @@ jobs:
         working-directory: catbird-mls-web
         run: ./test-tooling-config.sh
 
+      - name: Verify GitHub ruleset definition
+        working-directory: catbird-mls-web
+        run: ./scripts/test-github-ruleset.sh
+
       - name: Check formatting
         working-directory: catbird-mls-web
         run: cargo fmt --check
@@ -114,12 +131,15 @@ jobs:
         run: |
           set -euo pipefail
           AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-            cargo clippy --locked --target wasm32-unknown-unknown --all-targets \
-            --features legacy-orchestrator -- -D warnings
+            cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: Run native unit tests
         working-directory: catbird-mls-web
         run: ./test-native.sh
+
+      - name: Run Node bridge unit tests
+        working-directory: catbird-mls-web
+        run: node --test tests/bridge-mime.mjs tests/bridge-loader.mjs
 
       - name: Verify sealed sibling provenance
         working-directory: catbird-mls-web
@@ -137,44 +157,49 @@ jobs:
       # Each unoptimized test binary is about 500 MB with debug info.
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      # Same sibling pins as `verify`.
+      # Same sibling pins as `verify`, loaded from tests/fixtures/chat-artifact-provenance.json.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           path: catbird-mls-web
           persist-credentials: false
 
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catbird-mls-web/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-mls
-          ref: 061810ff8a32c7aff06b36250c1564902f7296f7
+          ref: ${{ env.CATBIRD_MLS_REF }}
           path: catbird-mls
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 7d447c5e792f75066d8cc602fbc031d3709d6be0
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
           path: catbird-atproto
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
+          ref: ${{ env.LABYRINTH_REF }}
           path: labyrinth
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+          ref: ${{ env.PETREL_REF }}
           path: Petrel
           persist-credentials: false
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: 619743d72809d85a1a95cb99f984430582d9da20
+          ref: ${{ env.PETREL_CATBIRD_REF }}
           path: PetrelCatbird
           persist-credentials: false
 
@@ -210,3 +235,114 @@ jobs:
       - name: Run browser tests
         working-directory: catbird-mls-web
         run: ./test-wasm.sh --tests --no-fail-fast
+
+  package:
+    if: github.event_name != 'schedule'
+    name: Build release WASM package and verify provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Match wasmPackage.build in tests/fixtures/chat-artifact-provenance.json.
+      WASM_PACK_VERSION: '0.14.0'
+      WASM_PACK_SHA256: 278a8d668085821f4d1a637bd864f1713f872b0ae3a118c77562a308c0abfe8d
+      BINARYEN_VERSION: 'version_133'
+      BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls-web
+          persist-credentials: false
+
+      - name: Load pinned sibling commits
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash catbird-mls-web/scripts/sibling-refs.sh pinned >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-mls
+          ref: ${{ env.CATBIRD_MLS_REF }}
+          path: catbird-mls
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REF }}
+          path: catbird-atproto
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REF }}
+          path: labyrinth
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REF }}
+          path: Petrel
+          persist-credentials: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REF }}
+          path: PetrelCatbird
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install Rust toolchain
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup component add llvm-tools
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls-web
+          shared-key: ci-package
+
+      - name: Install wasm-pack and wasm-opt
+        run: |
+          set -euo pipefail
+          wasm_pack_name="wasm-pack-v$WASM_PACK_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/wasm-pack.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$WASM_PACK_VERSION/$wasm_pack_name.tar.gz"
+          echo "$WASM_PACK_SHA256  $RUNNER_TEMP/wasm-pack.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/wasm-pack.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$wasm_pack_name" >> "$GITHUB_PATH"
+
+          binaryen_name="binaryen-$BINARYEN_VERSION-x86_64-linux"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/$binaryen_name.tar.gz"
+          echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Build release WASM package
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          command -v wasm-pack
+          command -v wasm-opt
+          wasm-pack --version
+          wasm-opt --version
+          ./build.sh
+
+      - name: Verify WASM package provenance
+        working-directory: catbird-mls-web
+        # Cross-host builds (Linux CI vs macOS release host) differ in rustc crate
+        # metadata hashes embedded in wasm-bindgen exports and sqlite-wasm-rs C
+        # objects, so verify sibling pins and non-empty artifact emission here.
+        run: python3 scripts/check-pkg-provenance.py --no-hashes
+
+      - name: Verify TypeScript bridge against generated declarations
+        working-directory: catbird-mls-web
+        run: ./test-ts.sh --skip-build

@@ -177,6 +177,38 @@ impl StateVault for WasmArchiveVault {
     }
 }
 
+struct PreverifiedConversationDeletions {
+    state: Option<Value>,
+    deleted_dids: BTreeMap<String, u64>,
+    verified_entries: BTreeSet<(String, i64)>,
+}
+
+struct ReusableMailboxSession<'a> {
+    guard: futures_util::lock::MutexGuard<'a, Option<crate::wasm_client::CachedMailboxSession>>,
+    generation_cell: &'a std::cell::Cell<u64>,
+    generation: u64,
+}
+
+impl ReusableMailboxSession<'_> {
+    fn session(&mut self) -> &mut LabyrinthSession {
+        &mut self
+            .guard
+            .as_mut()
+            .expect("mailbox session populated before guard creation")
+            .session
+    }
+
+    fn finish<T>(mut self, result: Result<T, MLSError>) -> Result<T, MLSError> {
+        if result.is_err() || self.generation_cell.get() != self.generation {
+            *self.guard = None;
+        }
+        result
+    }
+}
+
+const MAX_GET_BLOCKS_CIDS_PER_REQUEST: usize = 32;
+const MAX_CONCURRENT_SENDER_PROOFS: usize = 6;
+
 /// Labyrinth directory + Space adapter over this account's PDS and home `mls-ds`, mirroring
 /// native `NativeArchiveGateway`.
 pub(crate) struct WebArchiveGateway {
@@ -218,11 +250,13 @@ impl WebArchiveGateway {
             .mint_ds_auth_token(&self.session_token, nsid)
             .await
             .map_err(|e| e.to_string())?;
-        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let http_method =
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let url = format!("{}{path}", self.client.ds_base());
         let mut request = self
             .client
             .http
-            .request(method, format!("{}{path}", self.client.ds_base()))
+            .request(http_method, &url)
             .bearer_auth(token);
         for (name, value) in headers {
             request = request.header(name, value);
@@ -1405,20 +1439,45 @@ impl WasmMlsClient {
     ) -> Result<(SessionDeps, Arc<WebArchiveGateway>), MLSError> {
         let db_conn = self.require_db_mls()?.backend().clone();
         let (session_token, device_id) = self.require_live_session()?;
-        let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
-        let public: [u8; 32] = keys
-            .public()
-            .try_into()
-            .map_err(|_| MLSError::Cryptography("archive chat key is not Ed25519".into()))?;
-        let signer = Arc::new(WebArchiveSigner { keys, public });
-        let gateway = Arc::new(WebArchiveGateway {
-            client: self.http_view(),
-            db: WasmAccountDb::new(db_conn.clone()),
-            session_token: session_token.clone(),
-            device_id: device_id.clone(),
-            signer: signer.clone(),
-            verified_inventories: RefCell::new(BTreeMap::new()),
-        });
+        let scope_key = self.send_auth_scope_key(&session_token);
+        let generation = self.archive_gateway_generation.get();
+        let cached_gateway = self
+            .archive_gateway
+            .borrow()
+            .as_ref()
+            .filter(|cached| {
+                cached.generation == generation
+                    && cached.scope_key == scope_key
+                    && cached.device_id == device_id
+            })
+            .map(|cached| Arc::clone(&cached.gateway));
+        let gateway = match cached_gateway {
+            Some(gateway) => gateway,
+            None => {
+                let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
+                let public: [u8; 32] = keys.public().try_into().map_err(|_| {
+                    MLSError::Cryptography("archive chat key is not Ed25519".into())
+                })?;
+                let signer = Arc::new(WebArchiveSigner { keys, public });
+                let gateway = Arc::new(WebArchiveGateway {
+                    client: self.http_view(),
+                    db: WasmAccountDb::new(db_conn.clone()),
+                    session_token: session_token.clone(),
+                    device_id: device_id.clone(),
+                    signer,
+                    verified_inventories: RefCell::new(BTreeMap::new()),
+                });
+                *self.archive_gateway.borrow_mut() =
+                    Some(crate::wasm_client::CachedArchiveGateway {
+                        generation,
+                        scope_key,
+                        device_id: device_id.clone(),
+                        gateway: Arc::clone(&gateway),
+                    });
+                gateway
+            }
+        };
+        let signer = gateway.signer.clone();
         let transport = Arc::new(
             GatewayXrpcTransport::new(
                 gateway.clone(),
@@ -1574,6 +1633,39 @@ impl WasmMlsClient {
         self.wasm_archive_deps_with_gateway().map(|(deps, _)| deps)
     }
 
+    async fn acquire_reusable_mailbox_session(
+        &self,
+    ) -> Result<ReusableMailboxSession<'_>, MLSError> {
+        let mut guard = self.mailbox_session.lock().await;
+        let (session_token, device_id) = self.require_live_session()?;
+        let scope_key = self.send_auth_scope_key(&session_token);
+        let generation = self.archive_gateway_generation.get();
+        let reuse = guard.as_ref().is_some_and(|cached| {
+            cached.generation == generation
+                && cached.scope_key == scope_key
+                && cached.device_id == device_id
+        });
+        if !reuse {
+            *guard = None;
+            let session = self
+                .wasm_archive_deps()?
+                .enable()
+                .await
+                .map_err(wasm_archive_error)?;
+            *guard = Some(crate::wasm_client::CachedMailboxSession {
+                generation,
+                scope_key,
+                device_id,
+                session,
+            });
+        }
+        Ok(ReusableMailboxSession {
+            guard,
+            generation_cell: &self.archive_gateway_generation,
+            generation,
+        })
+    }
+
     fn pin_wasm_conversation_coordinates(
         &self,
         conversation_id: &str,
@@ -1705,6 +1797,7 @@ impl WasmMlsClient {
         recovery_code: bool,
         activate_if_anchored: bool,
     ) -> Result<LabyrinthBackupStatus, MLSError> {
+        self.invalidate_archive_gateway();
         let ts = now_ms();
         let db = self.require_db_mls()?;
         let own_pub = session.latest_public().map_err(wasm_archive_error)?;
@@ -2902,7 +2995,7 @@ impl WasmMlsClient {
     async fn preverify_wasm_conversation_deletions(
         &self,
         conversation_id: &str,
-    ) -> Result<(Option<Value>, BTreeMap<String, u64>), MLSError> {
+    ) -> Result<PreverifiedConversationDeletions, MLSError> {
         let (session_token, device_id) = self.require_live_session()?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
         let state = match self
@@ -2916,14 +3009,22 @@ impl WasmMlsClient {
                     "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
                 ) =>
             {
-                return Ok((None, BTreeMap::new()));
+                return Ok(PreverifiedConversationDeletions {
+                    state: None,
+                    deleted_dids: BTreeMap::new(),
+                    verified_entries: BTreeSet::new(),
+                });
             }
             Err(MLSError::Internal(msg))
                 if msg.contains("ConversationNotFound")
                     || msg.contains("NotEntitled")
                     || msg.contains("AccessOutsideMembershipInterval") =>
             {
-                return Ok((None, BTreeMap::new()));
+                return Ok(PreverifiedConversationDeletions {
+                    state: None,
+                    deleted_dids: BTreeMap::new(),
+                    verified_entries: BTreeSet::new(),
+                });
             }
             Err(error) => return Err(error),
         };
@@ -2941,6 +3042,7 @@ impl WasmMlsClient {
                 .map(str::to_owned)
         });
         let mut preverified = BTreeMap::new();
+        let mut verified_entries = BTreeSet::new();
         if let Some(sequencer) = candidate_sequencer {
             let deletions = state["accountDeletions"].as_array().ok_or_else(|| {
                 MLSError::Cryptography("getConversationState is missing accountDeletions".into())
@@ -2970,6 +3072,9 @@ impl WasmMlsClient {
                         UnverifiedDeletionReason::OtherConversation
                             | UnverifiedDeletionReason::Replayed
                     ) {
+                        if pinned.is_some() {
+                            verified_entries.insert((sequencer.clone(), seq));
+                        }
                         continue;
                     }
                     if pinned.is_some() {
@@ -2980,18 +3085,27 @@ impl WasmMlsClient {
                         );
                         return Err(MLSError::InvalidState("ArchiveDeletionUnverified".into()));
                     }
-                } else if let Some(deleted_did) = entry["deletedDid"].as_str() {
-                    if let Ok(write) = deletion_authority::parse_actor_write(entry) {
-                        let ms = u64::try_from(write.signed_at_ms.max(0)).unwrap_or(0);
-                        preverified
-                            .entry(deleted_did.to_owned())
-                            .and_modify(|prev: &mut u64| *prev = (*prev).min(ms))
-                            .or_insert(ms);
+                } else {
+                    if pinned.is_some() {
+                        verified_entries.insert((sequencer.clone(), seq));
+                    }
+                    if let Some(deleted_did) = entry["deletedDid"].as_str() {
+                        if let Ok(write) = deletion_authority::parse_actor_write(entry) {
+                            let ms = u64::try_from(write.signed_at_ms.max(0)).unwrap_or(0);
+                            preverified
+                                .entry(deleted_did.to_owned())
+                                .and_modify(|prev: &mut u64| *prev = (*prev).min(ms))
+                                .or_insert(ms);
+                        }
                     }
                 }
             }
         }
-        Ok((Some(state), preverified))
+        Ok(PreverifiedConversationDeletions {
+            state: Some(state),
+            deleted_dids: preverified,
+            verified_entries,
+        })
     }
 
     async fn quarantine_listed_account_deletions(
@@ -2999,6 +3113,7 @@ impl WasmMlsClient {
         conversation_id: &str,
         history: &[LoadedMessage],
         prefetched_state: Option<Value>,
+        preverified_entries: &BTreeSet<(String, i64)>,
     ) -> Result<BTreeSet<String>, MLSError> {
         if history.is_empty() {
             return Ok(BTreeSet::new());
@@ -3010,6 +3125,7 @@ impl WasmMlsClient {
             .map(|conversation| conversation.sequencer_did)
             .filter(|did| !did.is_empty());
         let sequencer = pinned
+            .clone()
             .or_else(|| {
                 history
                     .iter()
@@ -3059,6 +3175,7 @@ impl WasmMlsClient {
         })?;
         let mut ordered_deletions: Vec<&Value> = deletions.iter().collect();
         ordered_deletions.sort_by_key(|entry| entry["seq"].as_i64().unwrap_or(i64::MAX));
+        let pinned_matches = pinned.as_deref() == Some(sequencer.as_str());
         for entry in ordered_deletions {
             let seq = entry["seq"]
                 .as_i64()
@@ -3066,6 +3183,9 @@ impl WasmMlsClient {
                 .ok_or_else(|| {
                     MLSError::Cryptography("account deletion has no positive seq".into())
                 })?;
+            if pinned_matches && preverified_entries.contains(&(sequencer.clone(), seq)) {
+                continue;
+            }
             if let Some(reason) = self
                 .process_account_deletion_impl(
                     &session_token,
@@ -3094,16 +3214,25 @@ impl WasmMlsClient {
         // authenticated inventory, including our own account when other devices authored history.
         let senders: BTreeSet<&str> = history.iter().filter_map(|m| m.sender.as_deref()).collect();
         let mut tombstoned_dids = BTreeSet::new();
-        for sender_did in senders {
-            if self
-                .verify_foreign_sender_pds_deletion_wasm(
-                    &session_token,
-                    conversation_id,
-                    sender_did,
-                )
-                .await?
-            {
-                tombstoned_dids.insert(sender_did.to_owned());
+        let mut sender_stream = stream::iter(senders)
+            .map(|sender_did| {
+                let session_token = session_token.clone();
+                async move {
+                    let tombstoned = self
+                        .verify_foreign_sender_pds_deletion_wasm(
+                            &session_token,
+                            conversation_id,
+                            sender_did,
+                        )
+                        .await?;
+                    Ok::<(String, bool), MLSError>((sender_did.to_owned(), tombstoned))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_SENDER_PROOFS);
+        while let Some(result) = sender_stream.next().await {
+            let (sender_did, tombstoned) = result?;
+            if tombstoned {
+                tombstoned_dids.insert(sender_did);
             }
         }
         Ok(tombstoned_dids)
@@ -3251,17 +3380,18 @@ impl WasmMlsClient {
         .map_err(|_| unavailable())?;
         let mut first_block = true;
         let proven = loop {
-            let Some(block) = inventory.next_block() else {
+            let wanted = inventory.wanted_blocks();
+            if wanted.is_empty() {
                 break inventory.finish().map_err(|_| unavailable())?;
-            };
+            }
+            let batch_len = wanted.len().min(MAX_GET_BLOCKS_CIDS_PER_REQUEST);
+            let mut url = repo_url("getBlocks");
+            for block in &wanted[..batch_len] {
+                url.push_str("&cids=");
+                url.push_str(&chat_wire::urlencode_form_component(block));
+            }
             let block_out = super::wasm_client_sync::send_bounded_http(
-                self.http
-                    .get(format!(
-                        "{}&cids={}",
-                        repo_url("getBlocks"),
-                        chat_wire::urlencode_form_component(&block)
-                    ))
-                    .fetch_cache_no_store(),
+                self.http.get(url).fetch_cache_no_store(),
                 catbird_mls::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES,
                 64 * 1024,
                 crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
@@ -3305,7 +3435,10 @@ impl WasmMlsClient {
             if !(200..300).contains(&status) {
                 return Err(unavailable());
             }
-            inventory.ingest(&bytes).map_err(|_| unavailable())?;
+            let used = inventory.ingest_blocks(&bytes).map_err(|_| unavailable())?;
+            if used == 0 {
+                return Err(unavailable());
+            }
             first_block = false;
         };
         self.observe_pds_repo_rev_floor_wasm(sender_did, rev, cid)?;
@@ -3445,10 +3578,10 @@ impl WasmMlsClient {
         conversation_id: &str,
     ) -> Result<u32, MLSError> {
         self.pin_wasm_conversation(conversation_id)?;
-        let (prefetched_state, preverified_deletions) = self
+        let preverified = self
             .preverify_wasm_conversation_deletions(conversation_id)
             .await?;
-        let deps = self.wasm_archive_deps_preverified(preverified_deletions)?;
+        let deps = self.wasm_archive_deps_preverified(preverified.deleted_dids)?;
         let mut session = deps
             .open()
             .await
@@ -3465,7 +3598,12 @@ impl WasmMlsClient {
         }
         let mut history = page.messages;
         let tombstoned_dids = self
-            .quarantine_listed_account_deletions(conversation_id, &history, prefetched_state)
+            .quarantine_listed_account_deletions(
+                conversation_id,
+                &history,
+                preverified.state,
+                &preverified.verified_entries,
+            )
             .await?;
         let db = self.require_db_mls()?;
         hide_deleted_accounts_wasm(db, conversation_id, &tombstoned_dids, &mut history)?;
@@ -3611,10 +3749,10 @@ impl WasmMlsClient {
                 None => None,
             }
         };
-        let (prefetched_state, preverified_deletions) = self
+        let preverified = self
             .preverify_wasm_conversation_deletions(conversation_id)
             .await?;
-        let deps = self.wasm_archive_deps_preverified(preverified_deletions)?;
+        let deps = self.wasm_archive_deps_preverified(preverified.deleted_dids)?;
         // A verified local roster that excludes this account is sufficient removal proof.
         // Without MLS state, the home DS's ConversationNotFound or NotEntitled is only a lead
         // (`Some(conversation_unknown)`): authenticated owner evidence must pin the
@@ -3673,6 +3811,7 @@ impl WasmMlsClient {
                 }
                 self.pin_wasm_conversation_from_owner_history(conversation_id, &page.messages)?;
                 self.space_credential_cache.borrow_mut().clear();
+                self.invalidate_archive_inventories();
             }
             let page = session
                 .load_history(conversation_id, TimeRange::ALL)
@@ -3689,7 +3828,12 @@ impl WasmMlsClient {
             page.messages
         };
         let tombstoned_dids = self
-            .quarantine_listed_account_deletions(conversation_id, &history, prefetched_state)
+            .quarantine_listed_account_deletions(
+                conversation_id,
+                &history,
+                preverified.state,
+                &preverified.verified_entries,
+            )
             .await?;
         let db = self.require_db_mls()?;
         hide_deleted_accounts_wasm(db, conversation_id, &tombstoned_dids, &mut history)?;
@@ -5114,23 +5258,22 @@ impl WasmMlsClient {
         };
         deps.delete_account_remote_prepared(&prepared)
             .await
-            .map(|_| ())
-            .map_err(|e| MLSError::Internal(format!("delete remote account data: {e}")))
+            .map_err(|e| MLSError::Internal(format!("delete remote account data: {e}")))?;
+        self.invalidate_archive_gateway();
+        Ok(())
     }
 
     pub(crate) async fn get_read_state_impl(
         &self,
         conversation_id: &str,
     ) -> Result<Option<MailboxReadStateRecord>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let state = session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .get_read_state(conversation_id)
             .await
-            .map_err(wasm_archive_error)?;
+            .map_err(wasm_archive_error);
+        let state = handle.finish(res)?;
         Ok(state.map(|s| MailboxReadStateRecord {
             conversation_id: s.conversation_id,
             read_through_seq: s.read_through_seq,
@@ -5148,15 +5291,13 @@ impl WasmMlsClient {
                 return Ok(cached.clone());
             }
         }
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let s = session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .advance_read_state(conversation_id, candidate_seq)
             .await
-            .map_err(wasm_archive_error)?;
+            .map_err(wasm_archive_error);
+        let s = handle.finish(res)?;
         let out = MailboxReadStateRecord {
             conversation_id: s.conversation_id,
             read_through_seq: s.read_through_seq,
@@ -5171,15 +5312,13 @@ impl WasmMlsClient {
     pub(crate) async fn list_read_states_impl(
         &self,
     ) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        let list = session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .list_read_states()
             .await
-            .map_err(wasm_archive_error)?;
+            .map_err(wasm_archive_error);
+        let list = handle.finish(res)?;
         let records: Vec<MailboxReadStateRecord> = list
             .into_iter()
             .map(|s| MailboxReadStateRecord {
@@ -5202,48 +5341,27 @@ impl WasmMlsClient {
         &self,
         record: &catbird_mls::client::invite_link::AdminInviteLinkSecretRecord,
     ) -> Result<(), MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
         let updated_at = chat_wire::now_rfc3339_millis();
-        session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .put_invite_link_secret(record, &updated_at)
             .await
-            .map_err(wasm_archive_error)
-    }
-
-    /// Read one admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
-    pub(crate) async fn get_owner_mailbox_invite_link_secret_impl(
-        &self,
-        invite_link_id: &str,
-    ) -> Result<Option<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError>
-    {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        session
-            .get_invite_link_secret(invite_link_id)
-            .await
-            .map_err(wasm_archive_error)
+            .map_err(wasm_archive_error);
+        handle.finish(res)
     }
 
     /// List all admin `inviteSecret` records from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
     pub(crate) async fn list_owner_mailbox_invite_link_secrets_impl(
         &self,
     ) -> Result<Vec<catbird_mls::client::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .list_invite_link_secrets()
             .await
-            .map_err(wasm_archive_error)
+            .map_err(wasm_archive_error);
+        handle.finish(res)
     }
 
     /// Delete an admin `inviteSecret` record from `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`).
@@ -5251,15 +5369,13 @@ impl WasmMlsClient {
         &self,
         invite_link_id: &str,
     ) -> Result<(), MLSError> {
-        let mut session = self
-            .wasm_archive_deps()?
-            .enable()
-            .await
-            .map_err(wasm_archive_error)?;
-        session
+        let mut handle = self.acquire_reusable_mailbox_session().await?;
+        let res = handle
+            .session()
             .delete_invite_link_secret(invite_link_id)
             .await
-            .map_err(wasm_archive_error)
+            .map_err(wasm_archive_error);
+        handle.finish(res)
     }
 
     pub(crate) async fn flush_labyrinth_queue_impl(
@@ -5973,6 +6089,9 @@ impl WasmMlsClient {
             service_auth_pool: Rc::clone(&self.service_auth_pool),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
+            archive_gateway_generation: Rc::clone(&self.archive_gateway_generation),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
             platform_change_observer: Rc::clone(&self.platform_change_observer),
             reported_unrecognized_own_devices: Rc::clone(&self.reported_unrecognized_own_devices),
             local_state_was_reset: self.local_state_was_reset,
@@ -5996,4 +6115,93 @@ pub(crate) fn split_attachment_locator(locator: &str) -> Option<(&str, &str, &st
     let (before_hash, cid) = trimmed.split_once('#')?;
     let (space, repo) = before_hash.rsplit_once('/')?;
     (!space.is_empty() && !repo.is_empty() && !cid.is_empty()).then_some((space, repo, cid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn archive_gateway_reused_across_calls_and_invalidated_on_auth_rotation() {
+        let client = crate::WasmMlsClient::open_in_memory_for_test(
+            "did:plc:aliceaaaaaaaaaaaaaaaaaaa".into(),
+            "00000000-0000-4000-8000-000000000002".into(),
+            "did:web:ds.catbird.test".into(),
+            "https://ds.catbird.test".into(),
+            "https://pds.catbird.test".into(),
+            "22".repeat(32),
+        )
+        .expect("open in-memory client");
+        client.set_auth_token(Some("session-token-a".into()));
+
+        // Store an enrolled archive signer key so `wasm_archive_deps_with_gateway` can build a gateway.
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::protocol::CIPHERSUITE.signature_algorithm(),
+        )
+        .expect("generate signer");
+        let db = client.require_db_mls().expect("db");
+        let ts = now_ms();
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state(
+                "device_signer_json",
+                &serde_json::to_vec(&signer).expect("serialize signer"),
+                ts,
+            )?;
+            tx.put_account_meta("auth_generation", "1", ts)?;
+            Ok(())
+        })
+        .expect("seed enrolled signer");
+
+        let (_, gw1) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("first gateway");
+        let (_, gw2) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("second gateway");
+        assert!(
+            Arc::ptr_eq(&gw1, &gw2),
+            "consecutive calls must reuse the same WebArchiveGateway instance"
+        );
+
+        // Rotating auth token must invalidate the cached gateway.
+        client.set_auth_token(Some("session-token-b".into()));
+        let (_, gw3) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("gateway after rotation");
+        assert!(
+            !Arc::ptr_eq(&gw1, &gw3),
+            "auth token rotation must create a fresh WebArchiveGateway"
+        );
+
+        // Explicit invalidation must also replace the cached gateway.
+        client.invalidate_archive_gateway();
+        let (_, gw4) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("gateway after explicit invalidation");
+        assert!(
+            !Arc::ptr_eq(&gw3, &gw4),
+            "invalidate_archive_gateway must create a fresh WebArchiveGateway"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn preverified_conversation_deletions_tracks_pinned_sequencer_pairs() {
+        let mut verified = BTreeSet::new();
+        verified.insert(("did:web:ds.catbird.test".to_string(), 12i64));
+        let preverified = PreverifiedConversationDeletions {
+            state: None,
+            deleted_dids: BTreeMap::new(),
+            verified_entries: verified,
+        };
+        assert!(preverified
+            .verified_entries
+            .contains(&("did:web:ds.catbird.test".to_string(), 12)));
+        assert!(!preverified
+            .verified_entries
+            .contains(&("did:web:other.catbird.test".to_string(), 12)));
+        assert!(!preverified
+            .verified_entries
+            .contains(&("did:web:ds.catbird.test".to_string(), 13)));
+    }
 }

@@ -971,30 +971,6 @@ pub(crate) async fn send_bounded_http(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn bounded_pds_response(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, MLSError> {
-    use futures_util::StreamExt;
-    let unavailable = || MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into());
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(unavailable());
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| unavailable())?;
-        if chunk.len() > limit - bytes.len() {
-            return Err(unavailable());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn advance_wasm_counter_epoch(
     tx: &SqliteConn,
     cid: &str,
@@ -2574,29 +2550,6 @@ impl WasmMlsClient {
             }
         }
         Ok(Some(all_records))
-    }
-
-    pub(crate) async fn paginate_pds_collection_wasm(
-        &self,
-        pds_endpoint: &str,
-        did: &str,
-        collection: &str,
-        allow_404_empty: bool,
-    ) -> Result<Vec<Value>, MLSError> {
-        match self
-            .paginate_pds_collection_or_tombstone_wasm(
-                pds_endpoint,
-                did,
-                collection,
-                allow_404_empty,
-            )
-            .await?
-        {
-            Some(records) => Ok(records),
-            None => Err(MLSError::insufficient_permissions(format!(
-                "I4: PDS listRecords({did}, {collection}) returned repo tombstone"
-            ))),
-        }
     }
 
     async fn fetch_verified_pds_device_entries_or_tombstone_via_pds(

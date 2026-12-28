@@ -41,6 +41,120 @@ use crate::wasm_client_sync::{
 
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
 const PENDING_INVITE_SECRET_UPLOADS: &str = "pending_invite_secret_uploads";
+const MAX_INVITE_PREVIEW_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn validate_did_web_preview_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') || host == "localhost" {
+        return false;
+    }
+    let labels: Vec<_> = host.split('.').collect();
+    if labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || !label.is_ascii()
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                || !label.as_bytes()[0].is_ascii_alphanumeric()
+                || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+        })
+    {
+        return false;
+    }
+    let tld = labels.last().unwrap();
+    !tld.as_bytes()[0].is_ascii_digit()
+        && !matches!(
+            *tld,
+            "alt"
+                | "arpa"
+                | "example"
+                | "internal"
+                | "invalid"
+                | "local"
+                | "localhost"
+                | "onion"
+                | "test"
+        )
+}
+
+fn preview_invite_link_url(
+    ds_base: &str,
+    invite_link_id: &str,
+    sequencer_did: &str,
+) -> Result<String, MLSError> {
+    if !ds_base.is_empty() {
+        return Ok(format!(
+            "{ds_base}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}&sequencerDid={}",
+            chat_wire::urlencode_form_component(invite_link_id),
+            chat_wire::urlencode_form_component(sequencer_did),
+        ));
+    }
+    if let Some(host) = sequencer_did.strip_prefix("did:web:") {
+        if !validate_did_web_preview_hostname(host) {
+            return Err(MLSError::invalid_input(format!(
+                "invalid did:web sequencer host for invite link preview: {sequencer_did}"
+            )));
+        }
+        return Ok(format!(
+            "https://{host}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
+            chat_wire::urlencode_form_component(invite_link_id),
+        ));
+    }
+    Err(MLSError::invalid_input(
+        "home_ds_endpoint is required to preview a did:plc sequencer invite link",
+    ))
+}
+
+fn secret_matches_verified_link(
+    rec: &AdminInviteLinkSecretRecord,
+    cid: &str,
+    verified: &VerifiedActiveInviteLink,
+) -> bool {
+    if rec.conversation_id != cid || rec.invite_link_id != verified.invite_link_id {
+        return false;
+    }
+    let Ok(secret) = rec.invite_secret_bytes() else {
+        return false;
+    };
+    invite_link::derive_invite_link_keys(&secret).public_key == verified.invite_public_key
+}
+
+fn verified_active_link_for_view<'a>(
+    view: &Value,
+    cid: &str,
+    table: &'a invite_link::VerifiedInviteLinkTable,
+) -> Option<&'a VerifiedActiveInviteLink> {
+    if view["status"].as_str() != Some("active") || view["conversationId"].as_str() != Some(cid) {
+        return None;
+    }
+    let id = view["inviteLinkId"].as_str()?;
+    let verified = table.active.get(id)?;
+    let view_pk = chat_wire::json_bytes(&view["invitePublicKey"]).ok()?;
+    (view_pk.as_slice() == verified.invite_public_key).then_some(verified)
+}
+
+fn parse_and_verify_redeem_join_request_view(
+    cid: &str,
+    join_request_view: &Value,
+    verified_body: &Value,
+    kp_ref: [u8; 32],
+    request_digest: [u8; 32],
+) -> Result<JoinRequestInfo, MLSError> {
+    invite_link::verify_join_request_view_binding(cid, join_request_view, verified_body, kp_ref)?;
+    if let Some(raw_digest) = join_request_view
+        .get("redemptionDigest")
+        .filter(|v| !v.is_null())
+    {
+        let view_digest = chat_wire::json_bytes(raw_digest)?;
+        if view_digest.as_slice() != request_digest {
+            return Err(MLSError::Cryptography(
+                "O8: redeemInviteLink joinRequest redemptionDigest mismatch".into(),
+            ));
+        }
+    }
+    parse_join_request_view(join_request_view, true)
+}
 
 fn pending_invite_secret_uploads(tx: &impl WasmSqlBackend) -> Result<BTreeSet<String>, MLSError> {
     let Some(raw) = tx.get_account_meta(PENDING_INVITE_SECRET_UPLOADS)? else {
@@ -132,6 +246,7 @@ fn invite_response_conversation(
     prior: &Value,
     next: &Value,
     seq: i64,
+    actor_did: &str,
 ) -> Result<Option<ConversationRow>, MLSError> {
     let Some(conversation) = tx.get_conversation(cid)? else {
         return Ok(None);
@@ -147,6 +262,8 @@ fn invite_response_conversation(
     if !chat_wire::steps_from_local(prior, next, Some(&local), true, cid)? {
         return Ok(None);
     }
+    let roster = stored_roster(tx, cid)?;
+    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
     Ok(Some(conversation))
 }
 
@@ -481,6 +598,8 @@ impl WasmMlsClient {
                 "DirectParticipantMutationForbidden".into(),
             ));
         }
+        let roster = stored_roster(backend, cid)?;
+        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, cid)?;
         let prior = self
             .local_coordinates(cid)?
             .ok_or_else(|| MLSError::InvalidState("ConversationNotFound".into()))?;
@@ -770,7 +889,8 @@ impl WasmMlsClient {
         let ts = now_ms();
         let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.require_db_mls()?.write_tx(|tx| {
-            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            let Some(conversation) =
+                invite_response_conversation(tx, cid, &prior, &next, seq, &self.account_did)?
             else {
                 return Ok(None);
             };
@@ -873,7 +993,8 @@ impl WasmMlsClient {
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
         let gap_convo = self.require_db_mls()?.write_tx(|tx| {
-            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            let Some(conversation) =
+                invite_response_conversation(tx, cid, &prior, &next, seq, &self.account_did)?
             else {
                 return Ok(None);
             };
@@ -899,6 +1020,30 @@ impl WasmMlsClient {
         Ok(())
     }
 
+    async fn fetch_invite_link_preview_json(
+        &self,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, MLSError> {
+        let out = crate::wasm_client_sync::send_bounded_http(
+            self.http.get(url).header("Accept", "application/json"),
+            MAX_INVITE_PREVIEW_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            timeout_ms,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("GET getInviteLinkPreview failed: {e}")))?;
+        if !(200..300).contains(&out.status) {
+            return Err(MLSError::Internal(format!(
+                "GET blue.catbird.chat.getInviteLinkPreview returned HTTP {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.body)
+            )));
+        }
+        serde_json::from_slice(&out.body)
+            .map_err(|e| MLSError::Internal(format!("parse getInviteLinkPreview response: {e}")))
+    }
+
     pub(crate) async fn preview_invite_link_impl(
         &self,
         raw_url_or_fragment: &str,
@@ -907,45 +1052,10 @@ impl WasmMlsClient {
         let keys = invite_link::derive_invite_link_keys(&parsed.invite_secret);
 
         let base = self.ds_base();
-        let url = if !base.is_empty() {
-            format!(
-                "{base}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}&sequencerDid={}",
-                chat_wire::urlencode_form_component(&parsed.invite_link_id),
-                chat_wire::urlencode_form_component(&parsed.sequencer_did),
-            )
-        } else if let Some(host) = parsed.sequencer_did.strip_prefix("did:web:") {
-            let host_decoded = host.replace("%3A", ":").replace("%3a", ":");
-            format!(
-                "https://{host_decoded}/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
-                chat_wire::urlencode_form_component(&parsed.invite_link_id),
-            )
-        } else {
-            return Err(MLSError::invalid_input(
-                "home_ds_endpoint is required to preview a did:plc sequencer invite link",
-            ));
-        };
-
-        let resp = self
-            .http
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| MLSError::Internal(format!("GET getInviteLinkPreview failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MLSError::Internal(format!("read getInviteLinkPreview body: {e}")))?
-            .to_vec();
-        if !(200..300).contains(&status) {
-            return Err(MLSError::Internal(format!(
-                "GET blue.catbird.chat.getInviteLinkPreview returned HTTP {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )));
-        }
-        let val: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| MLSError::Internal(format!("parse getInviteLinkPreview response: {e}")))?;
+        let url = preview_invite_link_url(&base, &parsed.invite_link_id, &parsed.sequencer_did)?;
+        let val = self
+            .fetch_invite_link_preview_json(&url, crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS)
+            .await?;
         let active = val["active"].as_bool().ok_or_else(|| {
             MLSError::Cryptography("getInviteLinkPreview missing active boolean".into())
         })?;
@@ -1029,6 +1139,8 @@ impl WasmMlsClient {
             .map_err(|e| MLSError::invalid_input(format!("invalid conversationId: {e}")))?;
 
         let db = self.require_db_mls()?;
+        let roster = stored_roster(db.backend(), cid)?;
+        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, cid)?;
         let sequencer_did = db
             .backend()
             .get_conversation(cid)?
@@ -1056,24 +1168,26 @@ impl WasmMlsClient {
             .as_array()
             .ok_or_else(|| MLSError::Cryptography("listInviteLinks missing links array".into()))?;
 
+        let table = stored_invite_links(db.backend(), cid)?;
         let mut secret_by_id: BTreeMap<String, AdminInviteLinkSecretRecord> = BTreeMap::new();
         let mut missing_active_secret = false;
         for view in links {
-            let Some(id) = view["inviteLinkId"].as_str() else {
+            let Some(verified) = verified_active_link_for_view(view, cid, &table) else {
                 continue;
             };
+            let id = verified.invite_link_id.as_str();
             if let Some(raw) = db
                 .backend()
                 .get_account_meta(&invite_link::local_invite_link_secret_key(id))?
             {
                 if let Ok(rec) = serde_json::from_str::<AdminInviteLinkSecretRecord>(&raw) {
-                    secret_by_id.insert(id.to_owned(), rec);
-                    continue;
+                    if secret_matches_verified_link(&rec, cid, verified) {
+                        secret_by_id.insert(id.to_owned(), rec);
+                        continue;
+                    }
                 }
             }
-            if view["status"].as_str() == Some("active")
-                && view["createdByDid"].as_str() == Some(self.account_did.as_str())
-            {
+            if view["createdByDid"].as_str() == Some(self.account_did.as_str()) {
                 missing_active_secret = true;
             }
         }
@@ -1083,16 +1197,28 @@ impl WasmMlsClient {
                 let ts = now_ms();
                 let mut to_cache = Vec::new();
                 for rec in mailbox_records {
-                    if rec.conversation_id == cid {
-                        if !secret_by_id.contains_key(&rec.invite_link_id) {
-                            to_cache.push(rec.clone());
-                        }
-                        secret_by_id.insert(rec.invite_link_id.clone(), rec);
+                    let Some(verified) = table.active.get(&rec.invite_link_id) else {
+                        continue;
+                    };
+                    if !secret_matches_verified_link(&rec, cid, verified) {
+                        continue;
                     }
+                    if !secret_by_id.contains_key(&rec.invite_link_id) {
+                        to_cache.push(rec.clone());
+                    }
+                    secret_by_id.insert(rec.invite_link_id.clone(), rec);
                 }
                 if !to_cache.is_empty() {
                     let _ = db.write_tx(|tx| {
+                        let current_table = stored_invite_links(tx, cid)?;
                         for rec in &to_cache {
+                            let Some(verified) = current_table.active.get(&rec.invite_link_id)
+                            else {
+                                continue;
+                            };
+                            if !secret_matches_verified_link(rec, cid, verified) {
+                                continue;
+                            }
                             tx.put_account_meta(
                                 &invite_link::local_invite_link_secret_key(&rec.invite_link_id),
                                 &serde_json::to_string(rec)?,
@@ -1105,21 +1231,29 @@ impl WasmMlsClient {
             }
         }
 
+        let table = stored_invite_links(db.backend(), cid)?;
         let mut out = Vec::with_capacity(links.len());
         for view in links {
-            let invite_url = view["inviteLinkId"]
-                .as_str()
-                .and_then(|id| secret_by_id.get(id))
-                .and_then(|rec| {
-                    let expected_pk = chat_wire::json_bytes(&view["invitePublicKey"]).ok()?;
-                    let secret = rec.invite_secret_bytes().ok()?;
-                    let derived = invite_link::derive_invite_link_keys(&secret);
-                    if derived.public_key.as_slice() != expected_pk.as_slice() {
-                        return None;
-                    }
-                    rec.invite_url().ok()
-                });
-            out.push(parse_invite_link_view(view, &sequencer_did, invite_url)?);
+            let mut info = parse_invite_link_view(view, &sequencer_did, None)?;
+            if info.conversation_id != cid {
+                continue;
+            }
+            if info.status == "active" {
+                if let Some(verified) = verified_active_link_for_view(view, cid, &table) {
+                    info.invite_url = secret_by_id
+                        .get(&info.invite_link_id)
+                        .filter(|rec| secret_matches_verified_link(rec, cid, verified))
+                        .and_then(|rec| rec.invite_url().ok());
+                    out.push(info);
+                } else if include_revoked {
+                    info.status = "revoked".to_owned();
+                    info.invite_url = None;
+                    out.push(info);
+                }
+            } else {
+                info.invite_url = None;
+                out.push(info);
+            }
         }
         Ok(out)
     }
@@ -1297,7 +1431,13 @@ impl WasmMlsClient {
                 })
             }
             "joinRequested" => {
-                let jr = parse_join_request_view(&answer["joinRequest"], true)?;
+                let jr = parse_and_verify_redeem_join_request_view(
+                    &cid,
+                    &answer["joinRequest"],
+                    &verified_body,
+                    kp_ref,
+                    request_digest,
+                )?;
                 Ok(RedeemInviteLinkResult {
                     outcome: RedeemInviteLinkOutcomeDto::JoinRequested,
                     conversation_id: cid,
@@ -1551,7 +1691,8 @@ impl WasmMlsClient {
         let next_str = serde_json::to_string(&next)?;
         let ts = now_ms();
         let gap_convo = db.write_tx(|tx| {
-            let Some(conversation) = invite_response_conversation(tx, cid, &prior, &next, seq)?
+            let Some(conversation) =
+                invite_response_conversation(tx, cid, &prior, &next, seq, &self.account_did)?
             else {
                 return Ok(None);
             };
@@ -1676,6 +1817,8 @@ impl WasmMlsClient {
             .map_err(|e| MLSError::invalid_input(format!("invalid conversationId: {e}")))?
             .to_string();
         let db = self.require_db_mls()?;
+        let roster = stored_roster(db.backend(), &cid)?;
+        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, &cid)?;
         let sequencer_did = db
             .backend()
             .get_conversation(&cid)?
@@ -1919,7 +2062,173 @@ mod tests {
     use super::*;
     use crate::wasm_client_sync::invite_sync_entry_steps;
     use catbird_mls::storage::driver_wasm::WasmAccountDb;
+    use openmls_basic_credential::SignatureKeyPair;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen(inline_js = r#"
+let inviteOrigFetch;
+let inviteMock = null;
+export function installInviteFetchMock(configJson) {
+  inviteOrigFetch = globalThis.fetch;
+  inviteMock = { cfg: JSON.parse(configJson), urls: [], mailboxCalls: 0, dsCalls: 0 };
+  globalThis.fetch = async (request) => {
+    const url = typeof request === 'string' ? request : request.url;
+    inviteMock.urls.push(url);
+    if (url.includes('pds.catbird.test') && !url.includes('com.atproto.server.getServiceAuth')) {
+      inviteMock.mailboxCalls += 1;
+    } else if (!url.includes('pds.catbird.test')) {
+      inviteMock.dsCalls += 1;
+    }
+    if (inviteMock.cfg.hangMs && inviteMock.cfg.hangMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, inviteMock.cfg.hangMs));
+    }
+    if (url.includes('com.atproto.server.getServiceAuth')) {
+      const r = new Response(JSON.stringify({ token: 'service-auth-jwt' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+      Object.defineProperty(r, 'url', { value: url });
+      return r;
+    }
+    if (inviteMock.cfg.oversizedBytes && inviteMock.cfg.oversizedBytes > 0) {
+      const chunk = 'a'.repeat(inviteMock.cfg.oversizedBytes);
+      const r = new Response(chunk, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+      Object.defineProperty(r, 'url', { value: url });
+      return r;
+    }
+    const routes = inviteMock.cfg.routes || {};
+    for (const [needle, spec] of Object.entries(routes)) {
+      if (url.includes(needle)) {
+        const body = typeof spec.body === 'string' ? spec.body : JSON.stringify(spec.body);
+        const r = new Response(body, {
+          status: spec.status || 200,
+          headers: { 'content-type': 'application/json' },
+        });
+        Object.defineProperty(r, 'url', { value: url });
+        return r;
+      }
+    }
+    throw new Error('unexpected invite mock fetch: ' + url);
+  };
+}
+export function inviteMockMailboxCalls() { return inviteMock ? inviteMock.mailboxCalls : 0; }
+export function inviteMockDsCalls() { return inviteMock ? inviteMock.dsCalls : 0; }
+export function restoreInviteFetchMock() {
+  if (inviteOrigFetch) {
+    globalThis.fetch = inviteOrigFetch;
+    inviteOrigFetch = null;
+  }
+  inviteMock = null;
+}
+"#)]
+    extern "C" {
+        fn installInviteFetchMock(config_json: &str);
+        fn inviteMockMailboxCalls() -> u32;
+        fn inviteMockDsCalls() -> u32;
+        fn restoreInviteFetchMock();
+    }
+
+    struct RestoreInviteFetch;
+    impl Drop for RestoreInviteFetch {
+        fn drop(&mut self) {
+            restoreInviteFetchMock();
+        }
+    }
+
+    fn seed_roster(tx: &impl WasmSqlBackend, cid: &str, roster: &Value) -> Result<(), MLSError> {
+        tx.put_account_meta(
+            &chat_wire::conversation_roster_key(cid),
+            &serde_json::to_string(roster)?,
+            1,
+        )
+    }
+
+    fn make_test_client(account_did: &str, home_ds_endpoint: &str) -> WasmMlsClient {
+        let conn =
+            Rc::new(crate::sqlite_conn::SqliteConn::open_in_memory(&"00".repeat(32)).unwrap());
+        let db = WasmAccountDb::new(conn);
+        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer_bytes = serde_json::to_vec(&signer).unwrap();
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state("device_signer_json", &signer_bytes, 1)?;
+            tx.put_account_meta("auth_generation", "1", 1)?;
+            tx.put_account_meta("device_pending_approval", "false", 1)
+        })
+        .unwrap();
+        WasmMlsClient {
+            account_did: account_did.to_owned(),
+            account_did_hash: "00".repeat(16),
+            device_id: "33333333-4444-4555-8666-777777777777".to_owned(),
+            home_ds_did: "did:web:chat.catbird.blue".to_owned(),
+            home_ds_endpoint: home_ds_endpoint.to_owned(),
+            pds_endpoint: "https://pds.catbird.test".to_owned(),
+            auth_token: RefCell::new(Some("session-token".to_owned())),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: Some(db),
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: Default::default(),
+            archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
+            recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            last_read_states: RefCell::new(HashMap::new()),
+            warm_send_auth: Rc::new(RefCell::new(None)),
+            warming_send_auth: Rc::new(Cell::new(false)),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            local_state_was_reset: false,
+            pending_erasure_db_path: None,
+        }
+    }
+
+    fn seed_active_group(client: &WasmMlsClient, cid: &str, roster: Option<&Value>) {
+        let group_id = [7u8; 16];
+        let row = ConversationRow {
+            conversation_id: cid.into(),
+            group_id: group_id.to_vec(),
+            generation: 1,
+            epoch: 0,
+            last_seq: 10,
+            sequencer_did: "did:web:chat.catbird.blue".into(),
+            space_uri: None,
+            title: Some("Group".into()),
+            unread_count: 0,
+            updated_at_ms: 1,
+        };
+        let coords = json!({
+            "conversationId": cid,
+            "groupId": {"$bytes": STANDARD.encode(group_id)},
+            "groupContextHash": {"$bytes": STANDARD.encode([7; 32])},
+            "confirmationTag": {"$bytes": STANDARD.encode([8; 32])},
+            "generation": 1,
+            "epoch": 0,
+            "stateVersion": 4,
+            "lifecycle": "active",
+        });
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                tx.upsert_conversation(&row)?;
+                tx.put_account_meta(
+                    &format!("conversation_coords:{cid}"),
+                    &serde_json::to_string(&coords)?,
+                    1,
+                )?;
+                if let Some(roster) = roster {
+                    seed_roster(tx, cid, roster)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[wasm_bindgen_test]
     fn invite_response_skips_a_verified_echo_or_later_commit() {
@@ -1950,10 +2259,14 @@ mod tests {
         });
         let mut next = prior.clone();
         next["stateVersion"] = json!(5);
+        let admin_roster = json!({
+            actor: { "status": "active", "role": "admin" }
+        });
         db.write_tx(|tx| {
             tx.upsert_conversation(&row)?;
             tx.put_account_meta(&key, &serde_json::to_string(&prior)?, 1)?;
-            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_some());
+            seed_roster(tx, cid, &admin_roster)?;
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11, actor)?.is_some());
             Ok(())
         })
         .unwrap();
@@ -1961,7 +2274,7 @@ mod tests {
         db.write_tx(|tx| {
             // The response's coordinates were applied while its contiguous cursor was held.
             tx.put_account_meta(&key, &serde_json::to_string(&next)?, 2)?;
-            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11, actor)?.is_none());
             assert!(!invite_sync_entry_steps(
                 tx, &row, 11, &prior, &next, actor, true
             )?);
@@ -1970,7 +2283,7 @@ mod tests {
             let mut different = next.clone();
             different["groupContextHash"] = json!({"$bytes": STANDARD.encode([9; 32])});
             tx.put_account_meta(&key, &serde_json::to_string(&different)?, 2)?;
-            assert!(invite_response_conversation(tx, cid, &prior, &next, 11).is_err());
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11, actor).is_err());
 
             // Ordinary sync consumed the echo and then verified a peer's next MLS Commit.
             let mut newer = next.clone();
@@ -1980,7 +2293,7 @@ mod tests {
             row.epoch = 1;
             tx.upsert_conversation(&row)?;
             tx.put_account_meta(&key, &serde_json::to_string(&newer)?, 3)?;
-            assert!(invite_response_conversation(tx, cid, &prior, &next, 11)?.is_none());
+            assert!(invite_response_conversation(tx, cid, &prior, &next, 11, actor)?.is_none());
             assert!(!invite_sync_entry_steps(
                 tx, &row, 11, &prior, &next, actor, true
             )?);
@@ -1991,6 +2304,460 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn invite_admin_guards_reject_missing_roster_and_non_admins() {
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let actor = "did:plc:abcdefghijklmnopqrstuvwx";
+        let client = make_test_client(actor, "https://ds.catbird.test");
+
+        // Missing roster fails closed with RosterUnverified across all admin entry points.
+        seed_active_group(&client, cid, None);
+        assert!(matches!(
+            client.require_active_group_for_invite_admin(cid),
+            Err(MLSError::RosterUnverified { .. })
+        ));
+        assert!(matches!(
+            client.list_invite_links_impl(cid, false).await,
+            Err(MLSError::RosterUnverified { .. })
+        ));
+        assert!(matches!(
+            client.list_join_requests_impl(cid).await,
+            Err(MLSError::RosterUnverified { .. })
+        ));
+
+        let prior = client.local_coordinates(cid).unwrap().unwrap();
+        let mut next = prior.clone();
+        next["stateVersion"] = json!(5);
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                assert!(matches!(
+                    invite_response_conversation(tx, cid, &prior, &next, 11, actor),
+                    Err(MLSError::RosterUnverified { .. })
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        // Non-admin active member fails closed with InsufficientPermissions.
+        let member_roster = json!({
+            actor: { "status": "active", "role": "member" }
+        });
+        seed_active_group(&client, cid, Some(&member_roster));
+        assert!(matches!(
+            client.require_active_group_for_invite_admin(cid),
+            Err(MLSError::InsufficientPermissions { .. })
+        ));
+        assert!(matches!(
+            client.list_invite_links_impl(cid, false).await,
+            Err(MLSError::InsufficientPermissions { .. })
+        ));
+        assert!(matches!(
+            client.list_join_requests_impl(cid).await,
+            Err(MLSError::InsufficientPermissions { .. })
+        ));
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                assert!(matches!(
+                    invite_response_conversation(tx, cid, &prior, &next, 11, actor),
+                    Err(MLSError::InsufficientPermissions { .. })
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        // Active admin passes require_active_group_for_invite_admin and invite_response_conversation.
+        let admin_roster = json!({
+            actor: { "status": "active", "role": "admin" }
+        });
+        seed_active_group(&client, cid, Some(&admin_roster));
+        assert!(client.require_active_group_for_invite_admin(cid).is_ok());
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                assert!(invite_response_conversation(tx, cid, &prior, &next, 11, actor)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn list_invite_links_reconciles_against_local_state_and_skips_revoked_hydration() {
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let actor = "did:plc:abcdefghijklmnopqrstuvwx";
+        let revoked_id = "11111111-2222-4333-8444-555555555555";
+        let active_id = "22222222-3333-4444-8555-666666666666";
+        let revoked_secret = [3u8; 32];
+        let active_secret = [4u8; 32];
+        let revoked_keys = invite_link::derive_invite_link_keys(&revoked_secret);
+        let active_keys = invite_link::derive_invite_link_keys(&active_secret);
+
+        let client = make_test_client(actor, "https://ds.catbird.test");
+        let admin_roster = json!({
+            actor: { "status": "active", "role": "admin" }
+        });
+        seed_active_group(&client, cid, Some(&admin_roster));
+
+        // Seed only `active_id` in verified local state (revoked_id is absent / locally revoked),
+        // and leave a stale local secret for revoked_id to ensure it is never exposed.
+        let revoked_rec = AdminInviteLinkSecretRecord::new(
+            revoked_id.into(),
+            cid.into(),
+            "did:web:chat.catbird.blue".into(),
+            &revoked_secret,
+            "2026-12-02T11:00:00.000Z".into(),
+        )
+        .unwrap();
+        let active_rec = AdminInviteLinkSecretRecord::new(
+            active_id.into(),
+            cid.into(),
+            "did:web:chat.catbird.blue".into(),
+            &active_secret,
+            "2026-12-02T11:00:00.000Z".into(),
+        )
+        .unwrap();
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                let mut table = stored_invite_links(tx, cid)?;
+                table.apply_link_created(
+                    VerifiedActiveInviteLink {
+                        invite_link_id: active_id.into(),
+                        invite_public_key: active_keys.public_key,
+                        mode: InviteLinkMode::Open,
+                        allowed_dids: None,
+                        max_uses: None,
+                        use_count: 0,
+                        expires_at: None,
+                        created_seq: 1,
+                        denied_did_hashes_after_created_seq: Vec::new(),
+                    },
+                    None,
+                )?;
+                store_invite_links(tx, cid, &table, 1)?;
+                tx.put_account_meta(
+                    &invite_link::local_invite_link_secret_key(revoked_id),
+                    &serde_json::to_string(&revoked_rec)?,
+                    1,
+                )?;
+                tx.put_account_meta(
+                    &invite_link::local_invite_link_secret_key(active_id),
+                    &serde_json::to_string(&active_rec)?,
+                    1,
+                )
+            })
+            .unwrap();
+
+        let ds_response = json!({
+            "links": [
+                {
+                    "inviteLinkId": revoked_id,
+                    "conversationId": cid,
+                    "generation": 1,
+                    "createdSeq": 1,
+                    "createdByDid": actor,
+                    "createdByDeviceId": client.device_id,
+                    "inviteKeyId": revoked_keys.key_id,
+                    "invitePublicKey": { "$bytes": STANDARD.encode(revoked_keys.public_key) },
+                    "mode": "open",
+                    "useCount": 0,
+                    "status": "active",
+                    "createdAt": "2026-12-02T11:00:00.000Z"
+                },
+                {
+                    "inviteLinkId": active_id,
+                    "conversationId": cid,
+                    "generation": 1,
+                    "createdSeq": 2,
+                    "createdByDid": actor,
+                    "createdByDeviceId": client.device_id,
+                    "inviteKeyId": active_keys.key_id,
+                    "invitePublicKey": { "$bytes": STANDARD.encode(active_keys.public_key) },
+                    "mode": "open",
+                    "useCount": 0,
+                    "status": "active",
+                    "createdAt": "2026-12-02T11:00:00.000Z"
+                }
+            ]
+        });
+        let mock_cfg = json!({
+            "routes": {
+                "blue.catbird.chat.listInviteLinks": { "status": 200, "body": ds_response }
+            }
+        });
+        installInviteFetchMock(&mock_cfg.to_string());
+        let _restore = RestoreInviteFetch;
+
+        // With include_revoked = false: revoked link is omitted, active link retains invite_url,
+        // and OwnerMailbox hydration on PDS is never triggered.
+        let active_only = client.list_invite_links_impl(cid, false).await.unwrap();
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].invite_link_id, active_id);
+        assert_eq!(active_only[0].status, "active");
+        assert!(active_only[0].invite_url.is_some());
+        assert_eq!(inviteMockMailboxCalls(), 0);
+
+        // Even when the revoked link has no local secret at all, claiming it is active must not
+        // trigger OwnerMailbox hydration.
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| {
+                tx.delete_account_meta(&invite_link::local_invite_link_secret_key(revoked_id))
+            })
+            .unwrap();
+
+        // With include_revoked = true: revoked link cannot appear as active and omits invite_url.
+        let all_links = client.list_invite_links_impl(cid, true).await.unwrap();
+        assert_eq!(all_links.len(), 2);
+        let revoked_entry = all_links
+            .iter()
+            .find(|l| l.invite_link_id == revoked_id)
+            .unwrap();
+        assert_eq!(revoked_entry.status, "revoked");
+        assert!(revoked_entry.invite_url.is_none());
+        assert_eq!(inviteMockMailboxCalls(), 0);
+    }
+
+    #[wasm_bindgen_test]
+    fn redeem_join_request_binding_rejects_mismatched_fields_and_digest() {
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let link_id = "11111111-2222-4333-8444-555555555555";
+        let recovery_id = "22222222-3333-4444-8555-666666666666";
+        let jr_id = "33333333-4444-4555-8666-777777777777";
+        let actor_did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let actor_dev = "44444444-5555-4666-8777-888888888888";
+        let kp_ref = [0x42u8; 32];
+        let request_digest = [0x99u8; 32];
+
+        let verified_body = json!({
+            "conversationId": cid,
+            "inviteLinkId": link_id,
+            "actorDid": actor_did,
+            "actorDeviceId": actor_dev,
+            "recoveryRequestId": recovery_id,
+        });
+        let valid_view = json!({
+            "joinRequestId": jr_id,
+            "conversationId": cid,
+            "inviteLinkId": link_id,
+            "requesterDid": actor_did,
+            "requesterDeviceId": actor_dev,
+            "recoveryRequestId": recovery_id,
+            "keyPackageRef": { "$bytes": STANDARD.encode(kp_ref) },
+            "redemptionDigest": { "$bytes": STANDARD.encode(request_digest) },
+            "status": "pending",
+            "requestedAt": "2026-12-02T11:00:00.000Z",
+            "expiresAt": "2026-12-09T11:00:00.000Z",
+        });
+
+        let ok = parse_and_verify_redeem_join_request_view(
+            cid,
+            &valid_view,
+            &verified_body,
+            kp_ref,
+            request_digest,
+        )
+        .unwrap();
+        assert!(ok.verified_redemption);
+        assert_eq!(ok.join_request_id, jr_id);
+
+        // Mutating any bound field or redemptionDigest must fail closed.
+        let mutations: Vec<(&str, Value)> = vec![
+            (
+                "conversationId",
+                json!("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"),
+            ),
+            (
+                "inviteLinkId",
+                json!("99999999-8888-4777-8666-555555555555"),
+            ),
+            ("requesterDid", json!("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz")),
+            (
+                "recoveryRequestId",
+                json!("88888888-7777-4666-8555-444444444444"),
+            ),
+            (
+                "keyPackageRef",
+                json!({ "$bytes": STANDARD.encode([0x11u8; 32]) }),
+            ),
+            (
+                "redemptionDigest",
+                json!({ "$bytes": STANDARD.encode([0x22u8; 32]) }),
+            ),
+        ];
+        for (field, bad_value) in mutations {
+            let mut tampered = valid_view.clone();
+            tampered[field] = bad_value;
+            assert!(
+                parse_and_verify_redeem_join_request_view(
+                    cid,
+                    &tampered,
+                    &verified_body,
+                    kp_ref,
+                    request_digest,
+                )
+                .is_err(),
+                "expected tampered field `{field}` to fail binding verification"
+            );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn redeem_invite_link_impl_rejects_mismatched_join_requested_view() {
+        let cid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let link_id = "11111111-2222-4333-8444-555555555555";
+        let jr_id = "33333333-4444-4555-8666-777777777777";
+        let actor_did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let sequencer_did = "did:web:chat.catbird.blue";
+        let secret = [0x77u8; 32];
+        let keys = invite_link::derive_invite_link_keys(&secret);
+        let preview = invite_link::encrypt_invite_preview(
+            &keys.preview_key,
+            &[0x12u8; 12],
+            link_id,
+            sequencer_did,
+            &InviteLinkPreviewPlaintext {
+                conversation_id: cid.into(),
+                title: "Approval Group".into(),
+                description: None,
+                inviter_handle: None,
+            },
+        )
+        .unwrap();
+        let invite_url =
+            invite_link::encode_invite_link_url(link_id, &secret, sequencer_did).unwrap();
+
+        let client = make_test_client(actor_did, "https://ds.catbird.test");
+        let preview_resp = json!({
+            "active": true,
+            "mode": "approvalRequired",
+            "encryptedPreview": { "$bytes": STANDARD.encode(&preview.ciphertext) },
+            "previewNonce": { "$bytes": STANDARD.encode(preview.nonce) },
+            "memberCount": 2,
+            "restrictedByAllowlist": false,
+        });
+        // Server returns a spoofed joinRequest whose recoveryRequestId and keyPackageRef do not
+        // match the signed redemption request.
+        let spoofed_redeem_resp = json!({
+            "outcome": "joinRequested",
+            "joinRequest": {
+                "joinRequestId": jr_id,
+                "conversationId": cid,
+                "inviteLinkId": link_id,
+                "requesterDid": actor_did,
+                "requesterDeviceId": client.device_id,
+                "recoveryRequestId": "99999999-8888-4777-8666-555555555555",
+                "keyPackageRef": { "$bytes": STANDARD.encode([0xAAu8; 32]) },
+                "status": "pending",
+                "requestedAt": "2026-12-02T11:00:00.000Z",
+                "expiresAt": "2026-12-09T11:00:00.000Z",
+            }
+        });
+        let mock_cfg = json!({
+            "routes": {
+                "blue.catbird.chat.getInviteLinkPreview": { "status": 200, "body": preview_resp },
+                "blue.catbird.chat.redeemInviteLink": { "status": 200, "body": spoofed_redeem_resp },
+            }
+        });
+        installInviteFetchMock(&mock_cfg.to_string());
+        let _restore = RestoreInviteFetch;
+
+        let err = client
+            .redeem_invite_link_impl(&invite_url)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MLSError::Cryptography(_)),
+            "expected Cryptography binding failure, got: {err}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn preview_invite_link_rejects_malformed_did_web_and_enforces_http_bounds() {
+        let link_id = "11111111-2222-4333-8444-555555555555";
+        let secret = [0x55u8; 32];
+
+        // Valid production did:web host is accepted without percent-decoding.
+        let good_url = preview_invite_link_url("", link_id, "did:web:chat.catbird.blue").unwrap();
+        assert!(good_url.starts_with(
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId="
+        ));
+
+        // Reject percent-encoded ports, raw ports, paths, userinfo, IP literals, single-label,
+        // and reserved TLDs.
+        let bad_dids = [
+            "did:web:chat.catbird.blue%3A8443",
+            "did:web:chat.catbird.blue%3a443",
+            "did:web:chat.catbird.blue:8443",
+            "did:web:chat.catbird.blue:path",
+            "did:web:chat.catbird.blue/path",
+            "did:web:user@chat.catbird.blue",
+            "did:web:127.0.0.1",
+            "did:web:[::1]",
+            "did:web:localhost",
+            "did:web:ds.localhost",
+            "did:web:ds.local",
+            "did:web:ds.internal",
+            "did:web:ds.test",
+            "did:web:ds.example",
+            "did:web:ds.onion",
+            "did:web:ds.arpa",
+            "did:web:ds.alt",
+            "did:web:ds.invalid",
+            "did:web:Chat.Catbird.Blue",
+            "did:web:chat.catbird.blue.",
+        ];
+        for bad_did in bad_dids {
+            assert!(
+                preview_invite_link_url("", link_id, bad_did).is_err(),
+                "expected malformed did:web host `{bad_did}` to be rejected"
+            );
+        }
+
+        // Enforce 2xx response size cap via preview_invite_link_impl -> send_bounded_http.
+        let client = make_test_client("did:plc:abcdefghijklmnopqrstuvwx", "");
+        let invite_url =
+            invite_link::encode_invite_link_url(link_id, &secret, "did:web:chat.catbird.blue")
+                .unwrap();
+        let oversized_cfg = json!({
+            "oversizedBytes": MAX_INVITE_PREVIEW_RESPONSE_BYTES + 1024
+        });
+        installInviteFetchMock(&oversized_cfg.to_string());
+        let _restore = RestoreInviteFetch;
+        let err = client
+            .preview_invite_link_impl(&invite_url)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded") || err.to_string().contains("too large"),
+            "unexpected oversized error: {err}"
+        );
+
+        // Enforce timeout via send_bounded_http on fetch_invite_link_preview_json.
+        let hang_cfg = json!({ "hangMs": 500 });
+        installInviteFetchMock(&hang_cfg.to_string());
+        let timeout_err = client
+            .fetch_invite_link_preview_json(
+                "https://chat.catbird.blue/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId=test",
+                25,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
     }
 
     #[wasm_bindgen_test]

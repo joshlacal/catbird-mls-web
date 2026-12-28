@@ -19,12 +19,14 @@
 pub(crate) mod interaction_wire;
 pub mod protocol;
 pub mod security_policy;
+pub mod wasm_error;
 
 pub use protocol::{
     clean_leaf_capabilities, validate_local_state_generation, LocalStateOpenAction,
     UnsupportedDataGenerationError, CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, CIPHERSUITE,
     CIPHERSUITE_ID, CIPHERSUITE_NAME, LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION,
 };
+pub use wasm_error::{OpfsErrorKind, WasmErrorCategory, WasmErrorPayload, WasmRecoveryAction};
 
 #[cfg(target_arch = "wasm32")]
 mod browser_exports;
@@ -123,7 +125,7 @@ pub fn catbird_mls_ciphersuite_name() -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_release_opfs_lock() -> Result<(), JsValue> {
-    sqlite_conn::SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
+    sqlite_conn::SqliteConn::release_opfs_owner().map_err(wasm_error::sqlite_to_js_err)
 }
 
 // ---------------------------------------------------------------------------

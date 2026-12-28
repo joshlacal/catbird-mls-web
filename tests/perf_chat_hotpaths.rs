@@ -734,13 +734,10 @@ async fn inventory_retry_after_is_scoped_to_signed_discovery() {
     let bob = open_client(&bob_did, BOB_DEVICE).await;
     resetPerfCounts();
     setInventoryFault("RateLimited", 429, "900");
-    assert!(bob
-        .sync()
-        .await
-        .unwrap_err()
-        .as_string()
-        .unwrap()
-        .contains("RateLimited"));
+    assert!(
+        catbird_mls_web::wasm_error::js_error_diagnostic(&bob.sync().await.unwrap_err())
+            .contains("RateLimited")
+    );
     setInventoryFault("", 0, "");
 
     alice
@@ -755,13 +752,10 @@ async fn inventory_retry_after_is_scoped_to_signed_discovery() {
     drop(bob);
     let bob = open_client(&bob_did, BOB_DEVICE).await;
     advancePerfClock(600_000);
-    assert!(bob
-        .prepare_subscription_ticket()
-        .await
-        .unwrap_err()
-        .as_string()
-        .unwrap()
-        .contains("RateLimited"));
+    assert!(catbird_mls_web::wasm_error::js_error_diagnostic(
+        &bob.prepare_subscription_ticket().await.unwrap_err()
+    )
+    .contains("RateLimited"));
     assert!(bob.sync().await.is_err());
     let counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
     assert_eq!(counts["blue.catbird.chat.getConversations"], 1);

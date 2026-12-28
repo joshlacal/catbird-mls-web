@@ -870,7 +870,7 @@ async fn send(client: &WasmMlsClient, cid: &str, n: u32, text: &str) -> Result<M
     let row = client
         .send_message(cid.into(), message_id(n), text.into())
         .await
-        .map_err(|error| error.as_string().unwrap_or_default())?;
+        .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))?;
     Ok(serde_wasm_bindgen::from_value(row).unwrap())
 }
 
@@ -936,12 +936,9 @@ async fn mandatory_control_kinds_require_receipts() {
     for kind in RECEIPT_ABSENCE_KINDS {
         let entry = receiptless_corpus_entry(kind, cid, &bob, BOB_DEVICE, &signer);
         setEntry(cid, &entry.to_string());
-        let error = alice_client
-            .sync()
-            .await
-            .expect_err(kind)
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client.sync().await.expect_err(kind),
+        );
         assert!(
             error.contains("missing sequencerReceipt"),
             "{kind} stopped before its I13 gate: {error}"
@@ -1009,12 +1006,12 @@ async fn sync_requires_contiguous_entry_seq_and_increasing_peer_send_counter() {
     send(&bob_client, cid, 2, "two").await.unwrap();
 
     let dropped = dropEntry(cid, 2);
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("seq 3 cannot cover a missing seq 2")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("seq 3 cannot cover a missing seq 2"),
+    );
     assert!(
         error.contains("non-contiguous conversation sequence"),
         "{error}"
@@ -1216,7 +1213,7 @@ async fn same_epoch_coordinate_mismatch_is_a_fork_not_an_aead_gap() {
         let failed = result.is_err();
         let error = result
             .err()
-            .and_then(|error| error.as_string())
+            .map(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))
             .unwrap_or_else(|| "sync unexpectedly succeeded".to_owned());
         let cursor = (
             conversation_row(&alice_client, cid).last_seq,
@@ -1245,12 +1242,12 @@ async fn same_epoch_coordinate_mismatch_is_a_fork_not_an_aead_gap() {
     }
 
     setEntry(cid, &valid_fork.to_string());
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("a current leaf with a valid receipt records the fork")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("a current leaf with a valid receipt records the fork"),
+    );
     assert!(error.contains("fork detected"), "{error}");
     assert_eq!(
         (
@@ -1271,12 +1268,12 @@ async fn same_epoch_coordinate_mismatch_is_a_fork_not_an_aead_gap() {
         |body| body["prior"]["confirmationTag"] = json!(STANDARD.encode([92_u8; 32])),
     );
     setEntry(cid, &tag_fork.to_string());
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("a confirmation-tag divergence is also a fork")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("a confirmation-tag divergence is also a fork"),
+    );
     assert!(error.contains("fork detected"), "{error}");
 
     setEntry(cid, &genuine.to_string());
@@ -1685,12 +1682,12 @@ async fn verified_deletions_purge_across_an_unreadable_gap_without_acknowledging
     }
     let reader = open(&alice, ALICE_DEVICE).await;
     for _ in 0..2 {
-        let error = reader
-            .sync()
-            .await
-            .expect_err("ordered delivery must still report the gap")
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &reader
+                .sync()
+                .await
+                .expect_err("ordered delivery must still report the gap"),
+        );
         assert!(error.contains("non-contiguous"), "{error}");
         assert_eq!(conversation_row(&reader, cid).last_seq, 4);
         assert_eq!(ackedUpTo(cid, ALICE_DEVICE), ack);
@@ -1828,12 +1825,12 @@ async fn an_undecryptable_entry_with_a_forged_receipt_is_never_tombstoned() {
     );
     setEntry(cid, &late.to_string());
     tamperReceipt(cid, 12);
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("a forged receipt never records a gap")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("a forged receipt never records a gap"),
+    );
     assert!(error.contains("I13"), "{error}");
     let expected: Vec<(i64, String)> = (2..=11).map(|n| (n, format!("newer {n}"))).collect();
     assert_eq!(timeline(&alice_client, cid), expected, "no gap row");
@@ -1978,12 +1975,12 @@ async fn a_stored_message_replayed_at_another_seq_never_moves_the_cursor() {
     alice_client.sync().await.unwrap();
     assert_eq!(conversation_row(&alice_client, cid).last_seq, 2);
     assert_eq!(replayEntry(cid, 2), 3);
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("its receipt sequences seq 2, not 3")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("its receipt sequences seq 2, not 3"),
+    );
     assert!(error.contains("I13"), "{error}");
     assert_eq!(conversation_row(&alice_client, cid).last_seq, 2);
     assert_eq!(timeline(&alice_client, cid), timeline_of(&[(2, "once")]));
@@ -2319,12 +2316,9 @@ async fn a_peer_commit_applies_only_from_its_verified_body() {
         ("I13 receipt bound to another seq", wrong_seq_receipt),
     ] {
         setEntry(cid, &entry.to_string());
-        let error = alice_client
-            .sync()
-            .await
-            .expect_err(case)
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client.sync().await.expect_err(case),
+        );
         assert!(error.contains("I13"), "{case}: {error}");
         assert_eq!(
             (
@@ -2586,12 +2580,9 @@ async fn a_participant_acceptance_applies_only_under_its_verified_invitation() {
         }
         let before = local_state();
         let bob_client = open(&bob, BOB_DEVICE).await;
-        let error = bob_client
-            .sync()
-            .await
-            .expect_err(case)
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &bob_client.sync().await.expect_err(case),
+        );
         drop(bob_client);
         assert!(error.contains("I13"), "{case}: {error}");
         assert_eq!(local_state(), before, "{case}");
@@ -2901,12 +2892,12 @@ async fn an_unmerged_own_commit_echo_applies_only_its_journal() {
         .write_tx(|tx| tx.delete_account_meta(&key))
         .unwrap();
     let alice_client = open(&alice, ALICE_DEVICE).await;
-    let error = alice_client
-        .sync()
-        .await
-        .expect_err("an unmerged own Commit without its journal")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("an unmerged own Commit without its journal"),
+    );
     assert!(error.contains("no recovery journal"), "{error}");
     let row = conversation_row(&alice_client, cid);
     assert_eq!((row.epoch, row.last_seq), (1, 1));
@@ -3086,12 +3077,12 @@ async fn one_conversations_failing_entry_never_stops_another() {
     send(&bob_client, second, 3, "other").await.unwrap();
     setEntry(first, &altered(&entry_at(first, 3)).to_string());
     for _ in 0..2 {
-        let error = alice_client
-            .sync()
-            .await
-            .expect_err("the altered entry fails its conversation")
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client
+                .sync()
+                .await
+                .expect_err("the altered entry fails its conversation"),
+        );
         assert!(
             error.starts_with("sync incomplete")
                 && error.contains(&format!("conversation {first}: "))
@@ -3296,12 +3287,9 @@ async fn exercise_reset_activation(migrating: bool) {
         }
         setEntry(cid, &entry.to_string());
         let bob_client = open(&bob, BOB_DEVICE).await;
-        let error = bob_client
-            .sync()
-            .await
-            .expect_err(case)
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &bob_client.sync().await.expect_err(case),
+        );
         assert!(error.contains(&reason), "{case}: {error}");
         assert_eq!(
             (conversation_row(&bob_client, cid), members(&bob_client)),
@@ -3516,12 +3504,9 @@ async fn leaf_recovery_fulfills_only_a_verified_pending_acceptance() {
     ];
     for (case, requests, reason) in variants {
         serveRecoveries(cid, &requests);
-        let error = alice_client
-            .sync()
-            .await
-            .expect_err(case)
-            .as_string()
-            .unwrap_or_default();
+        let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client.sync().await.expect_err(case),
+        );
         assert!(
             error.contains(&format!("conversation {cid}: ")) && error.contains(reason),
             "{case}: {error}"
@@ -3647,12 +3632,12 @@ async fn own_acceptance_receipt_is_bound_to_the_submitted_request() {
     replayNextAcceptance(&older.to_string());
     let before = web_own_acceptance_state(&bob, cid).2;
     let bob_client = open(&bob, BOB_DEVICE).await;
-    let error = bob_client
-        .sync()
-        .await
-        .expect_err("an older acceptance cannot authorize the fresh recovery")
-        .as_string()
-        .unwrap_or_default();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &bob_client
+            .sync()
+            .await
+            .expect_err("an older acceptance cannot authorize the fresh recovery"),
+    );
     drop(bob_client);
     assert!(error.contains("signed request"), "{error}");
     assert_eq!(web_own_acceptance_state(&bob, cid).2, before);
@@ -4012,12 +3997,12 @@ async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer
 
     // 1. Without a verified roster, `remove_group_member(true, ...)` fails `RosterUnverified`.
     let bob_client = open(&bob, BOB_DEVICE).await;
-    let unverified_err = bob_client
-        .remove_group_member(true, cid.into(), carol.clone())
-        .await
-        .unwrap_err()
-        .as_string()
-        .unwrap_or_default();
+    let unverified_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &bob_client
+            .remove_group_member(true, cid.into(), carol.clone())
+            .await
+            .unwrap_err(),
+    );
     assert!(
         unverified_err.contains("no verified roster"),
         "expected RosterUnverified, got: {unverified_err}"
@@ -4027,12 +4012,12 @@ async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer
     // 2. With Bob recorded only as `"member"`, `remove_group_member(true, ...)` STILL fails!
     seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice], &[&bob, &carol]);
     let bob_client = open(&bob, BOB_DEVICE).await;
-    let perm_err = bob_client
-        .remove_group_member(true, cid.into(), carol.clone())
-        .await
-        .unwrap_err()
-        .as_string()
-        .unwrap_or_default();
+    let perm_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &bob_client
+            .remove_group_member(true, cid.into(), carol.clone())
+            .await
+            .unwrap_err(),
+    );
     assert!(
         perm_err.contains("not an active admin"),
         "expected InsufficientPermissions, got: {perm_err}"
@@ -4051,9 +4036,7 @@ async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer
 
     let alice_client = open(&alice, ALICE_DEVICE).await;
     let sync_err_val = alice_client.sync().await.unwrap_err();
-    let sync_err = sync_err_val
-        .as_string()
-        .unwrap_or_else(|| format!("{sync_err_val:?}"));
+    let sync_err = catbird_mls_web::wasm_error::js_error_diagnostic(&sync_err_val);
     assert!(
         sync_err.contains("not an active admin"),
         "Alice must reject non-admin peer removal Commit, got: {sync_err}"
@@ -4239,9 +4222,7 @@ async fn batched_and_single_entry_paths_reject_invalid_aad_receipt_and_attestati
                 .sync()
                 .await
                 .expect_err("tampered entry must fail");
-            let err = err_val
-                .as_string()
-                .unwrap_or_else(|| format!("{err_val:?}"));
+            let err = catbird_mls_web::wasm_error::js_error_diagnostic(&err_val);
             assert!(
                 err.contains(expected_err),
                 "single_entry={single_entry}: expected error containing {expected_err:?}, got: {err}"
@@ -4290,12 +4271,12 @@ async fn single_entry_path_tombstones_undecryptable_current_epoch_entry() {
 
     // `apply_fetched_entries` succeeds on the single-entry path and tombstones seq 12; only
     // the post-pass ACK step sees our synthetic `{"epoch": 2}` coordinate.
-    let sync_err = alice_client
-        .sync()
-        .await
-        .expect_err("synthetic single-entry coordinate fails only at post-pass ACK")
-        .as_string()
-        .unwrap_or_default();
+    let sync_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .sync()
+            .await
+            .expect_err("synthetic single-entry coordinate fails only at post-pass ACK"),
+    );
     assert!(
         sync_err.contains("coordinate missing groupContextHash"),
         "expected only post-pass ACK coordinate error, got: {sync_err}"

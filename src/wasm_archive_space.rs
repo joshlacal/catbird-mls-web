@@ -668,7 +668,7 @@ impl WebArchiveGateway {
             .http
             .request(method, format!("{}{path}", base.trim_end_matches('/')));
         if !has_auth {
-            req = req.bearer_auth(&self.session_token);
+            req = req.bearer_auth(self.session_token.as_str());
         }
         for (name, value) in headers {
             req = req.header(name, value);

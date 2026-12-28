@@ -220,6 +220,192 @@ def expand_job_name(raw_name: str) -> list[str]:
     return [f"{prefix}{match.group(2)}{suffix}", f"{prefix}{match.group(1)}{suffix}"]
 
 
+def is_if_expr_skipped_on_pr(if_expr: str) -> bool:
+    """Return True only when a job `if:` expression provably evaluates to False on pull_request."""
+    expr = if_expr.strip()
+    if not expr:
+        return False
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if not expr:
+        return False
+
+    tokens = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if expr[i : i + 2] in ("&&", "||", "==", "!=", "<=", ">="):
+            tokens.append(("OP", expr[i : i + 2]))
+            i += 2
+            continue
+        if ch in ("(", ")", "!", "<", ">", "[", "]"):
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                if expr[i] == quote:
+                    if quote == "'" and i + 1 < n and expr[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    closed = True
+                    i += 1
+                    break
+                buf.append(expr[i])
+                i += 1
+            if not closed:
+                return False
+            tokens.append(("STR", "".join(buf)))
+            continue
+        atom_match = re.match(r"[A-Za-z0-9_.*-]+", expr[i:])
+        if atom_match:
+            tokens.append(("ATOM", atom_match.group(0)))
+            i += len(atom_match.group(0))
+            continue
+        tokens.append(("OTHER", ch))
+        i += 1
+
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def consume():
+        nonlocal pos
+        tok = tokens[pos]
+        pos += 1
+        return tok
+
+    def skip_balanced(open_tok: str, close_tok: str):
+        depth = 0
+        while peek() is not None:
+            kind, _ = consume()
+            if kind == open_tok:
+                depth += 1
+            elif kind == close_tok:
+                depth -= 1
+                if depth == 0:
+                    return
+        raise ValueError("unclosed delimiter")
+
+    def tri_not(val):
+        if val is None:
+            return None
+        return not val
+
+    def tri_and(left, right):
+        if left is False or right is False:
+            return False
+        if left is True and right is True:
+            return True
+        return None
+
+    def tri_or(left, right):
+        if left is True or right is True:
+            return True
+        if left is False and right is False:
+            return False
+        return None
+
+    def parse_term():
+        tok = peek()
+        if tok is None:
+            raise ValueError("unexpected end of expression")
+        kind, text = tok
+        if kind == "STR":
+            consume()
+            return ("STR", text)
+        if kind == "ATOM":
+            consume()
+            is_complex = False
+            while peek() is not None and peek()[0] in ("(", "["):
+                is_complex = True
+                if peek()[0] == "(":
+                    skip_balanced("(", ")")
+                else:
+                    skip_balanced("[", "]")
+                while peek() is not None and peek()[0] == "ATOM":
+                    consume()
+            if is_complex:
+                return ("UNKNOWN", None)
+            lower = text.lower()
+            if lower == "github.event_name":
+                return ("EVENT_NAME", None)
+            if lower == "true":
+                return ("BOOL", True)
+            if lower == "false":
+                return ("BOOL", False)
+            return ("UNKNOWN", None)
+        raise ValueError(f"unexpected token {tok!r}")
+
+    def parse_primary():
+        tok = peek()
+        if tok is None:
+            raise ValueError("unexpected end of expression")
+        if tok[0] == "(":
+            consume()
+            val = parse_or()
+            if peek() is None or peek()[0] != ")":
+                raise ValueError("missing closing parenthesis")
+            consume()
+            return val
+        lhs = parse_term()
+        nxt = peek()
+        if nxt is not None and (
+            (nxt[0] == "OP" and nxt[1] in ("==", "!=", "<=", ">="))
+            or nxt[0] in ("<", ">")
+        ):
+            op = consume()[1]
+            rhs = parse_term()
+            if op in ("==", "!="):
+                if lhs[0] == "EVENT_NAME" and rhs[0] == "STR":
+                    return (rhs[1] == "pull_request") if op == "==" else (rhs[1] != "pull_request")
+                if rhs[0] == "EVENT_NAME" and lhs[0] == "STR":
+                    return (lhs[1] == "pull_request") if op == "==" else (lhs[1] != "pull_request")
+            return None
+        if lhs[0] == "BOOL":
+            return lhs[1]
+        return None
+
+    def parse_unary():
+        tok = peek()
+        if tok is not None and tok[0] == "!":
+            consume()
+            return tri_not(parse_unary())
+        return parse_primary()
+
+    def parse_and():
+        val = parse_unary()
+        while peek() == ("OP", "&&"):
+            consume()
+            val = tri_and(val, parse_unary())
+        return val
+
+    def parse_or():
+        val = parse_and()
+        while peek() == ("OP", "||"):
+            consume()
+            val = tri_or(val, parse_and())
+        return val
+
+    try:
+        result = parse_or()
+        if pos != len(tokens):
+            return False
+    except ValueError:
+        return False
+    return result is False
+
+
 def parse_workflow_pr_jobs(workflow_path: Path):
     lines = workflow_path.read_text(encoding="utf-8").splitlines()
     in_on = False
@@ -285,10 +471,7 @@ def parse_workflow_pr_jobs(workflow_path: Path):
         return active_pr_names, skipped_pr_names
 
     for job_id, meta in jobs.items():
-        if_expr = meta["if"]
-        is_pr_skipped = bool(
-            re.search(r"github\.event_name\s*!=\s*['\"]pull_request['\"]", if_expr)
-        )
+        is_pr_skipped = is_if_expr_skipped_on_pr(meta["if"])
         for emitted in expand_job_name(meta["name"]):
             target = skipped_pr_names if is_pr_skipped else active_pr_names
             target[emitted] = f"{workflow_path.name}:{job_id}"

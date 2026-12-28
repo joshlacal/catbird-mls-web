@@ -600,6 +600,8 @@ impl WasmAuthClient {
             return serde_wasm_bindgen::to_value(&Vec::<crate::OptInStatusResult>::new())
                 .map_err(|e| JsValue::from_str(&e.to_string()));
         }
+        let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
+            .map_err(|e| JsValue::from_str(&e))?;
         let bare_ds = home_ds_did
             .trim()
             .split('#')
@@ -610,8 +612,6 @@ impl WasmAuthClient {
             .inner
             .service_token(&did, &audience, "blue.catbird.chat.getDevices")
             .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
             .map_err(|e| JsValue::from_str(&e))?;
         let client = reqwest::Client::new();
         let out = crate::wasm_client_sync::send_bounded_http(

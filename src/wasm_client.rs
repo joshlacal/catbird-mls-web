@@ -1,7 +1,7 @@
 //! Browser WASM `#[wasm_bindgen]` wrapper around unified `catbird_mls::client` + `WasmAccountDb` (`Spec §6.3`, `G2`, `D3`, `D4`, `I6`, `I8`, `I15`, `I16`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
@@ -62,11 +62,178 @@ pub(crate) struct CachedEpochRoster {
     pub(crate) member_dids: Vec<String>,
 }
 
+pub(crate) const SERVICE_AUTH_TOKEN_MAX_AGE_MS: i64 = 40_000;
+pub(crate) const SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
+pub(crate) const MAX_TOTAL_POOLED_AUTH_TOKENS: usize = 24;
+
 #[derive(Clone)]
-pub(crate) struct WarmSendServiceAuth {
+pub(crate) struct PooledServiceAuthToken {
     pub(crate) scope_key: String,
     pub(crate) token: Zeroizing<String>,
     pub(crate) minted_at_ms: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceAuthTokenPool {
+    queued: HashMap<String, VecDeque<PooledServiceAuthToken>>,
+    in_flight: HashMap<String, usize>,
+    generation: u64,
+}
+
+impl ServiceAuthTokenPool {
+    pub(crate) fn evict_expired(&mut self, now: i64, max_age_ms: i64) {
+        self.queued.retain(|_, queue| {
+            queue.retain(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                (0..max_age_ms).contains(&age_ms)
+            });
+            !queue.is_empty()
+        });
+    }
+
+    pub(crate) fn pop_valid(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<Zeroizing<String>> {
+        self.evict_expired(now, max_age_ms);
+        let mut popped = None;
+        let remove_key = if let Some(queue) = self.queued.get_mut(nsid) {
+            while let Some(entry) = queue.pop_front() {
+                if entry.scope_key == scope_key {
+                    popped = Some(entry.token);
+                    break;
+                }
+            }
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.queued.remove(nsid);
+        }
+        popped
+    }
+
+    pub(crate) fn has_fresh(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).is_some_and(|queue| {
+            queue.iter().any(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                entry.scope_key == scope_key && (0..max_age_ms).contains(&age_ms)
+            })
+        })
+    }
+
+    pub(crate) fn in_flight_for(&self, nsid: &str) -> usize {
+        self.in_flight.get(nsid).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn reserve_warm_slots(
+        &mut self,
+        nsid: &str,
+        desired: usize,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> (usize, u64) {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        let nsid_target = desired.min(max_per_nsid);
+        let nsid_needed = nsid_target.saturating_sub(nsid_queued.saturating_add(nsid_in_flight));
+        if nsid_needed == 0 {
+            return (0, self.generation);
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        let global_headroom = MAX_TOTAL_POOLED_AUTH_TOKENS
+            .saturating_sub(total_queued.saturating_add(total_in_flight));
+        let reserved = nsid_needed.min(global_headroom);
+        if reserved > 0 {
+            *self.in_flight.entry(nsid.to_string()).or_insert(0) += reserved;
+        }
+        (reserved, self.generation)
+    }
+
+    pub(crate) fn reserve_one_refresh_slot(
+        &mut self,
+        nsid: &str,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> Option<u64> {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        if nsid_in_flight > 0 || nsid_queued.saturating_add(nsid_in_flight) >= max_per_nsid {
+            return None;
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        if total_queued.saturating_add(total_in_flight) >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return None;
+        }
+        *self.in_flight.entry(nsid.to_string()).or_insert(0) += 1;
+        Some(self.generation)
+    }
+
+    pub(crate) fn release_in_flight(&mut self, nsid: &str, generation: u64, count: usize) {
+        if self.generation != generation || count == 0 {
+            return;
+        }
+        if let Some(slot) = self.in_flight.get_mut(nsid) {
+            *slot = slot.saturating_sub(count);
+            if *slot == 0 {
+                self.in_flight.remove(nsid);
+            }
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        nsid: &str,
+        entry: PooledServiceAuthToken,
+        generation: u64,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let age_ms = now.saturating_sub(entry.minted_at_ms);
+        if !(0..SERVICE_AUTH_TOKEN_MAX_AGE_MS).contains(&age_ms) {
+            return false;
+        }
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        if nsid_queued >= max_per_nsid || total_queued >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return false;
+        }
+        self.queued
+            .entry(nsid.to_string())
+            .or_default()
+            .push_back(entry);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.queued.clear();
+        self.in_flight.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn queued_count(&mut self, nsid: &str, now: i64) -> usize {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).map_or(0, VecDeque::len)
+    }
 }
 
 pub(crate) struct CachedArchiveGateway {
@@ -149,8 +316,7 @@ pub struct WasmMlsClient {
     pub(crate) peer_floor_group_loads: Rc<std::cell::Cell<u64>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
-    pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
-    pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) service_auth_pool: Rc<RefCell<ServiceAuthTokenPool>>,
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
@@ -252,8 +418,7 @@ impl WasmMlsClient {
     fn clear_in_memory_session_state(&self) {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
-        self.warming_send_auth.set(false);
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
@@ -310,7 +475,7 @@ impl WasmMlsClient {
         let cleaned = token.map(Zeroizing::new).filter(|s| !s.trim().is_empty());
         let changed = self.auth_token.borrow().as_deref() != cleaned.as_deref();
         if changed || cleaned.is_none() {
-            *self.warm_send_auth.borrow_mut() = None;
+            self.service_auth_pool.borrow_mut().clear();
             self.space_credential_cache.borrow_mut().clear();
             self.invalidate_archive_gateway();
         }
@@ -329,7 +494,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setPetrelAuth)]
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         if inner.is_none() {
@@ -353,7 +518,7 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         crate::sync_public_api_petrel_auth(
@@ -370,7 +535,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = clearPetrelAuth)]
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.invalidate_archive_gateway();
         self.last_read_states.borrow_mut().clear();
@@ -1740,6 +1905,22 @@ impl WasmMlsClient {
     }
 
     #[doc(hidden)]
+    pub async fn warm_service_auth_for_nsid_test(&self, nsid: &str, desired: usize) -> usize {
+        let Some((session_token, _)) = self.live_session() else {
+            return 0;
+        };
+        self.warm_service_auth_tokens(&session_token, nsid, desired)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn pooled_service_auth_count_test(&self, nsid: &str) -> usize {
+        self.service_auth_pool
+            .borrow_mut()
+            .queued_count(nsid, now_ms())
+    }
+
+    #[doc(hidden)]
     pub fn open_with_db_path(
         account_did: String,
         device_id: String,
@@ -1801,8 +1982,7 @@ impl WasmMlsClient {
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
@@ -1861,8 +2041,7 @@ impl WasmMlsClient {
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
@@ -2833,7 +3012,10 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
     use zeroize::Zeroizing;
 
-    use super::{CachedSpaceCredential, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient};
+    use super::{
+        CachedSpaceCredential, PooledServiceAuthToken, RoomSyncLocks, ServiceAuthTokenPool,
+        WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+    };
     use crate::wasm_auth::WasmAuthClient;
     use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
@@ -2909,8 +3091,7 @@ mod tests {
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
             archive_gateway_generation: Rc::new(Cell::new(0)),
@@ -2933,12 +3114,26 @@ mod tests {
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
 
-        // Populate warm_send_auth and space_credential_cache as would happen during active chat.
-        *client.warm_send_auth.borrow_mut() = Some(WarmSendServiceAuth {
-            scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
-            token: Zeroizing::new("stale-service-jwt".to_string()),
-            minted_at_ms: 1_700_000_000_000,
-        });
+        // Populate service_auth_pool (queued + in-flight) and space_credential_cache as would
+        // happen during active chat.
+        let (reserved, gen_before) = client.service_auth_pool.borrow_mut().reserve_warm_slots(
+            "blue.catbird.chat.sendMessage",
+            1,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        );
+        assert_eq!(reserved, 1);
+        assert!(client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("stale-service-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         client.space_credential_cache.borrow_mut().insert(
             (
                 "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
@@ -2954,9 +3149,37 @@ mod tests {
         );
 
         // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
-        // still clear cached service auth, space credentials, archive gateway, and mailbox session.
+        // still invalidate the service auth pool generation and clear space credentials,
+        // archive gateway, and mailbox session.
         client.bind_petrel_auth(&auth);
-        assert!(client.warm_send_auth.borrow().is_none());
+        assert!(client
+            .service_auth_pool
+            .borrow_mut()
+            .pop_valid(
+                "blue.catbird.chat.sendMessage",
+                "did:web:chat.catbird.blue#atproto_mls",
+                1_700_000_000_000,
+                SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+            )
+            .is_none());
+        assert_eq!(
+            client
+                .service_auth_pool
+                .borrow()
+                .in_flight_for("blue.catbird.chat.sendMessage"),
+            0
+        );
+        assert!(!client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("late-in-flight-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         assert!(client.space_credential_cache.borrow().is_empty());
         assert_eq!(
             client.archive_gateway_generation.get(),

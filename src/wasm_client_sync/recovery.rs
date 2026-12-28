@@ -538,13 +538,9 @@ impl WasmMlsClient {
             &fulfiller_leaf,
             &mut candidate_dids,
         )?;
-        let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-        for did in candidate_dids.keys() {
-            let pairs = self
-                .verify_peer_device_keys_via_pds(session_token, did)
-                .await?;
-            peer_map.insert(did.clone(), pairs);
-        }
+        let peer_map = self
+            .verify_peer_device_keys_batch(session_token, candidate_dids.keys().cloned())
+            .await?;
         if chat_wire::authorized_device_key(fulfiller_did, fulfiller_device, &peer_map)
             != Some(fulfiller_key.as_slice())
         {

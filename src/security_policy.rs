@@ -46,6 +46,13 @@ pub const MAX_INVENTORY_RETRY_AFTER_MS: i64 = 900_000;
 /// TTL for cached PDS-verified peer device keys (`60_000` ms = 60 seconds).
 pub const PDS_DEVICE_KEY_CACHE_TTL_MS: i64 = 60_000;
 
+/// Fresh cache-first read TTL for SQLite-cached DID documents (`300_000` ms = 5 minutes).
+pub const DID_DOC_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Fresh cache-first read TTL for SQLite-cached proven `blue.catbird.chat.declaration` records
+/// (`300_000` ms = 5 minutes).
+pub const DECLARATION_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// Default wall-clock deadline per browser HTTP request (`30_000` ms).
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
 
@@ -938,6 +945,17 @@ pub fn is_pds_device_key_cache_fresh(now_ms: i64, verified_at_ms: i64) -> bool {
     (0..PDS_DEVICE_KEY_CACHE_TTL_MS).contains(&now_ms.saturating_sub(verified_at_ms))
 }
 
+/// Check whether a SQLite-cached DID document is within the 5-minute fresh-read TTL.
+pub fn is_did_doc_cache_fresh(now_ms: i64, fetched_at_ms: i64) -> bool {
+    (0..DID_DOC_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(fetched_at_ms))
+}
+
+/// Check whether a SQLite-cached proven `blue.catbird.chat.declaration` entry is within the
+/// 5-minute fresh-read TTL.
+pub fn is_declaration_cache_fresh(now_ms: i64, proven_at_ms: i64) -> bool {
+    (0..DECLARATION_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(proven_at_ms))
+}
+
 /// Static raster image MIME types permitted for avatars and image attachments,
 /// aligned with `blue.catbird.chat.defs` (`image/png`, `image/jpeg`, `image/webp`,
 /// `image/gif`, `image/avif`, `image/heic`). Active or scriptable formats such as
@@ -1368,6 +1386,158 @@ pub fn extract_first_json_array_element_raw(raw_array: &str) -> Result<&str, Str
         return Err("expected ',' or ']' after JSON array element".into());
     }
     Ok(&raw_array[elem_start..elem_end])
+}
+
+/// Local fail-closed validation error for `#changeParticipantRole` policy transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleTransitionPolicyError {
+    DirectConversationForbidden,
+    RosterUnverified,
+    NotActiveAdmin,
+    TargetNotParticipant,
+    TargetNotActive,
+    LastAdminRequired,
+    InvalidRole(String),
+}
+
+impl std::fmt::Display for RoleTransitionPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectConversationForbidden => {
+                write!(f, "DirectParticipantMutationForbidden: role changes are only allowed in group conversations")
+            }
+            Self::RosterUnverified => {
+                write!(
+                    f,
+                    "RosterUnverified: verified conversation roster is not yet available"
+                )
+            }
+            Self::NotActiveAdmin => {
+                write!(
+                    f,
+                    "Forbidden: only an active group admin can change member roles"
+                )
+            }
+            Self::TargetNotParticipant => {
+                write!(
+                    f,
+                    "NotParticipant: target user is not a member of this group"
+                )
+            }
+            Self::TargetNotActive => {
+                write!(f, "PendingParticipantRoleChangeForbidden: pending group participants cannot have their role changed until active")
+            }
+            Self::LastAdminRequired => {
+                write!(f, "LastAdminRequired: cannot demote the last active admin")
+            }
+            Self::InvalidRole(role) => {
+                write!(f, "InvalidRole: unsupported participant role `{role}`")
+            }
+        }
+    }
+}
+
+/// Validates a `#changeParticipantRole` policy transition against local conversation state
+/// before signing or submitting an HTTP request.
+///
+/// Enforces:
+/// 1. Group-only (direct conversations reject every role mutation).
+/// 2. Verified roster is present and caller is an active admin.
+/// 3. Target is an active participant in the group (pending participants cannot be promoted/demoted).
+/// 4. Target role is `"admin"` or `"member"`.
+/// 5. Demoting an active admin leaves at least one active admin in the group.
+pub fn validate_role_transition_request(
+    conversation_kind: Option<&str>,
+    stored_roster: Option<&Value>,
+    actor_did: &str,
+    target_did: &str,
+    target_role: &str,
+) -> Result<(), RoleTransitionPolicyError> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(RoleTransitionPolicyError::InvalidRole(
+            target_role.to_owned(),
+        ));
+    }
+    if conversation_kind == Some("direct") {
+        return Err(RoleTransitionPolicyError::DirectConversationForbidden);
+    }
+    let roster_obj = stored_roster
+        .and_then(Value::as_object)
+        .ok_or(RoleTransitionPolicyError::RosterUnverified)?;
+
+    let actor_is_active_admin = roster_obj.get(actor_did).is_some_and(|row| {
+        row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+    });
+    if !actor_is_active_admin {
+        return Err(RoleTransitionPolicyError::NotActiveAdmin);
+    }
+
+    let target_row = roster_obj
+        .get(target_did)
+        .ok_or(RoleTransitionPolicyError::TargetNotParticipant)?;
+    if target_row["status"].as_str() != Some("active") {
+        return Err(RoleTransitionPolicyError::TargetNotActive);
+    }
+
+    if target_role == "member" && target_row["role"].as_str() == Some("admin") {
+        let active_admin_count = roster_obj
+            .values()
+            .filter(|row| {
+                row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+            })
+            .count();
+        if active_admin_count <= 1 {
+            return Err(RoleTransitionPolicyError::LastAdminRequired);
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds a `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`) carrying a single
+/// `#changeParticipantRole` mutation, incrementing `prior.stateVersion` by exactly 1.
+#[allow(clippy::too_many_arguments)]
+pub fn build_change_participant_role_policy_body(
+    transition_id: &str,
+    actor_did: &str,
+    actor_device_id: &str,
+    key_id: &str,
+    auth_generation: i64,
+    prior: &Value,
+    target_did: &str,
+    target_role: &str,
+    signed_at: &str,
+) -> Result<(Value, Value), String> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(format!("unsupported participant role `{target_role}`"));
+    }
+    let prior_sv = prior["stateVersion"]
+        .as_i64()
+        .ok_or_else(|| "prior coordinates missing integer stateVersion".to_owned())?;
+    let next_sv = prior_sv
+        .checked_add(1)
+        .ok_or_else(|| "stateVersion overflow".to_owned())?;
+    let mut next = prior.clone();
+    next["stateVersion"] = serde_json::json!(next_sv);
+    let body = serde_json::json!({
+        "$type": "blue.catbird.chat.defs#policyTransitionBody",
+        "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+        "transitionId": transition_id,
+        "idempotencyKey": transition_id,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+        "keyId": key_id,
+        "authGeneration": auth_generation,
+        "prior": prior,
+        "next": next,
+        "participantChanges": [{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": target_did,
+            "role": target_role,
+        }],
+        "signedAt": signed_at,
+    });
+    Ok((body, next))
 }
 
 fn is_safe_public_ipv4(octets: [u8; 4]) -> bool {
@@ -2317,6 +2487,16 @@ mod tests {
         assert!(is_pds_device_key_cache_fresh(100_000, 40_001));
         assert!(!is_pds_device_key_cache_fresh(100_000, 40_000));
         assert!(!is_pds_device_key_cache_fresh(100_000, 100_001));
+
+        assert!(is_did_doc_cache_fresh(500_000, 500_000));
+        assert!(is_did_doc_cache_fresh(500_000, 200_001));
+        assert!(!is_did_doc_cache_fresh(500_000, 200_000));
+        assert!(!is_did_doc_cache_fresh(500_000, 500_001));
+
+        assert!(is_declaration_cache_fresh(500_000, 500_000));
+        assert!(is_declaration_cache_fresh(500_000, 200_001));
+        assert!(!is_declaration_cache_fresh(500_000, 200_000));
+        assert!(!is_declaration_cache_fresh(500_000, 500_001));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -2658,6 +2838,127 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn role_transition_policy_enforces_group_admin_active_target_and_last_admin() {
+        let single_admin_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+            "did:plc:carol": { "status": "pending", "role": "member" },
+        });
+        let multi_admin_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+            "did:plc:carol": { "status": "active", "role": "member" },
+        });
+
+        // Direct conversations always reject role mutations.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("direct"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::DirectConversationForbidden)
+        );
+
+        // Missing roster fails closed.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                None,
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::RosterUnverified)
+        );
+
+        // Non-admin caller cannot promote.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:bob",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::NotActiveAdmin)
+        );
+
+        // Pending target cannot be promoted.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:carol",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::TargetNotActive)
+        );
+
+        // Unknown target rejected.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:outsider",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::TargetNotParticipant)
+        );
+
+        // Sole active admin cannot be demoted.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:alice",
+                "member",
+            ),
+            Err(RoleTransitionPolicyError::LastAdminRequired)
+        );
+
+        // Active admin can promote active member.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Ok(())
+        );
+
+        // Active admin can demote peer (or self) when another active admin remains.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&multi_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "member",
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&multi_admin_roster),
+                "did:plc:alice",
+                "did:plc:alice",
+                "member",
+            ),
+            Ok(())
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn host_filtering_allows_public_and_rejects_local_or_private_hosts() {
         for good in [
             "chat.catbird.blue",
@@ -2716,6 +3017,69 @@ mod tests {
                 "expected unsafe host `{bad}` to be rejected"
             );
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn change_participant_role_policy_body_uses_policy_domain_and_increments_state_version() {
+        let prior = json!({
+            "conversationId": "00000000-0000-4000-8000-0000000000aa",
+            "generation": 1,
+            "stateVersion": 4,
+            "groupId": { "$bytes": "AQID" },
+            "epoch": 2,
+            "groupContextHash": { "$bytes": "BAUG" },
+            "confirmationTag": { "$bytes": "BwgJ" },
+            "lifecycle": "active",
+        });
+
+        let (body, next) = build_change_participant_role_policy_body(
+            "11111111-1111-4111-8111-111111111111",
+            "did:plc:alice",
+            "22222222-2222-4222-8222-222222222222",
+            "kid-alice",
+            1,
+            &prior,
+            "did:plc:bob",
+            "admin",
+            "2026-12-28T00:00:00.000Z",
+        )
+        .expect("valid policy body");
+
+        assert_eq!(
+            body["$type"].as_str(),
+            Some("blue.catbird.chat.defs#policyTransitionBody")
+        );
+        assert_eq!(
+            body["signatureDomain"].as_str(),
+            Some("CATBIRD-CHAT-POLICY\0")
+        );
+        assert_eq!(body["prior"]["stateVersion"].as_i64(), Some(4));
+        assert_eq!(body["next"]["stateVersion"].as_i64(), Some(5));
+        assert_eq!(next["stateVersion"].as_i64(), Some(5));
+        assert_eq!(body["next"]["epoch"], prior["epoch"]);
+        assert_eq!(body["next"]["groupContextHash"], prior["groupContextHash"]);
+        assert_eq!(body["next"]["confirmationTag"], prior["confirmationTag"]);
+        assert_eq!(
+            body["participantChanges"],
+            json!([{
+                "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                "userDid": "did:plc:bob",
+                "role": "admin",
+            }])
+        );
+
+        // Sign the canonical DAG-CBOR bytes with Ed25519 under CATBIRD-CHAT-POLICY\0 and verify.
+        use ed25519_dalek::{Signer, SigningKey, Verifier};
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let cbor = serde_ipld_dagcbor::to_vec(&body).expect("dag-cbor encode");
+        let mut signing_input = b"CATBIRD-CHAT-POLICY\0".to_vec();
+        signing_input.extend_from_slice(&cbor);
+        let sig = signing_key.sign(&signing_input);
+        signing_key
+            .verifying_key()
+            .verify(&signing_input, &sig)
+            .expect("Ed25519 signature under CATBIRD-CHAT-POLICY\\0 must verify");
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

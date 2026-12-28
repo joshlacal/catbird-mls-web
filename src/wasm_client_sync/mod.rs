@@ -101,6 +101,7 @@ pub(crate) struct SyncSessionContext<'a> {
 }
 
 pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
+pub(crate) const MAX_CONCURRENT_PEER_VERIFICATIONS: usize = 4;
 
 /// Bare `I13` sequencing-authority DID named by a conversation state view.
 fn state_view_sequencer_did(state: &Value) -> Option<&str> {
@@ -722,11 +723,22 @@ impl WasmMlsClient {
         &self,
         inventory_read: &std::cell::Cell<bool>,
     ) -> Result<u32, MLSError> {
+        self.sync_tracking_inventory_with_options(inventory_read, true)
+            .await
+    }
+
+    pub(crate) async fn sync_tracking_inventory_with_options(
+        &self,
+        inventory_read: &std::cell::Cell<bool>,
+        clear_device_key_cache: bool,
+    ) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
-        // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
-        self.pds_device_key_cache.borrow_mut().clear();
+        if clear_device_key_cache {
+            // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
+            self.pds_device_key_cache.borrow_mut().clear();
+        }
         if let Err(error) = self.retry_pending_wasm_archive_on_sync().await {
             tracing::warn!(
                 %error,

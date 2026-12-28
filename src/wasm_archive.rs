@@ -1589,8 +1589,10 @@ impl WasmMlsClient {
         let custodian_did = match recovery_custodian_did {
             Some(did) => did,
             None => {
+                // One-time custodian pin (`CB-48`) must verify the account's live PDS
+                // declaration rather than a cached mismatch or pre-migration entry.
                 let proven = self
-                    .resolve_peer_home_ds_did(&session_token, &self.account_did)
+                    .resolve_peer_home_ds_did_with_options(&session_token, &self.account_did, true)
                     .await?
                     .ok_or_else(|| {
                         MLSError::InvalidState(
@@ -6108,6 +6110,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: self.room_sync.clone(),
+            did_verify_locks: self.did_verify_locks.clone(),
             archive_flush: Rc::clone(&self.archive_flush),
             recovery_changes: Rc::clone(&self.recovery_changes),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),

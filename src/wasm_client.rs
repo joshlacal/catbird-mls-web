@@ -291,6 +291,94 @@ impl RoomSyncLocks {
     }
 }
 
+type VerifiedDevicePairs = Vec<(String, Vec<u8>)>;
+
+pub(crate) struct InFlightDidVerify {
+    lock: std::sync::Arc<futures_util::lock::Mutex<()>>,
+    persist: bool,
+    force_did_refresh: bool,
+    pairs: Rc<RefCell<Option<VerifiedDevicePairs>>>,
+}
+
+pub(crate) struct DidVerifyLeader {
+    map: Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>,
+    key: String,
+    slot: Rc<InFlightDidVerify>,
+    _guard: futures_util::lock::OwnedMutexGuard<()>,
+}
+
+impl DidVerifyLeader {
+    pub(crate) fn publish_pairs(&self, pairs: &VerifiedDevicePairs) {
+        if !pairs.is_empty() {
+            *self.slot.pairs.borrow_mut() = Some(pairs.clone());
+        }
+    }
+}
+
+impl Drop for DidVerifyLeader {
+    fn drop(&mut self) {
+        let mut map = self.map.borrow_mut();
+        if map
+            .get(&self.key)
+            .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) enum DidVerifyTurn {
+    Leader(DidVerifyLeader),
+    Wait {
+        lock: futures_util::lock::OwnedMutexLockFuture<()>,
+        shared_pairs: Option<Rc<RefCell<Option<VerifiedDevicePairs>>>>,
+    },
+}
+
+/// Per-DID single-flight coalescer for live PDS device-key verification passes.
+/// Concurrent callers for the same DID share an in-flight live fetch; once that fetch finishes,
+/// its slot is removed on drop so subsequent fresh verifications always query the PDS live.
+/// Drops all `RefCell` borrows before returning any lock future so borrows are never held across `.await`.
+#[derive(Clone, Default)]
+pub(crate) struct DidVerifyLocks(Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>);
+
+impl DidVerifyLocks {
+    pub(crate) fn begin_or_join(
+        &self,
+        did: &str,
+        persist: bool,
+        force_did_refresh: bool,
+    ) -> DidVerifyTurn {
+        let key = did.to_ascii_lowercase();
+        let mut dids = self.0.borrow_mut();
+        if let Some(existing) = dids.get(&key).cloned() {
+            let compatible = (!persist || existing.persist)
+                && (!force_did_refresh || existing.force_did_refresh);
+            let shared_pairs = compatible.then(|| Rc::clone(&existing.pairs));
+            let lock = existing.lock.clone().lock_owned();
+            return DidVerifyTurn::Wait { lock, shared_pairs };
+        }
+        let lock = std::sync::Arc::new(futures_util::lock::Mutex::new(()));
+        let guard = lock
+            .clone()
+            .try_lock_owned()
+            .expect("fresh per-DID verify mutex must lock immediately");
+        let slot = Rc::new(InFlightDidVerify {
+            lock,
+            persist,
+            force_did_refresh,
+            pairs: Rc::new(RefCell::new(None)),
+        });
+        dids.insert(key.clone(), Rc::clone(&slot));
+        DidVerifyTurn::Leader(DidVerifyLeader {
+            map: Rc::clone(&self.0),
+            key,
+            slot,
+            _guard: guard,
+        })
+    }
+}
+
 /// Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
 #[wasm_bindgen]
 pub struct WasmMlsClient {
@@ -307,6 +395,7 @@ pub struct WasmMlsClient {
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
     pub(crate) room_sync: RoomSyncLocks,
+    pub(crate) did_verify_locks: DidVerifyLocks,
     pub(crate) archive_flush: Rc<futures_util::lock::Mutex<()>>,
     /// Held while recovery methods change, so that a replacement code reaches whoever asked for
     /// it. Taken after `archive_flush` only with `try_lock`: its holders may flush.
@@ -1305,6 +1394,28 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = promoteMember)]
+    pub async fn promote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.promote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = demoteMember)]
+    pub async fn demote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.demote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     #[wasm_bindgen(js_name = updateGroupMetadata)]
     pub async fn update_group_metadata(
         &self,
@@ -1350,7 +1461,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = syncForPoll)]
     pub async fn sync_for_poll(&self) -> Result<u32, JsValue> {
         let inventory_read = std::cell::Cell::new(false);
-        self.sync_tracking_inventory(&inventory_read)
+        self.sync_tracking_inventory_with_options(&inventory_read, false)
             .await
             .map_err(|failure| {
                 let error = js_sys::Error::new(&failure.to_string());
@@ -1978,6 +2089,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::default(),
             recovery_changes: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
@@ -2037,6 +2149,7 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::default(),
             recovery_changes: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
@@ -2243,6 +2356,88 @@ impl WasmMlsClient {
         )?;
         client.ensure_legacy_credential_idb_purged_once().await;
         Ok(client)
+    }
+
+    #[doc(hidden)]
+    pub async fn test_resolve_did_document(
+        &self,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.resolve_did_document_with_options("test-session", did, force_refresh)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_resolve_peer_home_ds_did(
+        &self,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<String>, String> {
+        self.resolve_peer_home_ds_did_with_options("test-session", did, force_refresh)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_via_pds(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.verify_peer_device_keys_via_pds("test-session", did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_cached(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.verify_peer_device_keys_cached("test-session", did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_pds_device_key(&self, did: &str, device: &str) -> Result<Vec<u8>, String> {
+        let mut peer_map = std::collections::BTreeMap::new();
+        self.pds_device_key("test-session", &mut peer_map, did, device)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_pds_device_key_cached(
+        &self,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut peer_map = std::collections::BTreeMap::new();
+        self.pds_device_key_cached("test-session", &mut peer_map, did, device)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_batch(
+        &self,
+        dids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
+        self.verify_peer_device_keys_batch("test-session", dids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_batch_cached(
+        &self,
+        dids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
+        self.verify_peer_device_keys_batch_cached("test-session", dids)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) async fn ensure_legacy_credential_idb_purged_once(&self) {
@@ -3015,8 +3210,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        CachedSpaceCredential, PooledServiceAuthToken, RoomSyncLocks, ServiceAuthTokenPool,
-        WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+        CachedSpaceCredential, DidVerifyLocks, PooledServiceAuthToken, RoomSyncLocks,
+        ServiceAuthTokenPool, WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
     };
     use crate::wasm_auth::WasmAuthClient;
     use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
@@ -3087,6 +3282,7 @@ mod tests {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),

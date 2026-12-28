@@ -855,7 +855,7 @@ impl WasmMlsClient {
         let _ = self.require_db_mls()?;
 
         // Phase 1: DID pre-warming
-        let mut peer_map = self
+        let (mut peer_map, mut cached_dids) = self
             .prewarm_entry_dids(session_token, convo, &sorted_entries)
             .await?;
 
@@ -920,7 +920,12 @@ impl WasmMlsClient {
             // Phase 5: Sequential application decryption
             if parsed.is_application {
                 self.decrypt_application_entry_sequential(
-                    &session, convo, &parsed, &peer_map, state.pass,
+                    &session,
+                    convo,
+                    &parsed,
+                    &mut peer_map,
+                    &mut cached_dids,
+                    state.pass,
                 )
                 .await?;
                 continue;
@@ -953,7 +958,7 @@ impl WasmMlsClient {
         session_token: &str,
         convo: &ConversationRow,
         sorted_entries: &[Value],
-    ) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>, MLSError> {
+    ) -> Result<(BTreeMap<String, Vec<(String, Vec<u8>)>>, BTreeSet<String>), MLSError> {
         let mut candidate_dids = BTreeMap::new();
         let mut deleting_dids = BTreeSet::new();
         for entry in sorted_entries {
@@ -1010,42 +1015,77 @@ impl WasmMlsClient {
         }
         let cache_now = now_ms();
         let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-        for did in candidate_dids.keys() {
-            if !has_non_application && !deleting_dids.contains(did) {
-                let cached_hit = self
-                    .pds_device_key_cache
-                    .borrow()
-                    .get(did)
-                    .filter(|c| {
-                        crate::security_policy::is_pds_device_key_cache_fresh(
-                            cache_now,
-                            c.verified_at_ms,
-                        ) && claimed_app_devices.get(did).is_none_or(|devs| {
-                            devs.iter()
-                                .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
+        let mut cached_dids: BTreeSet<String> = BTreeSet::new();
+        let mut dids_to_fetch: Vec<String> = Vec::new();
+        {
+            let cache = self.pds_device_key_cache.borrow();
+            for did in candidate_dids.keys() {
+                if !has_non_application && !deleting_dids.contains(did) {
+                    let cached_hit = cache
+                        .get(did)
+                        .filter(|c| {
+                            crate::security_policy::is_pds_device_key_cache_fresh(
+                                cache_now,
+                                c.verified_at_ms,
+                            ) && claimed_app_devices.get(did).is_none_or(|devs| {
+                                devs.iter()
+                                    .all(|req_dev| c.pairs.iter().any(|(d, _)| d == req_dev))
+                            })
                         })
-                    })
-                    .map(|c| c.pairs.clone());
-                if let Some(pairs) = cached_hit {
-                    peer_map.insert(did.clone(), pairs);
-                    continue;
+                        .map(|c| c.pairs.clone());
+                    if let Some(pairs) = cached_hit {
+                        peer_map.insert(did.clone(), pairs);
+                        cached_dids.insert(did.clone());
+                        continue;
+                    }
                 }
-            }
-            match self
-                .fetch_peer_device_keys_via_pds(session_token, did, false)
-                .await
-            {
-                Ok(pairs) => {
-                    peer_map.insert(did.clone(), pairs);
-                }
-                Err(error) if deleting_dids.contains(did) => {
-                    tracing::warn!(%did, %error, "deleted account PDS keys unavailable; retaining deletion evidence");
-                    peer_map.insert(did.clone(), Vec::new());
-                }
-                Err(error) => return Err(error),
+                dids_to_fetch.push(did.clone());
             }
         }
-        Ok(peer_map)
+        let deleting_dids_ref = &deleting_dids;
+        let claimed_app_devices_ref = &claimed_app_devices;
+        let mut fetch_stream = stream::iter(dids_to_fetch)
+            .map(|did| async move {
+                let is_deleting = deleting_dids_ref.contains(&did);
+                let allow_coalesced_cache = !has_non_application && !is_deleting;
+                let fetched = self
+                    .fetch_peer_device_keys_via_pds_with_options(
+                        session_token,
+                        &did,
+                        false,
+                        allow_coalesced_cache,
+                        false,
+                    )
+                    .await;
+                let fetched = match fetched {
+                    Ok(pairs)
+                        if allow_coalesced_cache
+                            && claimed_app_devices_ref.get(&did).is_some_and(|devs| {
+                                !devs
+                                    .iter()
+                                    .all(|req_dev| pairs.iter().any(|(d, _)| d == req_dev))
+                            }) =>
+                    {
+                        self.fetch_peer_device_keys_via_pds_fresh(session_token, &did, false)
+                            .await
+                    }
+                    other => other,
+                };
+                match fetched {
+                    Ok(pairs) => Ok((did, pairs)),
+                    Err(error) if is_deleting => {
+                        tracing::warn!(%did, %error, "deleted account PDS keys unavailable; retaining deletion evidence");
+                        Ok((did, Vec::new()))
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        while let Some(res) = fetch_stream.next().await {
+            let (did, pairs) = res?;
+            peer_map.insert(did, pairs);
+        }
+        Ok((peer_map, cached_dids))
     }
 
     /// Collect up to 64 contiguous normal unpruned `applicationEntry` items for the batch fast-path.
@@ -1606,7 +1646,8 @@ impl WasmMlsClient {
         session: &SyncSessionContext<'_>,
         convo: &ConversationRow,
         parsed: &ParsedPipelineEntry<'_>,
-        peer_map: &BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        cached_dids: &mut BTreeSet<String>,
         pass: &mut EntryPass,
     ) -> Result<(), MLSError> {
         let cid = convo.conversation_id.as_str();
@@ -1628,13 +1669,35 @@ impl WasmMlsClient {
         let verified_body = if is_pruned {
             None
         } else {
-            Some(verify_application_body(
-                parsed.signed_req,
-                parsed.entry,
-                peer_map,
-                cid,
-                msg_id,
-            )?)
+            match verify_application_body(parsed.signed_req, parsed.entry, peer_map, cid, msg_id) {
+                Ok(verified) => Some(verified),
+                Err(err) => {
+                    let actor_did = parsed
+                        .signed_req
+                        .pointer("/body/actorDid")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !actor_did.is_empty() && cached_dids.remove(actor_did) {
+                        let fresh_pairs = self
+                            .fetch_peer_device_keys_via_pds_fresh(
+                                session.session_token,
+                                actor_did,
+                                false,
+                            )
+                            .await?;
+                        peer_map.insert(actor_did.to_owned(), fresh_pairs);
+                        Some(verify_application_body(
+                            parsed.signed_req,
+                            parsed.entry,
+                            peer_map,
+                            cid,
+                            msg_id,
+                        )?)
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         };
         let body = verified_body.as_ref().unwrap_or(parsed.body);
         let rcpt_val = parsed

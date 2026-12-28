@@ -57,6 +57,7 @@ use crate::wasm_client_sync::{
 
 use crate::protocol::{CIPHERSUITE, CIPHERSUITE_NAME};
 use crate::wasm_client::{now_ms, now_secs, WasmMlsClient};
+use crate::wasm_util::{random_array, require_uuid_v4 as uuid_v4, sleep_ms};
 
 pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
     if let Ok(value) = serde_json::from_str::<Value>(input) {
@@ -78,16 +79,6 @@ pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String
     (display, frame_out)
 }
 
-/// Parses a client-generated ID that must be a UUIDv4 (`InvalidInput` otherwise).
-fn uuid_v4(raw: &str, field: &str) -> Result<uuid::Uuid, MLSError> {
-    uuid::Uuid::parse_str(raw.trim())
-        .ok()
-        .filter(|u| {
-            u.get_version() == Some(uuid::Version::Random)
-                && u.get_variant() == uuid::Variant::RFC4122
-        })
-        .ok_or_else(|| MLSError::invalid_input(format!("{field} must be a UUIDv4")))
-}
 /// Encrypted `account_meta` journal and global operation-id index for exact creation replay.
 pub(crate) fn group_creation_key(operation_id: &str) -> String {
     format!("group_creation:{operation_id}")
@@ -657,20 +648,6 @@ fn verify_own_close_answer(
     entry["seq"]
         .as_i64()
         .ok_or_else(|| refused("entry seq".into()))
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    /// The global `setTimeout`: this crate runs in a Web Worker, where there is no `Window`.
-    #[wasm_bindgen(js_name = setTimeout)]
-    fn js_set_timeout(handler: &js_sys::Function, timeout_ms: f64) -> f64;
-}
-
-async fn sleep_ms(ms: f64) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        let _ = js_set_timeout(&resolve, ms);
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// `account_meta` key set (to the device ID) from the moment `mls-ds` holds this device until its
@@ -1513,9 +1490,7 @@ impl WasmMlsClient {
         title: Option<String>,
         description: Option<String>,
     ) -> Result<ConversationRow, MLSError> {
-        let mut group_id_bytes = vec![0u8; 32];
-        getrandom::getrandom(&mut group_id_bytes)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let group_id_bytes = random_array::<32>()?.to_vec();
         let now_s = now_secs();
         let ts = now_ms();
         let transition_id = uuid::Uuid::new_v4().to_string();
@@ -2433,9 +2408,7 @@ impl WasmMlsClient {
     ) -> Result<(SignatureKeyPair, i64, PendingApplicationSend), MLSError> {
         let canonical_convo_id = convo_uuid.hyphenated().to_string();
         let canonical_msg_id = msg_uuid.hyphenated().to_string();
-        let mut frame_nonce = [0u8; 32];
-        getrandom::getrandom(&mut frame_nonce)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let frame_nonce: [u8; 32] = random_array()?;
         let ts = now_ms();
 
         let prior_coords = self.load_or_build_conversation_coords(&canonical_convo_id)?;
@@ -3264,8 +3237,7 @@ impl WasmMlsClient {
                     )
                     .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
                     let tid = uuid::Uuid::new_v4().to_string();
-                    let mut nonce = [0u8; 12];
-                    let _ = getrandom::getrandom(&mut nonce);
+                    let nonce: [u8; 12] = random_array()?;
                     let ct = encrypt_metadata_snapshot_with_nonce(
                         &meta_key,
                         &convo.group_id,

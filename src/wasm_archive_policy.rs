@@ -26,10 +26,7 @@ const HISTORY_BACKUP: &str = "historyBackup";
 const FLIPS_PREFIX: &str = "archive.policy.flips:";
 
 fn metadata_nonce() -> Result<[u8; 12], MLSError> {
-    let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut nonce)
-        .map_err(|error| MLSError::Internal(format!("metadata nonce: {error}")))?;
-    Ok(nonce)
+    crate::wasm_util::random_array()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

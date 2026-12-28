@@ -53,6 +53,8 @@ mod wasm_client_invite_links;
 mod wasm_client_mutations;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_sync;
+#[cfg(target_arch = "wasm32")]
+mod wasm_util;
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;

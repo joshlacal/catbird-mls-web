@@ -217,18 +217,8 @@ pub fn catbird_mls_configure_public_api(
     let normalized_proxy = proxy_did.as_deref().and_then(normalize_public_proxy_did);
     PUBLIC_API_STATE.with(|cell| {
         let mut s = cell.borrow_mut();
-        if s.base_url != trimmed_base {
-            if let Some((_, ref inner)) = s.petrel_auth {
-                inner.clear_get_devices_tokens(None);
-            }
-        }
         s.base_url = trimmed_base.to_string();
         if let Some(proxy) = normalized_proxy {
-            if s.proxy_did != proxy {
-                if let Some((_, ref inner)) = s.petrel_auth {
-                    inner.clear_get_devices_tokens(None);
-                }
-            }
             s.proxy_did = proxy;
         }
     });
@@ -251,9 +241,6 @@ pub fn catbird_mls_clear_auth() -> Result<(), JsValue> {
     crate::browser_session::advance();
     PUBLIC_API_STATE.with(|cell| {
         let mut s = cell.borrow_mut();
-        if let Some((_, ref inner)) = s.petrel_auth {
-            inner.clear_get_devices_tokens(None);
-        }
         s.auth_token = None;
         s.petrel_auth = None;
     });
@@ -523,7 +510,7 @@ pub fn catbird_mls_check_opt_in_status(
             })
         });
 
-        let (base_url, mut auth_token, proxy_did, petrel_retry_ctx) =
+        let (base_url, auth_token, proxy_did) =
             if let Some((base_url, proxy_did, account_did, inner)) = petrel_snapshot {
                 if base_url.is_empty() {
                     return Err(js_err!("MLS base URL is not configured"));
@@ -534,52 +521,29 @@ pub fn catbird_mls_check_opt_in_status(
                     proxy_did
                 };
                 let jwt = inner
-                    .cached_get_devices_token(&account_did, &audience)
+                    .service_token(&account_did, &audience, "blue.catbird.chat.getDevices")
                     .await
                     .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
-                (
-                    base_url,
-                    jwt,
-                    audience.clone(),
-                    Some((account_did, audience, inner)),
-                )
+                (base_url, jwt, audience)
             } else {
                 let (base_url, auth_token, proxy_did) = public_api_credentials()?;
                 if base_url.is_empty() {
                     return Err(js_err!("MLS base URL is not configured"));
                 }
-                (base_url, auth_token, proxy_did, None)
+                (base_url, auth_token, proxy_did)
             };
 
         let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
 
         let client = proxy_client(&proxy_did);
-        let mut out = crate::wasm_client_sync::send_bounded_http(
-            client.get(url.clone()).bearer_auth(&auth_token),
+        let out = crate::wasm_client_sync::send_bounded_http(
+            client.get(url).bearer_auth(&auth_token),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
         )
         .await
         .map_err(|e| js_err!("check_opt_in_status failed: {}", e))?;
-
-        if out.status == 401 {
-            if let Some((account_did, audience, inner)) = petrel_retry_ctx {
-                inner.evict_get_devices_token(&account_did, &audience, Some(&auth_token));
-                auth_token = inner
-                    .cached_get_devices_token(&account_did, &audience)
-                    .await
-                    .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?;
-                out = crate::wasm_client_sync::send_bounded_http(
-                    client.get(url).bearer_auth(&auth_token),
-                    crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-                    crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-                    crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-                )
-                .await
-                .map_err(|e| js_err!("check_opt_in_status failed: {}", e))?;
-            }
-        }
 
         if !(200..300).contains(&out.status) {
             let body = String::from_utf8_lossy(&out.body);

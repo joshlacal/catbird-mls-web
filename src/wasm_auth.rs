@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::{FutureExt, LocalBoxFuture, Shared};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use petrel::crypto::{DpopSigner, EcPublicJwk, WebCryptoDpopSigner};
@@ -40,11 +39,6 @@ pub(crate) const DEFAULT_REDIRECT_URI: &str = "https://catmos.catbird.blue/auth/
 pub(crate) const DEFAULT_CAB_URL: &str = "https://api.catbird.blue/cab/catmos";
 pub(crate) const STORE_NAMESPACE: &str = "catmos-web";
 pub(crate) const DELIVERY_SERVICE_ID: &str = "atproto_mls";
-/// Only this read-only method may reuse cached service-auth tokens.
-/// State-changing endpoints such as `blue.catbird.chat.sendMessage` must always
-/// mint single-use tokens via `WasmAuthInner::service_token`.
-pub(crate) const GET_DEVICES_SERVICE_METHOD: &str = "blue.catbird.chat.getDevices";
-const GET_DEVICES_TOKEN_TTL_MS: f64 = 40_000.0;
 
 const MAX_PDS_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
 const PDS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -184,24 +178,12 @@ impl DpopKeyStore for WebCryptoKeyStore {
     }
 }
 
-type ServiceTokenCacheKey = (String, String, String);
-
-#[derive(Clone)]
-struct CachedServiceToken {
-    token: String,
-    expires_at_ms: f64,
-}
-
-type SharedLocalTokenFuture = Shared<LocalBoxFuture<'static, Result<String, String>>>;
-
 pub(crate) struct WasmAuthInner {
     transport: SharedTransport,
     client: Arc<OAuthClient>,
     store: SessionStore,
     allow_loopback: bool,
     pds_by_did: RefCell<HashMap<String, Url>>,
-    get_devices_tokens: RefCell<HashMap<ServiceTokenCacheKey, CachedServiceToken>>,
-    get_devices_in_flight: RefCell<HashMap<ServiceTokenCacheKey, SharedLocalTokenFuture>>,
 }
 
 impl WasmAuthInner {
@@ -244,127 +226,6 @@ impl WasmAuthInner {
             .await
             .map_err(|e| format!("getServiceAuth `{method}` failed: {e}"))?;
         Ok(token.as_str().to_string())
-    }
-
-    fn get_devices_cache_key(did: &str, audience: &str) -> ServiceTokenCacheKey {
-        (
-            did.trim().to_ascii_lowercase(),
-            audience.trim().to_string(),
-            GET_DEVICES_SERVICE_METHOD.to_string(),
-        )
-    }
-
-    /// Returns a cached or coalesced read-only service-auth token strictly for
-    /// `blue.catbird.chat.getDevices` (40-second TTL). Never used for
-    /// `sendMessage` or other state-changing endpoints.
-    pub(crate) async fn cached_get_devices_token(
-        &self,
-        did: &str,
-        audience: &str,
-    ) -> Result<String, String> {
-        let parsed_did = parse_did(did)?;
-        let audience_ref = ServiceRef::parse(audience)
-            .map_err(|e| format!("invalid service audience `{audience}`: {e}"))?;
-        let method_nsid = GET_DEVICES_SERVICE_METHOD
-            .parse::<Nsid>()
-            .map_err(|_| format!("invalid service method `{GET_DEVICES_SERVICE_METHOD}`"))?;
-        let key = Self::get_devices_cache_key(parsed_did.as_str(), audience);
-
-        {
-            let now_ms = js_sys::Date::now();
-            let mut cache = self.get_devices_tokens.borrow_mut();
-            if let Some(entry) = cache.get(&key) {
-                if entry.expires_at_ms > now_ms {
-                    return Ok(entry.token.clone());
-                }
-            }
-            cache.remove(&key);
-        }
-
-        let (shared, is_owner) = {
-            let mut in_flight = self.get_devices_in_flight.borrow_mut();
-            if let Some(existing) = in_flight.get(&key) {
-                (existing.clone(), false)
-            } else {
-                let client = Arc::clone(&self.client);
-                let fut: LocalBoxFuture<'static, Result<String, String>> = Box::pin(async move {
-                    let token = client
-                        .session_auth(parsed_did)
-                        .get_service_auth(&audience_ref, Some(&method_nsid), None)
-                        .await
-                        .map_err(|e| {
-                            format!("getServiceAuth `{GET_DEVICES_SERVICE_METHOD}` failed: {e}")
-                        })?;
-                    Ok(token.as_str().to_string())
-                });
-                let shared = fut.shared();
-                in_flight.insert(key.clone(), shared.clone());
-                (shared, true)
-            }
-        };
-
-        let result = shared.await;
-
-        if is_owner {
-            let still_registered = self
-                .get_devices_in_flight
-                .borrow_mut()
-                .remove(&key)
-                .is_some();
-            if still_registered {
-                if let Ok(ref token) = result {
-                    if !token.trim().is_empty() {
-                        self.get_devices_tokens.borrow_mut().insert(
-                            key,
-                            CachedServiceToken {
-                                token: token.clone(),
-                                expires_at_ms: js_sys::Date::now() + GET_DEVICES_TOKEN_TTL_MS,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        result
-    }
-
-    pub(crate) fn evict_get_devices_token(
-        &self,
-        did: &str,
-        audience: &str,
-        expected_token: Option<&str>,
-    ) {
-        let key = Self::get_devices_cache_key(did, audience);
-        let mut cache = self.get_devices_tokens.borrow_mut();
-        let should_remove = match (cache.get(&key), expected_token) {
-            (Some(entry), Some(expected)) => entry.token == expected,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if should_remove {
-            cache.remove(&key);
-        }
-    }
-
-    pub(crate) fn clear_get_devices_tokens(&self, did: Option<&str>) {
-        let target = did.map(|d| d.trim().to_ascii_lowercase());
-        {
-            let mut cache = self.get_devices_tokens.borrow_mut();
-            if let Some(ref account) = target {
-                cache.retain(|(k_did, _, _), _| k_did != account);
-            } else {
-                cache.clear();
-            }
-        }
-        {
-            let mut in_flight = self.get_devices_in_flight.borrow_mut();
-            if let Some(ref account) = target {
-                in_flight.retain(|(k_did, _, _), _| k_did != account);
-            } else {
-                in_flight.clear();
-            }
-        }
     }
 
     pub(crate) async fn pds_exchange(
@@ -552,8 +413,6 @@ impl WasmAuthClient {
                 store,
                 allow_loopback,
                 pds_by_did: RefCell::new(HashMap::new()),
-                get_devices_tokens: RefCell::new(HashMap::new()),
-                get_devices_in_flight: RefCell::new(HashMap::new()),
             }),
         })
     }
@@ -635,7 +494,6 @@ impl WasmAuthClient {
     #[wasm_bindgen(js_name = logout)]
     pub async fn logout(&self, did: String) -> Result<(), JsValue> {
         let parsed = parse_did(&did).map_err(|e| JsValue::from_str(&e))?;
-        self.inner.clear_get_devices_tokens(Some(parsed.as_str()));
         self.inner.pds_by_did.borrow_mut().remove(parsed.as_str());
         self.inner
             .client
@@ -743,39 +601,22 @@ impl WasmAuthClient {
             .next()
             .unwrap_or(home_ds_did.trim());
         let audience = format!("{bare_ds}#{DELIVERY_SERVICE_ID}");
+        let jwt = self
+            .inner
+            .service_token(&did, &audience, "blue.catbird.chat.getDevices")
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
         let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
             .map_err(|e| JsValue::from_str(&e))?;
         let client = reqwest::Client::new();
-        let mut jwt = self
-            .inner
-            .cached_get_devices_token(&did, &audience)
-            .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        let mut out = crate::wasm_client_sync::send_bounded_http(
-            client.get(url.clone()).bearer_auth(&jwt),
+        let out = crate::wasm_client_sync::send_bounded_http(
+            client.get(url).bearer_auth(&jwt),
             crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
             crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
             crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
         )
         .await
         .map_err(|e| JsValue::from_str(&format!("check_opt_in_status failed: {e}")))?;
-        if out.status == 401 {
-            self.inner
-                .evict_get_devices_token(&did, &audience, Some(&jwt));
-            jwt = self
-                .inner
-                .cached_get_devices_token(&did, &audience)
-                .await
-                .map_err(|e| JsValue::from_str(&e))?;
-            out = crate::wasm_client_sync::send_bounded_http(
-                client.get(url).bearer_auth(&jwt),
-                crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&format!("check_opt_in_status failed: {e}")))?;
-        }
         if !(200..300).contains(&out.status) {
             let body = String::from_utf8_lossy(&out.body);
             return Err(JsValue::from_str(&format!(

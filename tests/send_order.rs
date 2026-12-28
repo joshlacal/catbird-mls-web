@@ -4604,6 +4604,25 @@ async fn promote_and_demote_member_sign_policy_transition_retry_stale_and_guard_
     let cid = "00000000-0000-4000-8000-0000000d0902";
     let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
 
+    // Without a verified roster, role mutations must fail closed locally.
+    let unverified_err = alice_client
+        .demote_member(cid.into(), alice.clone())
+        .await
+        .expect_err("role mutation without verified roster must fail closed")
+        .as_string()
+        .unwrap_or_default();
+    assert!(
+        unverified_err.contains("no verified roster"),
+        "expected missing-roster refusal, got: {unverified_err}"
+    );
+    drop(alice_client);
+    drop(bob_client);
+
+    // Seed verified roster with Alice as sole active admin and Bob as active member in both stores.
+    seed_roster_for_accounts(&[&alice, &bob], cid, &[&alice], &[&bob]);
+    let alice_client = open(&alice, ALICE_DEVICE).await;
+    let bob_client = open(&bob, BOB_DEVICE).await;
+
     let role_of = |client: &WasmMlsClient, target: &str| -> String {
         let rows: Vec<Value> =
             serde_wasm_bindgen::from_value(client.list_members(cid.into()).unwrap()).unwrap();

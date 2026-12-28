@@ -898,6 +898,17 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendTyping)]
+    pub async fn send_typing(
+        &self,
+        conversation_id: String,
+        is_typing: bool,
+    ) -> Result<(), JsValue> {
+        self.send_typing_impl(&conversation_id, is_typing)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     /// Publish an MLS-authenticated policy change. The control message itself never enters
     /// history backup, while its sequenced setting applies to later messages.
     #[wasm_bindgen(js_name = setHistoryBackupEnabled)]
@@ -971,6 +982,7 @@ impl WasmMlsClient {
         duration_ms: Option<u64>,
         waveform_js: JsValue,
         transcript: Option<String>,
+        reply_js: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let uploaded: UploadedConversationAttachment = serde_wasm_bindgen::from_value(uploaded_js)
             .map_err(|e| JsValue::from_str(&format!("invalid uploaded attachment: {e}")))?;
@@ -981,6 +993,13 @@ impl WasmMlsClient {
                 serde_wasm_bindgen::from_value(waveform_js)
                     .map_err(|e| JsValue::from_str(&format!("invalid waveform array: {e}")))?,
             )
+        };
+        let reply: Option<serde_json::Value> = match reply_js {
+            Some(val) if !val.is_null() && !val.is_undefined() => Some(
+                serde_wasm_bindgen::from_value(val)
+                    .map_err(|e| JsValue::from_str(&format!("invalid reply object: {e}")))?,
+            ),
+            _ => None,
         };
         let row = self
             .send_media_attachment_message_impl(
@@ -994,6 +1013,7 @@ impl WasmMlsClient {
                 duration_ms,
                 waveform,
                 transcript,
+                reply,
             )
             .await
             .map_err(mls_to_js_err)?;

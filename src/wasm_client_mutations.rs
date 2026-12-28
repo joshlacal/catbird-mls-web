@@ -2006,6 +2006,24 @@ impl WasmMlsClient {
                 created_kind,
                 ts,
             )?;
+            if created_kind == "channel" || pending.workspace_binding.is_some() {
+                crate::wasm_client_sync::record_roster_roles_in_timeline(
+                    tx,
+                    conversation_id,
+                    server_seq,
+                    &roster,
+                    ts,
+                )?;
+            }
+            if let Some(ref binding) = pending.workspace_binding {
+                crate::wasm_client_sync::record_post_policy_in_timeline(
+                    tx,
+                    conversation_id,
+                    server_seq,
+                    binding.post_policy,
+                    ts,
+                )?;
+            }
             store_roster(tx, conversation_id, &roster, ts)?;
             remove_group_creation_operation(tx, &journal_id)?;
             Ok(row)
@@ -2174,6 +2192,37 @@ impl WasmMlsClient {
             let removed_dids =
                 chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &policy_body);
             record_invite_link_removals(tx, conversation_id, &removed_dids, policy_seq, ts)?;
+            crate::wasm_client_sync::record_removed_dids_in_timeline(
+                tx,
+                conversation_id,
+                policy_seq,
+                &removed_dids,
+                ts,
+            )?;
+            if let Some(updated_roster) =
+                crate::wasm_client_sync::stored_roster(tx, conversation_id)?
+            {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                if is_channel
+                    || tx
+                        .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(
+                            conversation_id,
+                        ))?
+                        .is_some()
+                {
+                    crate::wasm_client_sync::record_roster_roles_in_timeline(
+                        tx,
+                        conversation_id,
+                        policy_seq,
+                        &updated_roster,
+                        ts,
+                    )?;
+                }
+            }
             Ok(row)
         })?;
         let _ = self
@@ -3363,6 +3412,37 @@ impl WasmMlsClient {
                 let removed_dids =
                     chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &body);
                 record_invite_link_removals(tx, conversation_id, &removed_dids, new_seq, ts)?;
+                crate::wasm_client_sync::record_removed_dids_in_timeline(
+                    tx,
+                    conversation_id,
+                    new_seq,
+                    &removed_dids,
+                    ts,
+                )?;
+                if let Some(updated_roster) =
+                    crate::wasm_client_sync::stored_roster(tx, conversation_id)?
+                {
+                    let is_channel = tx
+                        .get_account_meta(&crate::security_policy::conversation_kind_key(
+                            conversation_id,
+                        ))?
+                        .is_some_and(|k| k == "channel");
+                    if is_channel
+                        || tx
+                            .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(
+                                conversation_id,
+                            ))?
+                            .is_some()
+                    {
+                        crate::wasm_client_sync::record_roster_roles_in_timeline(
+                            tx,
+                            conversation_id,
+                            new_seq,
+                            &updated_roster,
+                            ts,
+                        )?;
+                    }
+                }
                 Ok(false)
             })?;
         }
@@ -3580,6 +3660,19 @@ impl WasmMlsClient {
             db.write_tx(|tx| {
                 kv_batch.apply(tx)?;
                 tx.upsert_group_metadata(&row)?;
+                let seq_for_policy = tx
+                    .get_conversation(conversation_id)?
+                    .map(|c| c.last_seq.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(ref binding) = meta_v1.workspace_binding {
+                    crate::wasm_client_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        seq_for_policy,
+                        binding.post_policy,
+                        ts,
+                    )?;
+                }
                 if let Some(mut c) = tx.get_conversation(conversation_id)? {
                     c.title = row.title.clone();
                     c.updated_at_ms = ts;
@@ -3599,6 +3692,19 @@ impl WasmMlsClient {
         } else {
             db.write_tx(|tx| {
                 tx.upsert_group_metadata(&row)?;
+                let seq_for_policy = tx
+                    .get_conversation(conversation_id)?
+                    .map(|c| c.last_seq.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(ref binding) = meta_v1.workspace_binding {
+                    crate::wasm_client_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        seq_for_policy,
+                        binding.post_policy,
+                        ts,
+                    )?;
+                }
                 if let Some(mut c) = tx.get_conversation(conversation_id)? {
                     c.title = row.title.clone();
                     c.updated_at_ms = ts;

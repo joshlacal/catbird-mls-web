@@ -686,9 +686,21 @@ impl WasmMlsClient {
             }
         };
 
+        let is_channel = self
+            .require_db_mls()?
+            .backend()
+            .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+            .is_some_and(|kind| kind == "channel");
+        let max_uses_cap = if is_channel {
+            invite_link::MAX_CHANNEL_INVITE_LINK_USES as u32
+        } else {
+            invite_link::MAX_INVITE_LINK_USES as u32
+        };
         if let Some(max_uses) = input.max_uses {
-            if !(1..=invite_link::MAX_INVITE_LINK_USES as u32).contains(&max_uses) {
-                return Err(MLSError::invalid_input("maxUses must be in 1..=100"));
+            if !(1..=max_uses_cap).contains(&max_uses) {
+                return Err(MLSError::invalid_input(format!(
+                    "maxUses must be in 1..={max_uses_cap}"
+                )));
             }
         }
         if let Some(ref exp) = input.expires_at {

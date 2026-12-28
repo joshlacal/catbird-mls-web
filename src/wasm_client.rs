@@ -417,6 +417,18 @@ impl WasmMlsClient {
     ) -> Result<JsValue, JsValue> {
         self.require_personal_session_for_mls_ops()
             .map_err(mls_to_js_err)?;
+        if self
+            .check_self_has_atgrp_declaration()
+            .await
+            .map_err(mls_to_js_err)?
+        {
+            return Err(mls_to_js_err(MLSError::NotAuthorized {
+                reason: format!(
+                    "GroupDidCannotEnrollInMls: account `{}` publishes org.atgrp.declaration/self and may never enroll an MLS device",
+                    self.account_did
+                ),
+            }));
+        }
         let granted_oauth_scopes: Vec<String> =
             serde_wasm_bindgen::from_value(granted_scopes_js)
                 .map_err(|e| JsValue::from_str(&format!("invalid granted_scopes array: {e}")))?;

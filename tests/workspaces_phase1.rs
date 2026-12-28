@@ -122,3 +122,168 @@ fn workspace_binding_validation_and_two_way_verification() {
         "expected UnverifiedWorkspaceBinding on mismatched conversationId, got {status}"
     );
 }
+
+#[wasm_bindgen_test]
+fn security_parity_binding_transition_timeline_and_join_add_guard() {
+    use catbird_mls::groups::lifecycle::MemberRole;
+    use catbird_mls::metadata::{
+        validate_workspace_binding_transition, ChannelHistoryPolicy, ChannelPostPolicy,
+        WorkspaceBinding,
+    };
+    use catbird_mls::workspaces::{
+        build_channels_space_policy, ChannelHistoryVisibilityRecord, ChannelRecord,
+        ChannelRoleTimeline, GroupRosterReconciler, JoinAddAdmissionDecision,
+        PostPolicyCheckOutcome, WorkspaceChannelSpaceSnapshot, WorkspaceMembersSnapshot,
+        CHANNEL_COLLECTION,
+    };
+    use std::collections::BTreeMap;
+
+    let space_uri = channels_space_uri("did:plc:grp123".into(), "default".into());
+    let b1 = WorkspaceBinding {
+        group_did: "did:plc:grp123".into(),
+        channel_space_uri: space_uri.clone(),
+        channel_rkey: "3k2a1b2c3d4e5".into(),
+        channel_mode: "mls".into(),
+        history_policy: ChannelHistoryPolicy::FromJoin,
+        post_policy: ChannelPostPolicy::AdminsOnly,
+        predecessor_conversation_id: None,
+    };
+    let mut b2_same_group = b1.clone();
+    b2_same_group.post_policy = ChannelPostPolicy::ModeratorsAndAdmins;
+
+    // Defect #3 guard: non-admin (moderator) cannot set or alter workspaceBinding; admin can update within same groupDid.
+    assert!(validate_workspace_binding_transition(None, Some(&b1), "moderator").is_err());
+    assert!(
+        validate_workspace_binding_transition(Some(&b1), Some(&b2_same_group), "moderator")
+            .is_err()
+    );
+    assert!(
+        validate_workspace_binding_transition(Some(&b1), Some(&b2_same_group), "admin").is_ok()
+    );
+    let mut b_wrong_group = b1.clone();
+    b_wrong_group.group_did = "did:plc:evil999".into();
+    b_wrong_group.channel_space_uri =
+        channels_space_uri("did:plc:evil999".into(), "default".into());
+    assert!(
+        validate_workspace_binding_transition(Some(&b1), Some(&b_wrong_group), "admin").is_err()
+    );
+
+    // Defect #4 guard: ChannelRoleTimeline evaluates postPolicy deterministically for live & archive restore.
+    let mut timeline = ChannelRoleTimeline::default();
+    timeline
+        .record_role(1, "did:plc:admin", MemberRole::Admin, true)
+        .unwrap();
+    timeline
+        .record_role(1, "did:plc:mod", MemberRole::Moderator, true)
+        .unwrap();
+    timeline
+        .record_role(1, "did:plc:member", MemberRole::Member, true)
+        .unwrap();
+    timeline
+        .record_post_policy(1, ChannelPostPolicy::AdminsOnly)
+        .unwrap();
+    timeline
+        .record_post_policy(10, ChannelPostPolicy::ModeratorsAndAdmins)
+        .unwrap();
+    timeline
+        .record_role(20, "did:plc:mod", MemberRole::Member, true)
+        .unwrap();
+
+    assert!(matches!(
+        timeline.evaluate_post_at_seq("did:plc:admin", 5, ChannelPostPolicy::AllMembers, None),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    assert!(matches!(
+        timeline.evaluate_post_at_seq("did:plc:mod", 5, ChannelPostPolicy::AllMembers, None),
+        PostPolicyCheckOutcome::Rejected { .. }
+    ));
+    assert!(matches!(
+        timeline.evaluate_post_at_seq("did:plc:mod", 15, ChannelPostPolicy::AllMembers, None),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    assert!(matches!(
+        timeline.evaluate_archived_post_at_seq(
+            "did:plc:mod",
+            15,
+            ChannelPostPolicy::AllMembers,
+            None
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    assert!(matches!(
+        timeline.evaluate_archived_post_at_seq(
+            "did:plc:mod",
+            25,
+            ChannelPostPolicy::AllMembers,
+            None
+        ),
+        PostPolicyCheckOutcome::Rejected { .. }
+    ));
+
+    // Defect #2 guard: §5.5 OD-1A Check (a) admits active member when policy grants read,
+    // and refuses ejected member, non-admin metadata origin, or role-restricted policy mismatch.
+    let mut members = BTreeMap::new();
+    members.insert("did:plc:active".to_owned(), vec!["member".to_owned()]);
+    let snapshot = WorkspaceMembersSnapshot {
+        group_did: "did:plc:grp123".into(),
+        members,
+        role_definitions: BTreeMap::new(),
+        channel_spaces: vec![WorkspaceChannelSpaceSnapshot {
+            space_uri: space_uri.clone(),
+            policy: build_channels_space_policy("default", false, &["member".to_owned()], &[])
+                .unwrap(),
+            channels: vec![(
+                "3k2a1b2c3d4e5".into(),
+                ChannelRecord {
+                    record_type: CHANNEL_COLLECTION.into(),
+                    channel_mode: "mls".into(),
+                    conversation_id: "11111111-2222-4333-8444-555555555555".into(),
+                    sequencer_did: "did:web:chat.catbird.blue".into(),
+                    category_rkey: None,
+                    name: "general".into(),
+                    topic: None,
+                    order: 0,
+                    history_visibility: ChannelHistoryVisibilityRecord::FromJoin {},
+                    post_policy: ChannelPostPolicy::AdminsOnly,
+                    join_access: None,
+                    archived: Some(false),
+                    created_at: "2026-12-28T00:00:00.000Z".into(),
+                },
+            )],
+        }],
+    };
+    let reconciler = GroupRosterReconciler::new();
+    assert!(matches!(
+        reconciler.verify_join_add_against_snapshot(
+            &snapshot,
+            &b1,
+            Some("admin"),
+            "11111111-2222-4333-8444-555555555555",
+            "did:web:chat.catbird.blue",
+            "did:plc:active",
+        ),
+        JoinAddAdmissionDecision::Admitted { .. }
+    ));
+    assert!(matches!(
+        reconciler.verify_join_add_against_snapshot(
+            &snapshot,
+            &b1,
+            Some("admin"),
+            "11111111-2222-4333-8444-555555555555",
+            "did:web:chat.catbird.blue",
+            "did:plc:ejected",
+        ),
+        JoinAddAdmissionDecision::Refused { .. }
+    ));
+    assert!(matches!(
+        reconciler.verify_join_add_against_snapshot(
+            &snapshot,
+            &b1,
+            Some("moderator"),
+            "11111111-2222-4333-8444-555555555555",
+            "did:web:chat.catbird.blue",
+            "did:plc:active",
+        ),
+        JoinAddAdmissionDecision::Refused { .. }
+    ));
+}

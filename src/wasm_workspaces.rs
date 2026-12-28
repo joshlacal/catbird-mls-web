@@ -49,15 +49,15 @@ use catbird_mls::workspaces::{
     ChannelHistoryVisibilityRecord, ChannelJoinAccessRecord, ChannelReconciliationOutcome,
     ChannelRecord, ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput,
     EphemeralDpopKey, GroupAuthGrant, GroupRosterReconciler, InitializeWorkspaceSpacesInput,
-    InitializedWorkspaceSpaces, JoinChannelInput, JoinedGroupWithoutChannels,
-    LocalChannelBindingInfo, MlsSessionRouting, PostPolicyRejectionRecord, ResolvedGroupHost,
-    SessionIdentityContext, UpdateChannelCategoryInput, WorkspaceChannelSpaceDto,
-    WorkspaceChannelSpaceSnapshot, WorkspaceConfigDto, WorkspaceConfigRecord,
-    WorkspaceDiscoveryResult, WorkspaceDriftReport, WorkspaceMemberEntryDto,
-    WorkspaceMembersSnapshot, WorkspaceSnapshotDto, WorkspaceSummary, ATGRP_MEMBERS_SPACE_TYPE,
-    ATGRP_ROLE_COLLECTION, CATEGORY_COLLECTION, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY,
-    LOCAL_BLOCKED_DIDS_META_KEY, SPACE_POLICY_COLLECTION, WORKSPACE_CONFIG_COLLECTION,
-    WORKSPACE_SPACE_TYPE,
+    InitializedWorkspaceSpaces, JoinAddAdmissionDecision, JoinChannelInput,
+    JoinedGroupWithoutChannels, LocalChannelBindingInfo, MlsSessionRouting,
+    PostPolicyRejectionRecord, ResolvedGroupHost, SessionIdentityContext,
+    UpdateChannelCategoryInput, WorkspaceChannelSpaceDto, WorkspaceChannelSpaceSnapshot,
+    WorkspaceConfigDto, WorkspaceConfigRecord, WorkspaceDiscoveryResult, WorkspaceDriftReport,
+    WorkspaceMemberEntryDto, WorkspaceMembersSnapshot, WorkspaceSnapshotDto, WorkspaceSummary,
+    ATGRP_DECLARATION_COLLECTION, ATGRP_MEMBERS_SPACE_TYPE, ATGRP_ROLE_COLLECTION,
+    CATEGORY_COLLECTION, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY, LOCAL_BLOCKED_DIDS_META_KEY,
+    SPACE_POLICY_COLLECTION, WORKSPACE_CONFIG_COLLECTION, WORKSPACE_SPACE_TYPE,
 };
 use catbird_mls::MLSError;
 
@@ -1150,7 +1150,7 @@ impl WasmMlsClient {
         out
     }
 
-    fn load_channel_binding_and_sequencer(
+    pub(crate) fn load_channel_binding_and_sequencer(
         &self,
         conversation_id: &str,
     ) -> Result<(Option<WorkspaceBinding>, Option<String>, String), MLSError> {
@@ -1196,6 +1196,131 @@ impl WasmMlsClient {
             }
         }
         Ok(map)
+    }
+
+    fn load_workspace_host_hint(
+        &self,
+        group_did: &str,
+    ) -> Result<Option<(String, String)>, MLSError> {
+        let backend = self.require_db_mls()?.backend();
+        let Some(raw) = backend.get_account_meta(&format!("workspace_host_hint:{group_did}"))?
+        else {
+            return Ok(None);
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(None);
+        };
+        let Some(origin) = val
+            .get("hostOrigin")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(did) = val
+            .get("hostDid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        Ok(Some((origin.to_owned(), did.to_owned())))
+    }
+
+    /// Mandatory §5.5 OD-1A Check (a) fulfiller guard on workspace channels:
+    /// verifies live `org.atgrp.members` membership, `org.atgrp.policy` read access on
+    /// `binding.channel_space_uri`, and two-way channel binding before fulfilling `joinAdd`.
+    /// Fails closed on host resolution, network, or membership verification errors.
+    pub(crate) async fn verify_workspace_join_add_admission(
+        &self,
+        binding: &WorkspaceBinding,
+        metadata_role_at_origin: Option<&str>,
+        conversation_id: &str,
+        sequencer_did: &str,
+        requester_did: &str,
+    ) -> JoinAddAdmissionDecision {
+        let (host_origin, host_did) = match self.load_workspace_host_hint(&binding.group_did) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => match self.ws_resolve_group_host(&binding.group_did).await {
+                Ok(resolved) => (resolved.host_origin, resolved.host_did),
+                Err(err) => {
+                    return JoinAddAdmissionDecision::Refused {
+                        reason: format!("§5.5 fail-closed: unable to resolve group host: {err}"),
+                    };
+                }
+            },
+            Err(err) => {
+                return JoinAddAdmissionDecision::Refused {
+                    reason: format!("§5.5 fail-closed: failed to read workspace host hint: {err}"),
+                };
+            }
+        };
+        let snapshot = match self
+            .ws_fetch_workspace_snapshot(
+                &host_origin,
+                &host_did,
+                &binding.group_did,
+                std::slice::from_ref(&binding.channel_space_uri),
+            )
+            .await
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                return JoinAddAdmissionDecision::Refused {
+                    reason: format!(
+                        "§5.5 fail-closed: workspace members/policy/channel snapshot unavailable: {err}"
+                    ),
+                };
+            }
+        };
+        GroupRosterReconciler::new().verify_join_add_against_snapshot(
+            &snapshot,
+            binding,
+            metadata_role_at_origin,
+            conversation_id,
+            sequencer_did,
+            requester_did,
+        )
+    }
+
+    /// Probe the account's own PDS for `org.atgrp.declaration/self` (`Catbird#570` / `Spec §9.2`).
+    /// Group DIDs publish this declaration and must NEVER enroll an MLS device.
+    pub(crate) async fn check_self_has_atgrp_declaration(&self) -> Result<bool, MLSError> {
+        let pds_base = self.pds_endpoint.trim_end_matches('/');
+        let url = format!(
+            "{pds_base}/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey=self",
+            encode_query(&self.account_did),
+            encode_query(ATGRP_DECLARATION_COLLECTION),
+        );
+        let Ok(out) = send_bounded_http(
+            self.http.get(&url).header("accept", "application/json"),
+            MAX_WORKSPACE_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        else {
+            return Ok(false);
+        };
+        if !(200..300).contains(&out.status) {
+            return Ok(false);
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(&out.body) else {
+            return Ok(false);
+        };
+        let expected_uri = format!(
+            "at://{}/{ATGRP_DECLARATION_COLLECTION}/self",
+            self.account_did
+        );
+        let uri_matches = body
+            .get("uri")
+            .and_then(Value::as_str)
+            .is_some_and(|uri| uri == expected_uri);
+        let type_matches = body
+            .pointer("/value/$type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == ATGRP_DECLARATION_COLLECTION);
+        Ok(uri_matches || type_matches)
     }
 
     fn record_expected_channel_binding(

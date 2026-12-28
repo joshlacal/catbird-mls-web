@@ -3561,8 +3561,57 @@ impl WasmMlsClient {
                  )",
                 &[(1, conversation_id), (2, &self.account_did)],
             ).map_err(|e| MLSError::Internal(e.to_string()))?;
+            let channel_policy_ctx = {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                let stored_binding = tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|meta| meta.workspace_binding);
+                let timeline_raw = tx.get_account_meta(
+                    &catbird_mls::workspaces::channel_role_timeline_key(conversation_id),
+                )?;
+                if is_channel || stored_binding.is_some() || timeline_raw.is_some() {
+                    let timeline = timeline_raw
+                        .and_then(|raw| {
+                            serde_json::from_str::<catbird_mls::workspaces::ChannelRoleTimeline>(
+                                &raw,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                    let fallback_policy = stored_binding
+                        .map(|b| b.post_policy)
+                        .unwrap_or(catbird_mls::metadata::ChannelPostPolicy::AllMembers);
+                    let stored_roster =
+                        crate::wasm_client_sync::stored_roster(tx, conversation_id)?;
+                    Some((timeline, fallback_policy, stored_roster))
+                } else {
+                    None
+                }
+            };
             let mut count = 0u32;
             for (row, evidence, _) in chosen_by_id.into_values() {
+                if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
+                {
+                    let fallback_role =
+                        chat_wire::active_roster_role(stored_roster.as_ref(), &row.sender_did);
+                    if matches!(
+                        timeline.evaluate_archived_post_at_seq(
+                            &row.sender_did,
+                            row.seq,
+                            fallback_policy,
+                            fallback_role,
+                        ),
+                        catbird_mls::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+                    ) {
+                        continue;
+                    }
+                }
                 let existing = tx.get_message(&row.message_id)?;
                 let gap_key =
                     chat_wire::undecryptable_evidence_key(conversation_id, &row.message_id);
@@ -3754,8 +3803,57 @@ impl WasmMlsClient {
                     .cmp(&b.seq)
                     .then_with(|| a.message_id.cmp(&b.message_id))
             });
+            let channel_policy_ctx = {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                let stored_binding = tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|meta| meta.workspace_binding);
+                let timeline_raw = tx.get_account_meta(
+                    &catbird_mls::workspaces::channel_role_timeline_key(conversation_id),
+                )?;
+                if is_channel || stored_binding.is_some() || timeline_raw.is_some() {
+                    let timeline = timeline_raw
+                        .and_then(|raw| {
+                            serde_json::from_str::<catbird_mls::workspaces::ChannelRoleTimeline>(
+                                &raw,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                    let fallback_policy = stored_binding
+                        .map(|b| b.post_policy)
+                        .unwrap_or(catbird_mls::metadata::ChannelPostPolicy::AllMembers);
+                    let stored_roster =
+                        crate::wasm_client_sync::stored_roster(tx, conversation_id)?;
+                    Some((timeline, fallback_policy, stored_roster))
+                } else {
+                    None
+                }
+            };
             let mut count = 0u32;
             for ((row, evidence, _), write, gap_key) in &chosen {
+                if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
+                {
+                    let fallback_role =
+                        chat_wire::active_roster_role(stored_roster.as_ref(), &row.sender_did);
+                    if matches!(
+                        timeline.evaluate_archived_post_at_seq(
+                            &row.sender_did,
+                            row.seq,
+                            fallback_policy,
+                            fallback_role,
+                        ),
+                        catbird_mls::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+                    ) {
+                        continue;
+                    }
+                }
                 if *write {
                     tx.insert_message(row)?;
                     count = count.saturating_add(1);

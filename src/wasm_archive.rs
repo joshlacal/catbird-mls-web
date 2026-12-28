@@ -1083,7 +1083,7 @@ fn wasm_restore_copies(
         let evidence = WasmArchiveEvidence {
             message_id: row.message_id.clone(),
             conversation_id: conversation_id.into(),
-            plaintext_json: None,
+            plaintext_json: Some(row.plaintext_json.clone()),
             labyrinth_frame_json: raw_frame_json,
             frame_nonce_b64: Some(STANDARD.encode(nonce)),
             sequencer_receipt_json: Some(
@@ -3430,15 +3430,19 @@ impl WasmMlsClient {
                 let gap_key =
                     chat_wire::undecryptable_evidence_key(conversation_id, &row.message_id);
                 let gap = existing.is_some() && tx.get_labyrinth_state(&gap_key)?.is_some();
+                let mut evidence = evidence.clone();
                 if existing.is_none() || gap {
                     tx.insert_message(row)?;
+                } else if let Some(ref existing_row) = existing {
+                    evidence.plaintext_json = Some(existing_row.plaintext_json.clone());
                 }
                 if gap {
                     tx.delete_labyrinth_state_key(&gap_key)?;
                 }
                 tx.put_labyrinth_state(
                     &format!("native.message:{conversation_id}:{}", row.message_id),
-                    &serde_json::to_vec(evidence).map_err(|e| MLSError::Internal(e.to_string()))?,
+                    &serde_json::to_vec(&evidence)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?,
                     ts,
                 )?;
                 count = count.saturating_add(1);

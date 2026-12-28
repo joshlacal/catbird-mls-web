@@ -4070,6 +4070,170 @@ fn add_bob_leaf_to_local_group(alice: &str, alice_dev: &str, bob: &str, bob_dev:
     .unwrap();
 }
 
+/// Restore-then-sync regression test for media whose sanitized display differs from the original
+/// authenticated archive frame: `verify_and_reindex_history` must store sanitized display JSON in
+/// `messages`, preserve the unmodified canonical source bytes in `labyrinth_frame_json`, retain
+/// the matching sanitized display value in `WasmArchiveEvidence.plaintext_json`, and allow the
+/// subsequent live `sync()` cached-entry replay to succeed without an `I13` binding mismatch.
+#[wasm_bindgen_test]
+async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
+    let _fx = install_fixture();
+    let alice = make_did("wave2restoresynca");
+    let bob = make_did("wave2restoresyncb");
+    let alice_dev = "00000000-0000-4000-8000-000000000451";
+    let bob_dev = "00000000-0000-4000-8000-000000000452";
+
+    let bob_client = open_client(&bob, bob_dev).await;
+    let _ = enroll(&bob_client).await;
+    let _ = bob_client.enable_labyrinth_live().await.unwrap();
+    drop(bob_client);
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let _ = enroll(&alice_client).await;
+    let _ = alice_client.enable_labyrinth_live().await.unwrap();
+
+    let cid = "00000000-0000-4000-8000-0000000c0451";
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid.into(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Restore-then-sync sanitized media".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Send a canonical audio media payload containing an unsafe `data:` blob_id and disallowed
+    // `text/html` MIME type so inbound sanitization changes the display JSON relative to the
+    // authenticated archive frame bytes.
+    let crafted_embed = catbird_mls::payload_types::MLSEmbedData::audio(
+        catbird_mls::payload_types::MLSAudioEmbed {
+            blob_id: "data:text/html,<script>alert(1)</script>".into(),
+            key: vec![0x11; 32],
+            iv: vec![0x22; 12],
+            sha256: "aa".repeat(32),
+            content_type: "text/html".into(),
+            size: 42,
+            duration_ms: 1_500,
+            waveform: vec![0.2, 0.8],
+            transcript: Some("crafted voice".into()),
+        },
+    )
+    .unwrap();
+    let crafted_payload = MLSMessagePayload::text_with_embed("crafted media", crafted_embed);
+    let crafted_json = serde_json::to_string(&crafted_payload).unwrap();
+
+    let mid = "00000000-0000-4000-8000-0000000d0451";
+    let sent_row: MessageRow = serde_wasm_bindgen::from_value(
+        alice_client
+            .send_message(cid.into(), mid.into(), crafted_json.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent_row.seq, 2);
+
+    // Flush the archived batch to Space so `verify_and_reindex_history` can restore it.
+    assert_eq!(alice_client.sync_joined_conversations().await.unwrap(), 0);
+    drop(alice_client);
+
+    // Simulate a device that has not yet synced seq 2 and has no local copy of `mid`,
+    // then restores from the archive before live sync replays seq 2.
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            tx.exec_with_text_params("DELETE FROM messages WHERE message_id = ?1", &[(1, mid)])
+                .map_err(|e| catbird_mls::MLSError::Internal(e.to_string()))?;
+            tx.delete_labyrinth_state_key(&format!("native.message:{cid}:{mid}"))?;
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 1;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+    }
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    let reindexed = alice_client
+        .verify_and_reindex_history(cid.into())
+        .await
+        .unwrap();
+    assert_eq!(reindexed, 1);
+
+    let restored_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(restored_msgs.len(), 1);
+    assert_eq!(restored_msgs[0].message_id, mid);
+    let restored_val: Value = serde_json::from_str(&restored_msgs[0].plaintext_json).unwrap();
+    assert_eq!(restored_val["embed"]["data"]["blob_id"], "");
+    assert_eq!(
+        restored_val["embed"]["data"]["content_type"],
+        "audio/webm;codecs=opus"
+    );
+    drop(alice_client);
+
+    // Verify retained archive evidence keeps the unmodified authenticated source bytes alongside
+    // the matching sanitized display value.
+    let expected_sanitized = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let raw = db
+            .backend()
+            .get_labyrinth_state(&format!("native.message:{cid}:{mid}"))
+            .unwrap()
+            .expect("restored archive evidence");
+        let evidence: Value = serde_json::from_slice(&raw).unwrap();
+        let source_frame = evidence["labyrinth_frame_json"].as_str().unwrap();
+        let expected_sanitized =
+            catbird_mls_web::security_policy::sanitize_inbound_media_embed_json(source_frame)
+                .into_owned();
+        assert_ne!(
+            source_frame, expected_sanitized,
+            "test fixture must exercise a media frame whose sanitized display differs from raw source"
+        );
+        assert_eq!(restored_msgs[0].plaintext_json, expected_sanitized);
+        assert_eq!(
+            evidence["plaintext_json"].as_str(),
+            Some(expected_sanitized.as_str())
+        );
+        let source_val: Value = serde_json::from_str(source_frame).unwrap();
+        assert_eq!(
+            source_val["embed"]["data"]["blob_id"],
+            "data:text/html,<script>alert(1)</script>"
+        );
+        assert_eq!(source_val["embed"]["data"]["content_type"], "text/html");
+        expected_sanitized
+    };
+
+    // Live sync replays the already-restored seq 2 entry through cached-entry verification
+    // (`wasm_client_sync.rs`); it must succeed without an `I13` binding mismatch and advance
+    // `last_seq` to 2 while preserving the sanitized display JSON.
+    let alice_client = open_client(&alice, alice_dev).await;
+    alice_client.sync().await.unwrap();
+    let synced_msgs: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 10).unwrap())
+            .unwrap();
+    assert_eq!(synced_msgs.len(), 1);
+    assert_eq!(synced_msgs[0].plaintext_json, expected_sanitized);
+    drop(alice_client);
+
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let convo = db.backend().get_conversation(cid).unwrap().unwrap();
+        assert_eq!(convo.last_seq, 2);
+    }
+
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, alice_dev));
+    let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
+}
+
 // The transcript is in catbird-sim, which is not published, so a clean checkout cannot build this.
 // With that repository beside this one, run it with `--features catbird-sim-fixtures`.
 #[cfg(feature = "catbird-sim-fixtures")]

@@ -1817,7 +1817,7 @@ struct GoldenTranscriptRawEnvelope {
     slug: String,
     category: String,
     seed: u64,
-    wire_frames: Box<serde_json::value::RawValue>,
+    wire_frames: serde_json::Value,
     wire_digest_blake3: String,
     conversations: serde_json::Value,
     devices: serde_json::Value,
@@ -2001,7 +2001,10 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_bytes = minify_validated_json_raw(env.wire_frames.get());
+    let wire_frames_raw =
+        crate::security_policy::extract_top_level_json_field_raw(raw_json, "wire_frames")
+            .map_err(|e| JsValue::from_str(&format!("extract wire_frames raw slice: {e}")))?;
+    let wire_bytes = minify_validated_json_raw(wire_frames_raw);
     let computed_wire_blake3 = blake3::hash(&wire_bytes).to_hex().to_string();
     if computed_wire_blake3 != env.wire_digest_blake3 {
         return Err(JsValue::from_str(&format!(
@@ -2024,9 +2027,8 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
         )));
     }
 
-    let wire_frames_val: serde_json::Value = serde_json::from_str(env.wire_frames.get())
-        .map_err(|e| JsValue::from_str(&format!("parse wire_frames value: {e}")))?;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(env.wire_frames.get())
+    let wire_frames_val = env.wire_frames;
+    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_value(wire_frames_val.clone())
         .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
     let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
         .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;

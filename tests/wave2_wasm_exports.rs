@@ -4065,3 +4065,68 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .unwrap_or_default()
         .contains("wire_digest_blake3 mismatch"));
 }
+
+#[wasm_bindgen_test]
+fn wave2_serde_json_raw_value_and_nested_blob_url_regressions() {
+    use catbird_mls_web::verify_golden_transcript_json;
+
+    // 1. Deeply nested `$serde_json::private::RawValue` payload must be rejected gracefully
+    //    without overflowing the WASM stack (RUSTSEC-2026-0650 / RUSTSEC-2026-0649).
+    let depth = 512;
+    let mut nested_raw_value = String::with_capacity(depth * 40);
+    for _ in 0..depth {
+        nested_raw_value.push_str(r#"{"$serde_json::private::RawValue":"#);
+    }
+    nested_raw_value.push_str("null");
+    for _ in 0..depth {
+        nested_raw_value.push('}');
+    }
+    assert!(
+        verify_golden_transcript_json(&nested_raw_value).is_err(),
+        "nested $serde_json::private::RawValue payload must fail closed"
+    );
+
+    // 2. `verify_golden_transcript_json` must preserve exact non-alphabetical key order in
+    //    `wire_frames` when computing `wire_digest_blake3` without `serde_json/raw_value`.
+    let wire_frames_raw = concat!(
+        r#"[{"url":"https://ds.example/xrpc/test","status":200,"seq":1,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let wire_digest = blake3::hash(wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let post_state_bytes = serde_json::to_vec(&json!({
+        "conversations": [],
+        "devices": [],
+        "assertions": {},
+    }))
+    .unwrap();
+    let post_state_digest = blake3::hash(&post_state_bytes).to_hex().to_string();
+    let synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"raw-order","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        wire_frames_raw, wire_digest, post_state_digest
+    );
+    let report_js =
+        verify_golden_transcript_json(&synthetic).expect("verify synthetic golden transcript");
+    let report: Value = serde_wasm_bindgen::from_value(report_js).unwrap();
+    assert_eq!(report["index"], 1);
+    assert_eq!(report["wireFrameCount"], 1);
+    assert_eq!(report["wireDigestBlake3"], wire_digest);
+
+    // 3. Deeply nested `blob:` URLs must not overflow the stack in `Url::origin()` (RUSTSEC-2026-0592).
+    let mut nested_blob = String::with_capacity(10_000 * 5 + 24);
+    for _ in 0..10_000 {
+        nested_blob.push_str("blob:");
+    }
+    nested_blob.push_str("https://example.com/resource");
+    if let Ok(parsed) = url::Url::parse(&nested_blob) {
+        let origin = parsed.origin();
+        assert!(!origin.is_tuple());
+    }
+}

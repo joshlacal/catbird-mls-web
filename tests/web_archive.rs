@@ -123,6 +123,16 @@ export function installArchiveFixture() {
         return reply({results: input.writes.map((w) => ({$type: 'com.atproto.space.applyWrites#createResult',
           uri: `${input.space}/${input.repo}/${w.collection}/${w.rkey}`, cid: 'bafywrite'}))});
       }
+      case 'blue.catbird.chat.acknowledgeEntries': {
+        const a = JSON.parse(text);
+        const upTo = Number(a?.upToSeq ?? 0);
+        const cid = a?.conversationId;
+        if (cid && upTo > 0) {
+          fx.acked = fx.acked || {};
+          fx.acked[cid] = Math.max(fx.acked[cid] || 0, upTo);
+        }
+        return reply({acknowledgedSeq: upTo, prunedCount: 0});
+      }
       default: return reply({error: 'NotFound', message: nsid}, 404);
     }
   };
@@ -143,6 +153,7 @@ export function publishMailboxKeys(did, record, cid, ownPds) {
 export function publishEpochHead(did, epoch) { fx.heads[did] = JSON.parse(epoch); }
 export function lastKey() { return fx.lastKey; }
 export function spaceWrites() { return JSON.stringify(fx.writes); }
+export function ackedSeq(cid) { return (fx.acked && fx.acked[cid]) || 0; }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
 export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
@@ -156,6 +167,7 @@ extern "C" {
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
     fn publishEpochHead(did: &str, epoch: &str);
     fn spaceWrites() -> String;
+    fn ackedSeq(cid: &str) -> u32;
     fn callCount(nsid: &str) -> u32;
     fn restoreFetch();
 }
@@ -364,7 +376,7 @@ fn queue_own_send(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn queue_own_send_with_frame(
+fn build_queued_own_send(
     alice: &str,
     bob: &str,
     signer: &SignatureKeyPair,
@@ -431,7 +443,7 @@ fn queue_own_send_with_frame(
         Some(&attestation),
     )
     .unwrap();
-    let queued = QueuedLabyrinthArchivePayload {
+    QueuedLabyrinthArchivePayload {
         version: 1,
         message_id: mid.into(),
         conversation_id: cid.into(),
@@ -450,7 +462,21 @@ fn queue_own_send_with_frame(
         sequencer_receipt_json: Some(archived_receipt),
         original_sender_attestation_json: Some(serde_json::to_string(&attestation).unwrap()),
         created_at_ms: issued_at_ms,
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_own_send_with_frame(
+    alice: &str,
+    bob: &str,
+    signer: &SignatureKeyPair,
+    cid: &str,
+    mid: &str,
+    seq: u64,
+    display: &str,
+    frame: String,
+) -> QueuedLabyrinthArchivePayload {
+    let queued = build_queued_own_send(alice, bob, signer, cid, mid, seq, display, frame);
     account_db(alice)
         .write_tx(|tx| {
             tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
@@ -459,7 +485,7 @@ fn queue_own_send_with_frame(
                 group_id_hex: queued.group_id_hex.clone(),
                 seq: seq as i64,
                 payload_bytes: serde_json::to_vec(&queued).unwrap(),
-                created_at_ms: issued_at_ms,
+                created_at_ms: queued.created_at_ms,
             })
         })
         .unwrap();
@@ -812,4 +838,278 @@ async fn flush_holds_old_mailbox_epoch_before_distributing_a_key() {
     drop(client);
     assert_eq!(queued_rows(&alice), 1);
     assert!(space_writes().is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn flush_caches_peer_floors_and_directory_invalidates_on_epoch_change_and_acks() {
+    use catbird_mls::client::partridge_leaf_ext as floors;
+    use catbird_mls::storage::{ConversationRow, OpenMlsKvProvider, OpenMlsKvStorage};
+    use openmls::prelude::{
+        BasicCredential, CredentialWithKey, GroupId, KeyPackage, MlsGroup, MlsGroupCreateConfig,
+        MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, StagedWelcome,
+    };
+    use openmls_traits::OpenMlsProvider as _;
+
+    let _fetch = install();
+    let (alice, bob) = (did("cacheflooralice"), did("cachefloorbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0140";
+    let mid1 = "00000000-0000-4000-8000-0000000d0141";
+    let mid2 = "00000000-0000-4000-8000-0000000d0142";
+    let mid3 = "00000000-0000-4000-8000-0000000d0143";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 11, true, true);
+    let (bob_epoch, _) = publish_epoch(&bob, &bob_signer, 12, false, true);
+
+    // Build a real 2-member MLS group where Bob's leaf carries 0xFF02 floor = 0, matching bob_epoch.
+    let cs = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
+    let group_id_bytes = vec![0x42u8; 32];
+    let bob_genesis = floors::derive_partridge_genesis_id(&bob_epoch.head);
+    let bob_floor_v0 = floors::PartridgeEpochFloorExt {
+        genesis_id: bob_genesis,
+        epoch_floor: 0,
+        epoch_pk_hash: floors::derive_partridge_epoch_pk_hash(&bob_epoch.keys.enc.to_bytes()),
+    };
+    let bob_floor_v5 = floors::PartridgeEpochFloorExt {
+        genesis_id: bob_genesis,
+        epoch_floor: 5,
+        epoch_pk_hash: [0x99u8; 32],
+    };
+
+    let bob_provider = openmls_libcrux_crypto::Provider::new().unwrap();
+    let bob_cred = CredentialWithKey {
+        credential: BasicCredential::new(format!("{bob}#{BOB_DEVICE}").into_bytes()).into(),
+        signature_key: bob_signer.public().into(),
+    };
+    let bob_kp_bundle =
+        floors::apply_partridge_leaf_ext_to_kp_builder(KeyPackage::builder(), Some(&bob_floor_v0))
+            .unwrap()
+            .build(cs, &bob_provider, &bob_signer, bob_cred.clone())
+            .unwrap();
+    let bob_kp_in = bob_kp_bundle.key_package().clone();
+
+    let alice_cred = CredentialWithKey {
+        credential: BasicCredential::new(format!("{alice}#{ALICE_DEVICE}").into_bytes()).into(),
+        signature_key: alice_signer.public().into(),
+    };
+    let create_cfg = floors::apply_partridge_leaf_ext_to_group_config_builder(
+        MlsGroupCreateConfig::builder()
+            .ciphersuite(cs)
+            .use_ratchet_tree_extension(true),
+        None,
+    )
+    .unwrap()
+    .build();
+    let welcome_msg = {
+        let db = account_db(&alice);
+        let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(db.backend())).unwrap();
+        let mut alice_group = MlsGroup::new_with_group_id(
+            &provider,
+            &alice_signer,
+            &create_cfg,
+            GroupId::from_slice(&group_id_bytes),
+            alice_cred,
+        )
+        .unwrap();
+        let (_, welcome, _) = alice_group
+            .add_members(&provider, &alice_signer, &[bob_kp_in])
+            .unwrap();
+        alice_group.merge_pending_commit(&provider).unwrap();
+        let epoch_now = alice_group.epoch().as_u64() as i64;
+        db.write_tx(|tx| {
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: cid.to_string(),
+                group_id: group_id_bytes.clone(),
+                generation: 0,
+                epoch: epoch_now,
+                last_seq: 1,
+                sequencer_did: SEQUENCER.to_string(),
+                space_uri: Some(format!(
+                    "at:space/{SEQUENCER}/blue.catbird.partridge.conversation/{cid}-0"
+                )),
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 1,
+            })
+        })
+        .unwrap();
+        welcome
+    };
+
+    // Bob joins so he can later emit a self_update commit raising his 0xFF02 floor to 5.
+    let join_cfg = MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(true)
+        .build();
+    let MlsMessageBodyIn::Welcome(welcome_in) = MlsMessageIn::from(welcome_msg).extract() else {
+        panic!("expected welcome");
+    };
+    let mut bob_group = StagedWelcome::new_from_welcome(&bob_provider, &join_cfg, welcome_in, None)
+        .unwrap()
+        .into_group(&bob_provider)
+        .unwrap();
+
+    // Cold flush #1: loads MLS group once into peer_floor_cache, fetches directory, and sends ACK.
+    queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        mid1,
+        1,
+        TEXT,
+        TEXT.to_string(),
+    );
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.peer_floor_group_load_count(), 0);
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 1);
+    assert_eq!(
+        client.peer_floor_group_load_count(),
+        1,
+        "cold flush should load the active MLS group once into peer_floor_cache"
+    );
+    assert_eq!(
+        ackedSeq(cid),
+        1,
+        "post-flush acknowledgeEntries must advance acked_seq once durable"
+    );
+    let head_calls_after_cold = callCount("blue.catbird.partridge.getEpochHead");
+    let relay_calls_after_cold = callCount("blue.catbird.partridge.getMailboxKeysRecord");
+    assert!(head_calls_after_cold >= 1);
+
+    // Warm flush #2: zero MlsGroup::load calls and reuses bounded verified peer directory cache.
+    {
+        let db = WasmAccountDb::new(client.test_backend());
+        db.write_tx(|tx| {
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.last_seq = 2;
+            tx.upsert_conversation(&convo)
+        })
+        .unwrap();
+        let queued2 = build_queued_own_send(
+            &alice,
+            &bob,
+            &alice_signer,
+            cid,
+            mid2,
+            2,
+            TEXT,
+            TEXT.to_string(),
+        );
+        db.write_tx(|tx| {
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: mid2.into(),
+                conversation_id: cid.into(),
+                group_id_hex: queued2.group_id_hex.clone(),
+                seq: 2,
+                payload_bytes: serde_json::to_vec(&queued2).unwrap(),
+                created_at_ms: queued2.created_at_ms,
+            })
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        client
+            .flush_labyrinth_queue_for_conversation(cid)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        client.peer_floor_group_load_count(),
+        1,
+        "warm flush must perform zero MlsGroup::load SQLite calls"
+    );
+    assert_eq!(
+        callCount("blue.catbird.partridge.getEpochHead"),
+        head_calls_after_cold,
+        "warm flush must reuse verified peer directory cache across consecutive flushes"
+    );
+    assert_eq!(
+        callCount("blue.catbird.partridge.getMailboxKeysRecord"),
+        relay_calls_after_cold,
+        "warm flush must not re-fetch cached peer mailboxKeys record"
+    );
+    assert_eq!(
+        ackedSeq(cid),
+        2,
+        "post-flush acknowledgeEntries must advance acked_seq to seq=2"
+    );
+
+    // MLS epoch change: Bob self-updates his leaf with 0xFF02 floor = 5; Alice merges commit and
+    // advances convo.epoch. Next flush must recompute the cached floor, evict stale directory
+    // cache, re-fetch fresh, and reject Bob's rolled-back epoch (seq 0 < floor 5).
+    let leaf_params = floors::leaf_node_parameters_for_partridge(Some(&bob_floor_v5)).unwrap();
+    let (commit_out, _, _) = bob_group
+        .self_update(&bob_provider, &bob_signer, leaf_params)
+        .unwrap()
+        .into_contents();
+    bob_group.merge_pending_commit(&bob_provider).unwrap();
+    let commit_in = MlsMessageIn::from(commit_out)
+        .try_into_protocol_message()
+        .unwrap();
+    {
+        let db = WasmAccountDb::new(client.test_backend());
+        let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(db.backend())).unwrap();
+        let mut alice_group =
+            MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id_bytes))
+                .unwrap()
+                .unwrap();
+        let processed = alice_group.process_message(&provider, commit_in).unwrap();
+        let openmls::prelude::ProcessedMessageContent::StagedCommitMessage(staged) =
+            processed.into_content()
+        else {
+            panic!("expected staged commit");
+        };
+        alice_group.merge_staged_commit(&provider, *staged).unwrap();
+        let next_epoch = alice_group.epoch().as_u64() as i64;
+        let queued3 = build_queued_own_send(
+            &alice,
+            &bob,
+            &alice_signer,
+            cid,
+            mid3,
+            3,
+            TEXT,
+            TEXT.to_string(),
+        );
+        db.write_tx(|tx| {
+            let mut convo = tx.get_conversation(cid)?.unwrap();
+            convo.epoch = next_epoch;
+            convo.last_seq = 3;
+            tx.upsert_conversation(&convo)?;
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: mid3.into(),
+                conversation_id: cid.into(),
+                group_id_hex: queued3.group_id_hex.clone(),
+                seq: 3,
+                payload_bytes: serde_json::to_vec(&queued3).unwrap(),
+                created_at_ms: queued3.created_at_ms,
+            })
+        })
+        .unwrap();
+    }
+
+    let err = client.flush_labyrinth_queue().await.unwrap_err();
+    assert!(
+        err.as_string()
+            .unwrap()
+            .to_lowercase()
+            .contains("rolled back"),
+        "MLS epoch change must invalidate cached floor and reject rolled-back epoch: {err:?}"
+    );
+    assert_eq!(
+        client.peer_floor_group_load_count(),
+        2,
+        "MLS epoch change must trigger exactly one MlsGroup::load recomputation"
+    );
+    assert!(
+        callCount("blue.catbird.partridge.getEpochHead") > head_calls_after_cold,
+        "floor mismatch on cached peer must evict and re-verify directory fresh before rejecting"
+    );
+    assert_eq!(
+        ackedSeq(cid),
+        2,
+        "I14: unflushed seq=3 must remain clamped out of acknowledgeEntries"
+    );
+    drop(client);
+    assert_eq!(queued_rows(&alice), 1);
 }

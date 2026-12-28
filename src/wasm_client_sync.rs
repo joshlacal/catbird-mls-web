@@ -2599,7 +2599,7 @@ impl WasmMlsClient {
             }
         }
         if pairs.is_empty() {
-            self.pds_device_key_cache.borrow_mut().remove(did);
+            self.invalidate_peer_caches_for(did);
         } else {
             let mut cache = self.pds_device_key_cache.borrow_mut();
             if cache.len() >= 256 && !cache.contains_key(did) {
@@ -2650,13 +2650,13 @@ impl WasmMlsClient {
         {
             Ok((Some(found), _)) => Ok(found),
             Ok((None, _)) => {
-                self.pds_device_key_cache.borrow_mut().remove(did);
+                self.invalidate_peer_caches_for(did);
                 Err(MLSError::insufficient_permissions(format!(
                     "I4: zero valid blue.catbird.chat.device records on PDS for `{did}`"
                 )))
             }
             Err(err) => {
-                self.pds_device_key_cache.borrow_mut().remove(did);
+                self.invalidate_peer_caches_for(did);
                 Err(err)
             }
         }
@@ -3528,7 +3528,7 @@ impl WasmMlsClient {
             return Ok(0);
         };
         // Explicit sync re-verifies PDS device keys fresh (`acf_314eb14b`).
-        self.pds_device_key_cache.borrow_mut().clear();
+        self.clear_peer_caches();
         if let Err(error) = self.retry_pending_wasm_archive_on_sync().await {
             tracing::warn!(
                 %error,
@@ -3766,7 +3766,7 @@ impl WasmMlsClient {
             }
             return Ok(());
         }
-        if let Err(error) = self.flush_labyrinth_queue_impl().await {
+        if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
@@ -3846,12 +3846,6 @@ impl WasmMlsClient {
             .read_room_entries_locked(&session_token, &canonical_dev_id, &signer, &convo)
             .await?;
         drop(guard);
-        let mut failures = Vec::new();
-        self.finish_sync_archive(Some(cid), &canonical_dev_id, &mut failures)
-            .await?;
-        if !failures.is_empty() {
-            return Err(MLSError::SyncIncomplete { applied, failures });
-        }
         Ok(applied)
     }
 
@@ -9680,9 +9674,9 @@ impl WasmMlsClient {
                     .or_else(|| entry.get("actorDid"))
                     .and_then(Value::as_str)
                 {
-                    self.pds_device_key_cache.borrow_mut().remove(del_did);
+                    self.invalidate_peer_caches_for(del_did);
                 } else {
-                    self.pds_device_key_cache.borrow_mut().clear();
+                    self.clear_peer_caches();
                 }
                 if let Some(reason) = self
                     .process_account_deletion_impl(
@@ -10491,7 +10485,7 @@ impl WasmMlsClient {
                 break;
             }
             if kind == SignedMutationKind::ResetActivation {
-                self.pds_device_key_cache.borrow_mut().clear();
+                self.clear_peer_caches();
                 self.apply_reset_activation(cid, &verified, entry_seq, canonical_dev_id)?;
                 pass.was_retired = true;
                 pass.max_seq = pass.max_seq.max(entry_seq);

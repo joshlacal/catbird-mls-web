@@ -3,7 +3,7 @@
 //! `WasmMlsClient`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine as _,
 };
+use futures_util::stream::{self, StreamExt as _};
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider as _};
@@ -68,12 +69,18 @@ use labyrinth::store::{MailboxDirectory, ThreadStore as _, TimeRange};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_archive_space::{VerifiedArchiveInventory, WASM_UNAUTHENTICATED_DENIAL};
-use crate::wasm_client::{now_ms, WasmMlsClient};
+use crate::wasm_client::{
+    now_ms, CachedGroupPartridgeFloors, CachedVerifiedPeerDirectory, WasmMlsClient,
+};
 
 const APPLY_WRITES: &str = "/xrpc/com.atproto.space.applyWrites";
 const MAILBOX_KEYS_RELAY: &str = "blue.catbird.partridge.getMailboxKeysRecord";
 const PENDING_ARCHIVE_ACTIVATION_REFRESH: &str = "labyrinth_pending_device_activation_refresh";
 const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
+const MAX_CONCURRENT_PEER_RESOLUTIONS: usize = 6;
+const MAX_CONCURRENT_POST_FLUSH_ACKS: usize = 6;
+const MAX_PEER_FLOOR_CACHE_ENTRIES: usize = 512;
+const MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES: usize = 256;
 /// Removals that were started but whose backup key change is not known to be done, as device ID
 /// to hex chat public key.
 const UNFINISHED_DEVICE_REMOVALS: &str = "web.unfinished_device_removals";
@@ -831,6 +838,7 @@ impl LocalConversationAuthority for WasmLocalConversationAuthority {
                 .await
                 .map_err(OrchestratorError::Mls)?;
             if tombstoned {
+                self.client.invalidate_peer_caches_for(did);
                 self.tombstoned_pds_dids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1203,9 +1211,96 @@ impl WasmMlsClient {
             .transpose()
     }
 
+    fn cached_group_partridge_floors(
+        &self,
+        group_id: &[u8],
+        epoch: i64,
+    ) -> Result<CachedGroupPartridgeFloors, MLSError> {
+        let cache_key = (group_id.to_vec(), epoch);
+        if let Some(cached) = self.peer_floor_cache.borrow().get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        let db = self.require_db_mls()?;
+        let provider = db.openmls_provider()?;
+        self.peer_floor_group_loads
+            .set(self.peer_floor_group_loads.get().saturating_add(1));
+        let Some(group) = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id))
+            .map_err(|e| MLSError::Internal(format!("load Partridge floor group: {e:?}")))?
+        else {
+            return Ok(CachedGroupPartridgeFloors::default());
+        };
+        let actual_epoch = group.epoch().as_u64() as i64;
+        if !group.is_active() {
+            let empty = CachedGroupPartridgeFloors::default();
+            if actual_epoch == epoch {
+                let mut cache = self.peer_floor_cache.borrow_mut();
+                if cache.len() >= MAX_PEER_FLOOR_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(cache_key, empty.clone());
+            }
+            return Ok(empty);
+        }
+        let mut entries_by_root: HashMap<String, Vec<floors::PartridgeEpochFloorExt>> =
+            HashMap::new();
+        let mut errors_by_root: HashMap<String, String> = HashMap::new();
+        for member in group.members() {
+            let Ok(cred_str) = std::str::from_utf8(member.credential.serialized_content()) else {
+                continue;
+            };
+            let root_did = cred_str.split('#').next().unwrap_or(cred_str);
+            if errors_by_root.contains_key(root_did) {
+                continue;
+            }
+            let Some(leaf) = group.public_group().leaf(member.index) else {
+                continue;
+            };
+            match floors::extract_leaf_partridge_epoch_floor(leaf) {
+                Ok(Some(ext)) => {
+                    entries_by_root
+                        .entry(root_did.to_owned())
+                        .or_default()
+                        .push(ext);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    errors_by_root.insert(root_did.to_owned(), err.to_string());
+                }
+            }
+        }
+        let mut by_root_did = HashMap::new();
+        for (root_did, exts) in entries_by_root {
+            if let Some(err) = errors_by_root.remove(&root_did) {
+                by_root_did.insert(root_did, Err(err));
+                continue;
+            }
+            match floors::merge_peer_partridge_epoch_floors(&root_did, exts) {
+                Ok(Some(merged)) => {
+                    by_root_did.insert(root_did, Ok(merged));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    by_root_did.insert(root_did, Err(err.to_string()));
+                }
+            }
+        }
+        for (root_did, err) in errors_by_root {
+            by_root_did.insert(root_did, Err(err));
+        }
+        let floors_entry = CachedGroupPartridgeFloors { by_root_did };
+        if actual_epoch == epoch {
+            let mut cache = self.peer_floor_cache.borrow_mut();
+            if cache.len() >= MAX_PEER_FLOOR_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(cache_key, floors_entry.clone());
+        }
+        Ok(floors_entry)
+    }
+
     /// Used by both enrolled sessions and the transport-only archive queue.
     /// Look up local state at wrapping time, even for cached directory answers.
-    fn check_mailbox_floor(
+    pub(crate) fn check_mailbox_floor(
         &self,
         did: &str,
         fetched: &EpochPublic,
@@ -1237,7 +1332,7 @@ impl WasmMlsClient {
                     })
                 })
                 .transpose()?;
-            let provider = db.openmls_provider()?;
+            let target_root = did.split('#').next().unwrap_or(did);
             let mut entries = Vec::new();
             for cid in tx.all_conversation_ids()? {
                 if tx
@@ -1252,17 +1347,13 @@ impl WasmMlsClient {
                 let Some(convo) = tx.get_conversation(&cid)? else {
                     continue;
                 };
-                let Some(group) =
-                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                        .map_err(|e| {
-                            MLSError::Internal(format!("load Partridge floor group: {e:?}"))
-                        })?
-                        .filter(MlsGroup::is_active)
-                else {
-                    continue;
-                };
-                if let Some(floor) = floors::extract_peer_mls_tree_epoch_floor(&group, did)? {
-                    entries.push(floor);
+                let group_floors =
+                    self.cached_group_partridge_floors(&convo.group_id, convo.epoch)?;
+                if let Some(floor_res) = group_floors.by_root_did.get(target_root) {
+                    match floor_res {
+                        Ok(floor) => entries.push(*floor),
+                        Err(err) => return Err(MLSError::InvalidState(err.clone())),
+                    }
                 }
             }
             Ok((
@@ -2702,7 +2793,7 @@ impl WasmMlsClient {
         &self,
         conversation_id: &str,
     ) -> Result<u32, MLSError> {
-        let _ = self.flush_labyrinth_queue_impl().await;
+        let _ = self.flush_labyrinth_queue_impl(Some(conversation_id)).await;
         self.pin_wasm_conversation(conversation_id)?;
         let deps = self.wasm_archive_deps()?;
         let Some(mut session) = deps.open().await.map_err(wasm_archive_error)? else {
@@ -4364,7 +4455,7 @@ impl WasmMlsClient {
 
     pub(crate) async fn retire_current_device_pre_wipe(&self) -> Result<(), MLSError> {
         let _ = self.require_db_mls()?;
-        let _ = self.flush_labyrinth_queue_impl().await;
+        let _ = self.flush_labyrinth_queue_impl(None).await;
         if let Some((session_token, own_device_id)) = self.live_session() {
             if let Ok((signer, _)) = self.load_enrolled_signer_and_auth_gen() {
                 let other_active = self
@@ -4746,8 +4837,11 @@ impl WasmMlsClient {
             .map_err(wasm_archive_error)
     }
 
-    pub(crate) async fn flush_labyrinth_queue_impl(&self) -> Result<u32, MLSError> {
-        let _guard = self.archive_flush.lock().await;
+    pub(crate) async fn flush_labyrinth_queue_impl(
+        &self,
+        conversation_id: Option<&str>,
+    ) -> Result<u32, MLSError> {
+        let guard = self.archive_flush.lock().await;
         let Some((session_token, device_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -4759,14 +4853,23 @@ impl WasmMlsClient {
                 }
             }
         }
-        // Finish an interrupted removal before writing more, but never hold the archive up for it.
-        let mut first_error = self.run_archive_upkeep().await.err();
-        if let Some(error) = &first_error {
-            tracing::warn!(%error, "could not finish an interrupted device removal");
-        }
+        // Finish an interrupted removal before writing more on unscoped flushes,
+        // without opening the full archive session on scoped capacity-overflow flushes.
+        let mut first_error = if conversation_id.is_none() {
+            let err = self.run_archive_upkeep().await.err();
+            if let Some(error) = &err {
+                tracing::warn!(%error, "could not finish an interrupted device removal");
+            }
+            err
+        } else {
+            None
+        };
         // Page `labyrinth_queue` per conversation (`LIMIT 100` in `seq ASC` order) instead of
         // loading `usize::MAX` rows into WASM memory at once (`acf_a07ca74f`, `acf_bb2c3500`).
-        let queued_convos = db.backend().list_labyrinth_queue_conversations()?;
+        let queued_convos = match conversation_id {
+            Some(cid) => vec![cid.to_owned()],
+            None => db.backend().list_labyrinth_queue_conversations()?,
+        };
         if queued_convos.is_empty() {
             return first_error.map_or(Ok(0), Err);
         }
@@ -4792,7 +4895,7 @@ impl WasmMlsClient {
                     gateway.clone(),
                     signer.clone(),
                     self.account_did.clone(),
-                    device_id,
+                    device_id.clone(),
                 )),
                 None,
             )),
@@ -4801,6 +4904,7 @@ impl WasmMlsClient {
         let page_limit = crate::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT;
         let mut groups: BTreeMap<_, Vec<(String, QueuedLabyrinthArchivePayload)>> = BTreeMap::new();
         let mut selected: Vec<(String, QueuedLabyrinthArchivePayload)> = Vec::new();
+        let mut flushed_convos: BTreeSet<String> = BTreeSet::new();
         for cid in queued_convos {
             if selected.len() >= page_limit {
                 break;
@@ -4839,49 +4943,56 @@ impl WasmMlsClient {
                 let needs_policy_write = decoded.iter().any(|(_, payload)| {
                     wasm_archive_policy::frame_tightens_policy(&payload.labyrinth_frame_json)
                 });
-                let page_selected: Vec<(String, QueuedLabyrinthArchivePayload)> =
-                    if !needs_policy_write {
-                        let backend = db.backend();
-                        let mut candidates =
+                let (page_selected, pruned_any): (
+                    Vec<(String, QueuedLabyrinthArchivePayload)>,
+                    bool,
+                ) = if !needs_policy_write {
+                    let backend = db.backend();
+                    let mut candidates = Vec::with_capacity(decoded.len().min(remaining_budget));
+                    let mut to_dequeue = Vec::new();
+                    for (item_id, payload) in decoded {
+                        if wasm_archive_policy::should_enqueue(backend, &payload)? {
+                            if candidates.len() < remaining_budget {
+                                candidates.push((item_id, payload));
+                            }
+                        } else {
+                            to_dequeue.push(item_id);
+                        }
+                    }
+                    let pruned_any = !to_dequeue.is_empty();
+                    if pruned_any {
+                        db.write_tx(|tx| {
+                            for item_id in &to_dequeue {
+                                tx.dequeue_labyrinth_item(item_id)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    (candidates, pruned_any)
+                } else {
+                    db.write_tx(|tx| {
+                        for (_, payload) in &decoded {
+                            wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
+                        }
+                        let mut allowed_items =
                             Vec::with_capacity(decoded.len().min(remaining_budget));
-                        let mut to_dequeue = Vec::new();
+                        let mut pruned_any = false;
                         for (item_id, payload) in decoded {
-                            if wasm_archive_policy::should_enqueue(backend, &payload)? {
-                                if candidates.len() < remaining_budget {
-                                    candidates.push((item_id, payload));
+                            if wasm_archive_policy::should_enqueue(tx, &payload)? {
+                                if allowed_items.len() < remaining_budget {
+                                    allowed_items.push((item_id, payload));
                                 }
                             } else {
-                                to_dequeue.push(item_id);
+                                tx.dequeue_labyrinth_item(&item_id)?;
+                                pruned_any = true;
                             }
                         }
-                        if !to_dequeue.is_empty() {
-                            db.write_tx(|tx| {
-                                for item_id in &to_dequeue {
-                                    tx.dequeue_labyrinth_item(item_id)?;
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        candidates
-                    } else {
-                        db.write_tx(|tx| {
-                            for (_, payload) in &decoded {
-                                wasm_archive_policy::observe_frame_tighten_only(tx, payload)?;
-                            }
-                            let mut allowed_items =
-                                Vec::with_capacity(decoded.len().min(remaining_budget));
-                            for (item_id, payload) in decoded {
-                                if wasm_archive_policy::should_enqueue(tx, &payload)? {
-                                    if allowed_items.len() < remaining_budget {
-                                        allowed_items.push((item_id, payload));
-                                    }
-                                } else {
-                                    tx.dequeue_labyrinth_item(&item_id)?;
-                                }
-                            }
-                            Ok(allowed_items)
-                        })?
-                    };
+                        Ok((allowed_items, pruned_any))
+                    })?
+                };
+                if pruned_any {
+                    flushed_convos.insert(cid.clone());
+                }
                 let all_pruned_full_page = page_selected.is_empty() && page_row_count == page_limit;
                 selected.extend(page_selected);
                 if !all_pruned_full_page || selected.len() >= page_limit {
@@ -4889,51 +5000,146 @@ impl WasmMlsClient {
                 }
             }
         }
-        if selected.is_empty() {
-            return first_error.map_or(Ok(0), Err);
-        }
-        for (item_id, payload) in selected {
-            let space = payload.space_uri.clone().unwrap_or_else(|| {
-                SpaceRef::conversation(
-                    &payload.sequencer_did,
-                    &format!("{}-0", payload.conversation_id),
-                )
-                .to_string()
-            });
-            let key = (
-                payload.conversation_id.clone(),
-                space,
-                payload.group_id_hex.clone(),
-                payload.epoch,
-                payload.expected_member_dids.clone(),
-            );
-            groups.entry(key).or_default().push((item_id, payload));
-        }
-        let mut flushed = 0;
-        let mut verified_peer_cache: BTreeMap<
-            String,
-            (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
-        > = BTreeMap::new();
-        for ((_, space, ..), items) in groups {
-            match self
-                .archive_group(
-                    &session_token,
-                    &gateway,
-                    &directory,
-                    &signer,
-                    &space,
-                    &items,
-                    &mut verified_peer_cache,
-                )
-                .await
-            {
-                Ok(count) => flushed += count,
-                Err(error) => {
-                    first_error.get_or_insert(error);
+        let mut flushed = 0u32;
+        if !selected.is_empty() {
+            for (item_id, payload) in selected {
+                let space = payload.space_uri.clone().unwrap_or_else(|| {
+                    SpaceRef::conversation(
+                        &payload.sequencer_did,
+                        &format!("{}-0", payload.conversation_id),
+                    )
+                    .to_string()
+                });
+                let key = (
+                    payload.conversation_id.clone(),
+                    space,
+                    payload.group_id_hex.clone(),
+                    payload.epoch,
+                    payload.expected_member_dids.clone(),
+                );
+                groups.entry(key).or_default().push((item_id, payload));
+            }
+            for ((cid, space, ..), items) in groups {
+                match self
+                    .archive_group(
+                        &session_token,
+                        &gateway,
+                        &directory,
+                        &signer,
+                        &space,
+                        &items,
+                    )
+                    .await
+                {
+                    Ok((count, dequeued_any)) => {
+                        flushed += count;
+                        if count > 0 || dequeued_any {
+                            flushed_convos.insert(cid);
+                        }
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
         }
+        // Release `archive_flush` before acquiring per-room sync locks and sending deferred ACKs.
+        drop(guard);
+        if !flushed_convos.is_empty() {
+            let device = &device_id;
+            stream::iter(flushed_convos)
+                .map(|cid| async move {
+                    let _room_guard = self.room_sync.acquire(&cid).await;
+                    let Ok(Some(room)) = self
+                        .require_db_mls()
+                        .and_then(|d| d.backend().get_conversation(&cid))
+                    else {
+                        return;
+                    };
+                    if self.is_conversation_closed(&cid).unwrap_or(true) {
+                        return;
+                    }
+                    let is_active_leaf = self
+                        .cached_epoch_roster(&room.group_id, room.epoch)
+                        .map(|roster| {
+                            roster
+                                .leaves
+                                .iter()
+                                .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        })
+                        .unwrap_or(false);
+                    if !is_active_leaf {
+                        return;
+                    }
+                    if let Err(error) = self
+                        .acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                        .await
+                    {
+                        tracing::warn!(
+                            conversation_id = %cid,
+                            %error,
+                            "post-flush acknowledgeEntries deferred"
+                        );
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_POST_FLUSH_ACKS)
+                .collect::<Vec<()>>()
+                .await;
+        }
         first_error.map_or(Ok(flushed), Err)
+    }
+
+    async fn resolve_verified_peer_directory_entry(
+        &self,
+        session_token: &str,
+        directory: &CompositeDirectory,
+        did: &str,
+    ) -> Result<Option<(EpochPublic, Vec<(String, Vec<u8>)>)>, MLSError> {
+        let lab =
+            |error: labyrinth::Error| MLSError::Cryptography(format!("Labyrinth archive: {error}"));
+        let epoch_opt = directory.latest(did).await.map_err(lab)?;
+        let Some(epoch) = epoch_opt else {
+            return Ok(None);
+        };
+        let devices = self
+            .verify_peer_device_keys_via_pds(session_token, did)
+            .await?;
+        if !devices
+            .iter()
+            .any(|(_, key)| *key == epoch.attestation.transport_public_key)
+            && !(did == self.account_did && self.is_own_epoch_awaiting_removal(&epoch)?)
+        {
+            return Err(MLSError::Cryptography(format!(
+                "[CB-18] epoch of {did} is not attested by one of its chat devices"
+            )));
+        }
+        Ok(Some((epoch, devices)))
+    }
+
+    fn cache_verified_peer_directory_entry(
+        &self,
+        did: &str,
+        epoch: &EpochPublic,
+        devices: &[(String, Vec<u8>)],
+        ts_ms: i64,
+    ) {
+        let mut cache = self.verified_peer_directory_cache.borrow_mut();
+        if cache.len() >= MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES && !cache.contains_key(did) {
+            cache.retain(|_, entry| {
+                crate::security_policy::is_pds_device_key_cache_fresh(ts_ms, entry.verified_at_ms)
+            });
+            if cache.len() >= MAX_VERIFIED_PEER_DIRECTORY_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            did.to_owned(),
+            CachedVerifiedPeerDirectory {
+                epoch: epoch.clone(),
+                devices: devices.to_vec(),
+                verified_at_ms: ts_ms,
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4945,8 +5151,7 @@ impl WasmMlsClient {
         signer: &Arc<WebArchiveSigner>,
         space: &str,
         items: &[(String, QueuedLabyrinthArchivePayload)],
-        verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
-    ) -> Result<u32, MLSError> {
+    ) -> Result<(u32, bool), MLSError> {
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
         if !first.expected_member_dids.contains(&first.sender_did) {
@@ -4958,43 +5163,85 @@ impl WasmMlsClient {
         let lab =
             |error: labyrinth::Error| MLSError::Cryptography(format!("Labyrinth archive: {error}"));
 
-        let mut recipients: Vec<(String, EpochPublic)> = Vec::new();
-        for did in &first.expected_member_dids {
-            let deletion = chat_wire::account_deletion_key(cid, did);
-            if db.backend().get_labyrinth_state(&deletion)?.is_some() {
-                continue;
+        let now = now_ms();
+        let mut active_member_dids: Vec<&str> =
+            Vec::with_capacity(first.expected_member_dids.len());
+        let mut cached_by_did: HashMap<String, CachedVerifiedPeerDirectory> = HashMap::new();
+        let mut uncached_dids: Vec<String> = Vec::new();
+        let mut uncached_seen: BTreeSet<String> = BTreeSet::new();
+        {
+            let cache = self.verified_peer_directory_cache.borrow();
+            for did in &first.expected_member_dids {
+                let deletion = chat_wire::account_deletion_key(cid, did);
+                if db.backend().get_labyrinth_state(&deletion)?.is_some() {
+                    continue;
+                }
+                active_member_dids.push(did.as_str());
+                if let Some(cached) = cache.get(did).filter(|entry| {
+                    crate::security_policy::is_pds_device_key_cache_fresh(now, entry.verified_at_ms)
+                }) {
+                    cached_by_did.insert(did.clone(), cached.clone());
+                } else if uncached_seen.insert(did.clone()) {
+                    uncached_dids.push(did.clone());
+                }
             }
-            let (epoch_opt, devices) = if let Some(cached) = verified_peer_cache.get(did) {
-                cached.clone()
+        }
+
+        let resolved_uncached: Vec<(
+            String,
+            Result<Option<(EpochPublic, Vec<(String, Vec<u8>)>)>, MLSError>,
+        )> = stream::iter(uncached_dids)
+            .map(|did| async move {
+                let res = self
+                    .resolve_verified_peer_directory_entry(session_token, directory, &did)
+                    .await;
+                (did, res)
+            })
+            .buffer_unordered(MAX_CONCURRENT_PEER_RESOLUTIONS)
+            .collect()
+            .await;
+
+        let mut fresh_by_did: HashMap<String, Option<EpochPublic>> = HashMap::new();
+        let verified_ts = now_ms();
+        for (did, res) in resolved_uncached {
+            match res? {
+                Some((epoch, devices)) => {
+                    self.cache_verified_peer_directory_entry(&did, &epoch, &devices, verified_ts);
+                    fresh_by_did.insert(did, Some(epoch));
+                }
+                None => {
+                    fresh_by_did.insert(did, None);
+                }
+            }
+        }
+
+        let mut recipients: Vec<(String, EpochPublic)> = Vec::new();
+        let mut recipient_from_cache: Vec<bool> = Vec::new();
+        for did in active_member_dids {
+            if let Some(cached) = cached_by_did.get(did) {
+                if !cached
+                    .devices
+                    .iter()
+                    .any(|(_, key)| *key == cached.epoch.attestation.transport_public_key)
+                    && !(did == self.account_did
+                        && self.is_own_epoch_awaiting_removal(&cached.epoch)?)
+                {
+                    return Err(MLSError::Cryptography(format!(
+                        "[CB-18] epoch of {did} is not attested by one of its chat devices"
+                    )));
+                }
+                recipients.push((did.to_owned(), cached.epoch.clone()));
+                recipient_from_cache.push(true);
+            } else if let Some(Some(epoch)) = fresh_by_did.get(did) {
+                recipients.push((did.to_owned(), epoch.clone()));
+                recipient_from_cache.push(false);
             } else {
-                let epoch_opt = directory.latest(did).await.map_err(lab)?;
-                let devices = if epoch_opt.is_some() {
-                    self.verify_peer_device_keys_via_pds(session_token, did)
-                        .await?
-                } else {
-                    Vec::new()
-                };
-                verified_peer_cache.insert(did.clone(), (epoch_opt.clone(), devices.clone()));
-                (epoch_opt, devices)
-            };
-            let Some(epoch) = epoch_opt else {
                 tracing::warn!(
                     conversation_id = cid,
                     did = %did,
                     "labyrinth: member never enrolled; excluded from the archive MEK"
                 );
-                continue;
-            };
-            if !devices
-                .iter()
-                .any(|(_, key)| *key == epoch.attestation.transport_public_key)
-                && !(*did == self.account_did && self.is_own_epoch_awaiting_removal(&epoch)?)
-            {
-                return Err(MLSError::Cryptography(format!(
-                    "[CB-18] epoch of {did} is not attested by one of its chat devices"
-                )));
             }
-            recipients.push((did.clone(), epoch));
         }
         if recipients.is_empty() {
             return Err(MLSError::Cryptography(
@@ -5002,8 +5249,32 @@ impl WasmMlsClient {
             ));
         }
 
-        for (did, epoch) in &recipients {
-            self.check_mailbox_floor(did, epoch, None).map_err(lab)?;
+        for idx in 0..recipients.len() {
+            let (did, epoch) = &recipients[idx];
+            if let Err(floor_err) = self.check_mailbox_floor(did, epoch, None) {
+                if !recipient_from_cache[idx] {
+                    return Err(lab(floor_err));
+                }
+                // A cached directory entry may predate an MLS Commit that raised this peer's
+                // floor; evict and re-verify fresh before rejecting as a rollback.
+                let did_owned = did.clone();
+                self.invalidate_peer_caches_for(&did_owned);
+                let Some((fresh_epoch, fresh_devices)) = self
+                    .resolve_verified_peer_directory_entry(session_token, directory, &did_owned)
+                    .await?
+                else {
+                    return Err(lab(floor_err));
+                };
+                self.check_mailbox_floor(&did_owned, &fresh_epoch, None)
+                    .map_err(lab)?;
+                self.cache_verified_peer_directory_entry(
+                    &did_owned,
+                    &fresh_epoch,
+                    &fresh_devices,
+                    now_ms(),
+                );
+                recipients[idx].1 = fresh_epoch;
+            }
         }
         let heads: Vec<[u8; 32]> = recipients.iter().map(|(_, epoch)| epoch.head).collect();
         let mek_key = format!("web.transport_mek:{cid}");
@@ -5097,7 +5368,8 @@ impl WasmMlsClient {
                 .ok_or_else(|| MLSError::Internal("applyWrites missing write item".into()))?;
             prepared_writes.push((item_id.as_str(), payload, body, write_item));
         }
-        if !covered_item_ids.is_empty() {
+        let dequeued_covered = !covered_item_ids.is_empty();
+        if dequeued_covered {
             db.write_tx(|tx| {
                 for item_id in &covered_item_ids {
                     tx.dequeue_labyrinth_item(item_id)?;
@@ -5188,7 +5460,7 @@ impl WasmMlsClient {
                 return Err(err);
             }
         }
-        Ok(flushed)
+        Ok((flushed, dequeued_covered))
     }
 
     async fn verify_existing_space_batch_record(
@@ -5312,11 +5584,14 @@ impl WasmMlsClient {
             archive_flush: Rc::clone(&self.archive_flush),
             recovery_changes: Rc::clone(&self.recovery_changes),
             epoch_roster_cache: RefCell::new(std::collections::HashMap::new()),
+            peer_floor_cache: Rc::clone(&self.peer_floor_cache),
+            peer_floor_group_loads: Rc::clone(&self.peer_floor_group_loads),
             last_read_states: RefCell::new(std::collections::HashMap::new()),
             warm_send_auth: Rc::clone(&self.warm_send_auth),
             warming_send_auth: Rc::clone(&self.warming_send_auth),
             space_credential_cache: Rc::clone(&self.space_credential_cache),
             pds_device_key_cache: Rc::clone(&self.pds_device_key_cache),
+            verified_peer_directory_cache: Rc::clone(&self.verified_peer_directory_cache),
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
         }

@@ -1371,7 +1371,10 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     );
     assert_eq!(getPerfCountsJson(), "{}");
 
-    // 4b. `bob.send_message` (WP-3) must ALSO clamp piggybacked `acknowledge` strictly below unflushed seq=7!
+    // 4b. `bob.send_message` (WP-3 + WP-4) must complete in 1 WAN RTT without awaiting Spaces
+    // archive uploads AND must clamp piggybacked `acknowledge` strictly below unflushed seq=7!
+    assert!(bob.warm_send_service_auth().await.unwrap());
+    resetPerfCounts();
     bob.send_message(
         cid.clone(),
         uuid::Uuid::new_v4().to_string(),
@@ -1379,10 +1382,41 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
     )
     .await
     .unwrap();
+    let send_with_backup_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        send_with_backup_counts["blue.catbird.chat.sendMessage"].as_u64(),
+        Some(1),
+        "sendMessage with warm auth and Labyrinth backup enabled must execute in 1 WAN RTT: {send_with_backup_counts}"
+    );
+    assert_eq!(
+        send_with_backup_counts
+            .get("com.atproto.space.applyWrites")
+            .and_then(Value::as_u64),
+        None,
+        "sendMessage must not await Spaces archive uploads when queue is within capacity: {send_with_backup_counts}"
+    );
     assert_eq!(
         getAckedSeq(&cid, BOB_DEVICE),
         6,
         "I14: WP-3 piggybacked sendMessage.acknowledge must never advance acked_seq past unflushed seq=7"
+    );
+
+    // 4c. `bob.sync_conversation` must return immediately without awaiting archive flushes,
+    // while keeping unflushed seq=7 clamped out of `acknowledgeEntries`.
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 0);
+    let sync_with_backup_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        sync_with_backup_counts
+            .get("com.atproto.space.applyWrites")
+            .and_then(Value::as_u64),
+        None,
+        "syncConversation must not await Spaces archive uploads: {sync_with_backup_counts}"
+    );
+    assert_eq!(
+        getAckedSeq(&cid, BOB_DEVICE),
+        6,
+        "I14: syncConversation must keep unflushed seq=7 clamped out of acknowledgeEntries"
     );
 
     // A legacy service accepts the signed send but ignores its optional acknowledgement.

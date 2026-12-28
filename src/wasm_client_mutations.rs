@@ -1934,16 +1934,31 @@ impl WasmMlsClient {
         let msg_uuid = uuid_v4(message_id, "messageId")?;
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         if self.is_auto_labyrinth_flush_enabled()? {
+            let needed_bytes = frame_json.len().saturating_add(512);
             if let Ok((q_items, q_bytes)) = self.require_db_mls()?.backend().labyrinth_queue_usage()
             {
                 if crate::security_policy::check_outbound_archive_queue_capacity(
                     q_items,
                     q_bytes,
-                    frame_json.len().saturating_add(512),
+                    needed_bytes,
                 )
                 .is_err()
                 {
-                    let _ = self.flush_labyrinth_queue_impl().await;
+                    let convo_cid = convo_uuid.hyphenated().to_string();
+                    let _ = self.flush_labyrinth_queue_impl(Some(&convo_cid)).await;
+                    if let Ok((q_items, q_bytes)) =
+                        self.require_db_mls()?.backend().labyrinth_queue_usage()
+                    {
+                        if crate::security_policy::check_outbound_archive_queue_capacity(
+                            q_items,
+                            q_bytes,
+                            needed_bytes,
+                        )
+                        .is_err()
+                        {
+                            let _ = self.flush_labyrinth_queue_impl(None).await;
+                        }
+                    }
                 }
             }
         }
@@ -2065,9 +2080,6 @@ impl WasmMlsClient {
                 .await;
         }
 
-        if self.is_auto_labyrinth_flush_enabled()? {
-            let _ = self.flush_labyrinth_queue_impl().await;
-        }
         Ok(final_row)
     }
 
@@ -3292,17 +3304,19 @@ impl WasmMlsClient {
         let generation = pending.next["generation"].as_i64().unwrap_or_default();
         let epoch = pending.next["epoch"].as_i64().unwrap_or_default();
         let ts = now_ms();
-        db.write_tx(|tx| {
+        let (applied, applied_group_id) = db.write_tx(|tx| {
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))?;
             let convo = tx.get_conversation(cid)?;
             if convo
                 .as_ref()
                 .is_some_and(|c| seq > c.last_seq.saturating_add(1))
             {
-                return Ok(false);
+                return Ok((false, None));
             }
             pending.kv_batch.apply(tx)?;
+            let mut applied_group_id = None;
             if let Some(mut c) = convo {
+                applied_group_id = Some(c.group_id.clone());
                 let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
                 let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
                     .map_err(|e| {
@@ -3346,8 +3360,12 @@ impl WasmMlsClient {
             }
             remove_commit_transition(tx, cid, transition_id)?;
             prune_commit_transitions(tx, cid, generation, epoch, false)?;
-            Ok(true)
-        })
+            Ok((true, applied_group_id))
+        })?;
+        if let Some(gid) = applied_group_id {
+            self.evict_epoch_roster_cache(&gid);
+        }
+        Ok(applied)
     }
 
     /// Close `conversation_id` on `mls-ds` (`O7`, `I14`): a `conversationCloseBody` retiring the

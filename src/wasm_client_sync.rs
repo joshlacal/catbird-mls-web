@@ -70,6 +70,30 @@ const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
 pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
 
+struct ReleaseInFlightGuard<'a> {
+    pool: &'a std::cell::RefCell<crate::wasm_client::ServiceAuthTokenPool>,
+    nsid: String,
+    generation: u64,
+    remaining: usize,
+}
+
+impl ReleaseInFlightGuard<'_> {
+    fn release_now(&mut self) {
+        if self.remaining > 0 {
+            let count = std::mem::take(&mut self.remaining);
+            self.pool
+                .borrow_mut()
+                .release_in_flight(&self.nsid, self.generation, count);
+        }
+    }
+}
+
+impl Drop for ReleaseInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
     let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
         .as_array()
@@ -1474,11 +1498,10 @@ impl WasmMlsClient {
         Ok((tok, true))
     }
 
-    /// Pre-warm a 1-slot single-use (`<40s` max age, never reused) `sendMessage` service-auth
-    /// token (`WP-4`, `ENFORCE_JTI=true` safe).
+    /// Pre-warm a single-use (`<40s` max age, never reused) `sendMessage` service-auth
+    /// token in the shared per-NSID pool (`WP-4`, `ENFORCE_JTI=true` safe).
     pub(crate) async fn warm_send_service_auth_impl(&self) -> Result<bool, MLSError> {
         const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
 
         let Some((session_token, _)) = self.live_session() else {
             return Ok(false);
@@ -1487,27 +1510,35 @@ impl WasmMlsClient {
             return Ok(false);
         }
         let scope_key = self.send_auth_scope_key(&session_token);
-        if let Some(existing) = self.warm_send_auth.borrow().as_ref() {
-            let age_ms = now_ms().saturating_sub(existing.minted_at_ms);
-            if existing.scope_key == scope_key && (0..WARM_REFRESH_THRESHOLD_MS).contains(&age_ms) {
-                return Ok(true);
-            }
+        let now = now_ms();
+        let has_fresh = self.service_auth_pool.borrow_mut().has_fresh(
+            SEND_MESSAGE_NSID,
+            &scope_key,
+            now,
+            crate::wasm_client::SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS,
+        );
+        if has_fresh {
+            return Ok(true);
         }
-        if self.warming_send_auth.replace(true) {
+        let Some(generation) = self
+            .service_auth_pool
+            .borrow_mut()
+            .reserve_one_refresh_slot(SEND_MESSAGE_NSID, MAX_CONCURRENT_ROOM_TASKS, now)
+        else {
             return Ok(false);
-        }
-        struct ResetWarming<'a>(&'a std::cell::Cell<bool>);
-        impl Drop for ResetWarming<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = ResetWarming(&self.warming_send_auth);
+        };
+        let mut guard = ReleaseInFlightGuard {
+            pool: &self.service_auth_pool,
+            nsid: SEND_MESSAGE_NSID.to_string(),
+            generation,
+            remaining: 1,
+        };
 
         let minted_at_ms = now_ms();
         let (tok, is_real_service_token) = self
             .mint_fresh_ds_auth_token(&session_token, SEND_MESSAGE_NSID)
             .await?;
+        guard.release_now();
         if !is_real_service_token || self.db.is_none() {
             return Ok(false);
         }
@@ -1517,12 +1548,94 @@ impl WasmMlsClient {
         if self.send_auth_scope_key(&cur_session_token) != scope_key {
             return Ok(false);
         }
-        *self.warm_send_auth.borrow_mut() = Some(crate::wasm_client::WarmSendServiceAuth {
-            scope_key,
-            token: zeroize::Zeroizing::new(tok),
-            minted_at_ms,
-        });
-        Ok(true)
+        let pushed = self.service_auth_pool.borrow_mut().push(
+            SEND_MESSAGE_NSID,
+            crate::wasm_client::PooledServiceAuthToken {
+                scope_key,
+                token: zeroize::Zeroizing::new(tok),
+                minted_at_ms,
+            },
+            generation,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        Ok(pushed)
+    }
+
+    /// Pre-warm up to `min(desired, MAX_CONCURRENT_ROOM_TASKS)` single-use service-auth tokens
+    /// for `nsid`, bounded by both the per-NSID cap and the global pool cap.
+    ///
+    /// Best-effort: transient PDS errors are logged and do not fail the caller's batch sweep.
+    pub(crate) async fn warm_service_auth_tokens(
+        &self,
+        session_token: &str,
+        nsid: &str,
+        desired: usize,
+    ) -> usize {
+        if desired == 0 || self.db.is_none() || self.live_session().is_none() {
+            return 0;
+        }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let (to_spawn, generation) = self.service_auth_pool.borrow_mut().reserve_warm_slots(
+            nsid,
+            desired,
+            MAX_CONCURRENT_ROOM_TASKS,
+            now_ms(),
+        );
+        if to_spawn == 0 {
+            return 0;
+        }
+        let guards: Vec<ReleaseInFlightGuard<'_>> = (0..to_spawn)
+            .map(|_| ReleaseInFlightGuard {
+                pool: &self.service_auth_pool,
+                nsid: nsid.to_string(),
+                generation,
+                remaining: 1,
+            })
+            .collect();
+        let minted: Vec<usize> = stream::iter(guards)
+            .map(|mut guard| {
+                let scope_key = &scope_key;
+                async move {
+                    let minted_at_ms = now_ms();
+                    let res = self.mint_fresh_ds_auth_token(session_token, nsid).await;
+                    guard.release_now();
+                    match res {
+                        Ok((tok, true)) => {
+                            if self.db.is_none() {
+                                return 0;
+                            }
+                            let Some((cur_session_token, _)) = self.live_session() else {
+                                return 0;
+                            };
+                            if self.send_auth_scope_key(&cur_session_token) != *scope_key {
+                                return 0;
+                            }
+                            let pushed = self.service_auth_pool.borrow_mut().push(
+                                nsid,
+                                crate::wasm_client::PooledServiceAuthToken {
+                                    scope_key: scope_key.clone(),
+                                    token: zeroize::Zeroizing::new(tok),
+                                    minted_at_ms,
+                                },
+                                generation,
+                                MAX_CONCURRENT_ROOM_TASKS,
+                                now_ms(),
+                            );
+                            usize::from(pushed)
+                        }
+                        Ok((_, false)) => 0,
+                        Err(error) => {
+                            tracing::debug!(nsid, %error, "bounded service-auth pre-warm failed");
+                            0
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(to_spawn)
+            .collect()
+            .await;
+        minted.into_iter().sum()
     }
 
     pub(crate) async fn mint_ds_auth_token(
@@ -1530,18 +1643,15 @@ impl WasmMlsClient {
         session_token: &str,
         nsid: &str,
     ) -> Result<String, MLSError> {
-        const SEND_MESSAGE_NSID: &str = "blue.catbird.chat.sendMessage";
-        const WARM_MAX_AGE_MS: i64 = 40_000;
-
-        if nsid == SEND_MESSAGE_NSID {
-            if let Some(warm) = self.warm_send_auth.borrow_mut().take() {
-                let age_ms = now_ms().saturating_sub(warm.minted_at_ms);
-                if warm.scope_key == self.send_auth_scope_key(session_token)
-                    && (0..WARM_MAX_AGE_MS).contains(&age_ms)
-                {
-                    return Ok((*warm.token).clone());
-                }
-            }
+        let scope_key = self.send_auth_scope_key(session_token);
+        let cached = self.service_auth_pool.borrow_mut().pop_valid(
+            nsid,
+            &scope_key,
+            now_ms(),
+            crate::wasm_client::SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+        );
+        if let Some(token) = cached {
+            return Ok((*token).clone());
         }
         let (tok, _) = self.mint_fresh_ds_auth_token(session_token, nsid).await?;
         Ok(tok)
@@ -3636,24 +3746,46 @@ impl WasmMlsClient {
                     .any(|failure| failure.conversation_id == convo.conversation_id)
             })
             .collect();
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = convos_to_sync.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_ENTRIES_NSID, total_rooms)
+                .await;
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let convo_results: Vec<(String, Result<u32, MLSError>)> = stream::iter(convos_to_sync)
             .map(|convo| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let welcome_pending = welcomed.contains(&convo.conversation_id);
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
                     let cid = convo.conversation_id.clone();
-                    let res = self
-                        .sync_one_conversation(
-                            session_token,
-                            canonical_dev_id,
-                            signer,
-                            auth_gen,
-                            &convo,
-                            welcome_pending,
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let sync_fut = self.sync_one_conversation(
+                        session_token,
+                        canonical_dev_id,
+                        signer,
+                        auth_gen,
+                        &convo,
+                        welcome_pending,
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            sync_fut,
+                            self.warm_service_auth_tokens(
+                                session_token,
+                                GET_ENTRIES_NSID,
+                                remaining,
+                            ),
                         )
                         .await;
+                        res
+                    } else {
+                        sync_fut.await
+                    };
                     (cid, res)
                 }
             })
@@ -3694,35 +3826,56 @@ impl WasmMlsClient {
             .list_conversations(None, i64::MAX as usize)?;
         let mut applied = 0u32;
         let mut failures = Vec::new();
-        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
-            .map(|room| async move {
-                let cid = room.conversation_id;
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(0);
-                    };
-                    if self.complete_pending_close(token, &cid).await? {
-                        return Ok(1);
-                    }
-                    if self.is_conversation_closed(&cid)? {
-                        return Ok(0);
-                    }
-                    let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
-                    if !roster
-                        .leaves
-                        .iter()
-                        .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(0);
-                    }
-                    self.read_room_entries_locked(token, device, signer, &room)
-                        .await
-                        .map(|(count, _)| count)
-                }
+        const GET_ENTRIES_NSID: &str = "blue.catbird.chat.getEntries";
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, total_rooms)
                 .await;
-                (cid, outcome)
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
+        let outcomes: Vec<(String, Result<u32, MLSError>)> = stream::iter(rooms)
+            .map(|room| {
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let cid = room.conversation_id;
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let room_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(0);
+                        };
+                        if self.complete_pending_close(token, &cid).await? {
+                            return Ok(1);
+                        }
+                        if self.is_conversation_closed(&cid)? {
+                            return Ok(0);
+                        }
+                        let roster = self.cached_epoch_roster(&room.group_id, room.epoch)?;
+                        if !roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(0);
+                        }
+                        self.read_room_entries_locked(token, device, signer, &room)
+                            .await
+                            .map(|(count, _)| count)
+                    };
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        let (outcome, _) = futures_util::future::join(
+                            room_fut,
+                            self.warm_service_auth_tokens(token, GET_ENTRIES_NSID, remaining),
+                        )
+                        .await;
+                        outcome
+                    } else {
+                        room_fut.await
+                    };
+                    (cid, outcome)
+                }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()
@@ -3769,31 +3922,64 @@ impl WasmMlsClient {
         if let Err(error) = self.flush_labyrinth_queue_impl().await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
+        const ACK_ENTRIES_NSID: &str = "blue.catbird.chat.acknowledgeEntries";
+        let ack_session_token = self.live_session().map(|(tok, _)| tok);
+        let total_rooms = rooms.len();
+        if total_rooms > 1 {
+            if let Some(session_token) = ack_session_token.as_deref() {
+                self.warm_service_auth_tokens(session_token, ACK_ENTRIES_NSID, total_rooms)
+                    .await;
+            }
+        }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let ack_failures: Vec<Option<ConversationSyncFailure>> = stream::iter(rooms)
-            .map(|cid| async move {
-                let outcome = async {
-                    let _guard = self.room_sync.acquire(&cid).await;
-                    let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
-                    else {
-                        return Ok(());
+            .map(|cid| {
+                let ack_session_token = ack_session_token.as_deref();
+                let remaining_rooms = Rc::clone(&remaining_rooms);
+                async move {
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let ack_fut = async {
+                        let _guard = self.room_sync.acquire(&cid).await;
+                        let Some(room) = self.require_db_mls()?.backend().get_conversation(&cid)?
+                        else {
+                            return Ok(());
+                        };
+                        if self.is_conversation_closed(&cid)?
+                            || !self
+                                .cached_epoch_roster(&room.group_id, room.epoch)?
+                                .leaves
+                                .iter()
+                                .any(|(did, leaf)| did == &self.account_did && leaf == device)
+                        {
+                            return Ok(());
+                        }
+                        self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
+                            .await
                     };
-                    if self.is_conversation_closed(&cid)?
-                        || !self
-                            .cached_epoch_roster(&room.group_id, room.epoch)?
-                            .leaves
-                            .iter()
-                            .any(|(did, leaf)| did == &self.account_did && leaf == device)
-                    {
-                        return Ok(());
-                    }
-                    self.acknowledge_entries_up_to_impl(&cid, room.last_seq)
-                        .await
+                    let outcome = if total_rooms > 1 && remaining > 0 {
+                        if let Some(session_token) = ack_session_token {
+                            let (outcome, _) = futures_util::future::join(
+                                ack_fut,
+                                self.warm_service_auth_tokens(
+                                    session_token,
+                                    ACK_ENTRIES_NSID,
+                                    remaining,
+                                ),
+                            )
+                            .await;
+                            outcome
+                        } else {
+                            ack_fut.await
+                        }
+                    } else {
+                        ack_fut.await
+                    };
+                    outcome.err().map(|error| ConversationSyncFailure {
+                        conversation_id: cid,
+                        error: Box::new(error),
+                    })
                 }
-                .await;
-                outcome.err().map(|error| ConversationSyncFailure {
-                    conversation_id: cid,
-                    error: Box::new(error),
-                })
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
             .collect()
@@ -8964,23 +9150,63 @@ impl WasmMlsClient {
             } else {
                 &query_pairs
             };
-            let resp = match self
-                .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
-                .await
-            {
-                Err(error)
-                    if !legacy_query
-                        && page_index == 0
-                        && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
-                        && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+            let resp = if page_index > 0 && page_index + 1 < 50 {
+                // Only after `hasMore` was true on a prior page, overlap a 1-token lookahead
+                // mint for the next `getEntries` page with the active page fetch.
+                let (resp, _) = futures_util::future::join(
+                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer),
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+                resp?
+            } else {
+                match self
+                    .ds_signed_get(session_token, canonical_dev_id, endpoint, query, signer)
+                    .await
                 {
-                    // Pre-WP-2 services reject unknown query fields before admitting a read.
-                    legacy_query = true;
-                    self.ds_signed_get(session_token, canonical_dev_id, endpoint, minimal, signer)
+                    Err(error)
+                        if !legacy_query
+                            && page_index == 0
+                            && matches!(&error, MLSError::Internal(msg) if msg.starts_with("GET blue.catbird.chat.getEntries returned HTTP 400: "))
+                            && refusal_code(&error).as_deref() == Some("InvalidRequest") =>
+                    {
+                        // Pre-WP-2 services reject unknown query fields before admitting a read.
+                        legacy_query = true;
+                        self.ds_signed_get(
+                            session_token,
+                            canonical_dev_id,
+                            endpoint,
+                            minimal,
+                            signer,
+                        )
                         .await?
+                    }
+                    result => result?,
                 }
-                result => result?,
             };
+            let page_has_more = page_index + 1 < 50
+                && resp
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|entries| {
+                        if entries.is_empty() {
+                            return false;
+                        }
+                        let has_more = resp
+                            .get("hasMore")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(entries.len() >= 100);
+                        let page_max_seq = entries
+                            .iter()
+                            .filter_map(|e| e.get("seq").and_then(|s| s.as_i64()))
+                            .max()
+                            .unwrap_or(cursor_after_seq);
+                        let next_after = resp
+                            .get("nextAfterSeq")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(page_max_seq);
+                        has_more && next_after > cursor_after_seq
+                    });
             let standalone_state;
             let state = if legacy_query && page_index == 0 {
                 standalone_state = match self
@@ -9007,61 +9233,78 @@ impl WasmMlsClient {
             };
             if let Some(cs) = state {
                 pass.conversation_state = Some(cs.clone());
-                let mut all_del_verified = true;
-                let mut verified_del_watermark = deletions_after;
-                let mut page_after = deletions_after;
-                let mut page = cs;
-                let mut overflow;
-                for page_index in 0..=50 {
-                    let (entries, next) = deletion_inventory_page(page, page_after)?;
-                    for (seq, entry) in entries {
-                        match self
-                            .process_account_deletion_impl(
+                let verify_snapshot_deletions = async {
+                    let mut all_del_verified = true;
+                    let mut verified_del_watermark = deletions_after;
+                    let mut page_after = deletions_after;
+                    let mut page = cs;
+                    let mut overflow;
+                    for page_index in 0..=50 {
+                        let (entries, next) = deletion_inventory_page(page, page_after)?;
+                        for (seq, entry) in entries {
+                            match self
+                                .process_account_deletion_impl(
+                                    session_token,
+                                    cid,
+                                    &convo.sequencer_did,
+                                    entry,
+                                    seq,
+                                )
+                                .await
+                            {
+                                Ok(None) if all_del_verified => verified_del_watermark = seq,
+                                Ok(None) => {}
+                                Ok(Some(_)) => all_del_verified = false,
+                                Err(error) => {
+                                    tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
+                                    all_del_verified = false;
+                                }
+                            }
+                        }
+                        let Some(next_after) = next else { break };
+                        if page_index == 50 {
+                            break;
+                        }
+                        page_after = next_after;
+                        let next_str = next_after.to_string();
+                        overflow = match self
+                            .ds_signed_get(
                                 session_token,
-                                cid,
-                                &convo.sequencer_did,
-                                entry,
-                                seq,
+                                canonical_dev_id,
+                                "blue.catbird.chat.getConversationState",
+                                &[
+                                    ("actorDeviceId", canonical_dev_id),
+                                    ("conversationId", cid),
+                                    ("deletionsAfter", &next_str),
+                                ],
+                                signer,
                             )
                             .await
                         {
-                            Ok(None) if all_del_verified => verified_del_watermark = seq,
-                            Ok(None) => {}
-                            Ok(Some(_)) => all_del_verified = false,
+                            Ok(extra) => extra,
                             Err(error) => {
-                                tracing::warn!(cid, seq, %error, "WP-2 snapshot deletion verification deferred");
-                                all_del_verified = false;
+                                tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
+                                break;
                             }
-                        }
+                        };
+                        page = &overflow;
                     }
-                    let Some(next_after) = next else { break };
-                    if page_index == 50 {
-                        break;
-                    }
-                    page_after = next_after;
-                    let next_str = next_after.to_string();
-                    overflow = match self
-                        .ds_signed_get(
-                            session_token,
-                            canonical_dev_id,
-                            "blue.catbird.chat.getConversationState",
-                            &[
-                                ("actorDeviceId", canonical_dev_id),
-                                ("conversationId", cid),
-                                ("deletionsAfter", &next_str),
-                            ],
-                            signer,
-                        )
-                        .await
-                    {
-                        Ok(extra) => extra,
-                        Err(error) => {
-                            tracing::warn!(cid, %error, "WP-2 overflow deletion page fetch deferred");
-                            break;
-                        }
-                    };
-                    page = &overflow;
-                }
+                    Ok::<i64, MLSError>(verified_del_watermark)
+                };
+                let has_snapshot_deletions = cs
+                    .get("accountDeletions")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let verified_del_watermark = if page_has_more && has_snapshot_deletions {
+                    let (res, _) = futures_util::future::join(
+                        verify_snapshot_deletions,
+                        self.warm_service_auth_tokens(session_token, endpoint, 1),
+                    )
+                    .await;
+                    res?
+                } else {
+                    verify_snapshot_deletions.await?
+                };
                 if verified_del_watermark > deletions_after {
                     deletions_after = self.require_db_mls()?.write_tx(|tx| {
                         let durable = tx
@@ -9099,19 +9342,30 @@ impl WasmMlsClient {
                 })
                 .collect();
             deletions.sort_by_key(|(seq, _)| *seq);
-            for (seq, entry) in deletions {
-                if let Err(error) = self
-                    .process_account_deletion_impl(
-                        session_token,
-                        cid,
-                        &convo.sequencer_did,
-                        entry,
-                        seq,
-                    )
-                    .await
-                {
-                    tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+            let verify_standalone_deletions = async {
+                for (seq, entry) in &deletions {
+                    if let Err(error) = self
+                        .process_account_deletion_impl(
+                            session_token,
+                            cid,
+                            &convo.sequencer_did,
+                            entry,
+                            *seq,
+                        )
+                        .await
+                    {
+                        tracing::warn!(cid, seq, %error, "standalone deletion verification deferred");
+                    }
                 }
+            };
+            if page_has_more && !deletions.is_empty() {
+                futures_util::future::join(
+                    verify_standalone_deletions,
+                    self.warm_service_auth_tokens(session_token, endpoint, 1),
+                )
+                .await;
+            } else {
+                verify_standalone_deletions.await;
             }
             let page_max_seq = page_entries
                 .iter()

@@ -173,6 +173,7 @@ struct Wave2World {
     #[allow(clippy::type_complexity)]
     recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     blocks_unsupported: bool,
+    request_leave_fault: Option<&'static str>,
     sequence: u64,
 }
 
@@ -2120,6 +2121,7 @@ fn dispatch_fetch_inner(
             let submitted = &wire["signedRequest"];
             let b = &submitted["body"];
             let body_type = b["$type"].as_str().unwrap();
+            let fault = WORLD.with(|cell| cell.borrow().request_leave_fault);
             if body_type == "blue.catbird.chat.defs#zeroLeafLeaveBody" {
                 let cid = b["next"]["conversationId"].as_str().unwrap().to_owned();
                 let seq = WORLD.with(|cell| {
@@ -2134,52 +2136,92 @@ fn dispatch_fetch_inner(
                     }
                     next
                 });
-                let entry = json!({
+                let mut signed_req = submitted.clone();
+                if fault == Some("mismatched_entry") {
+                    signed_req["body"]["signedAt"] = json!("1999-01-01T00:00:00.000Z");
+                }
+                let mut entry = json!({
                     "$type": "blue.catbird.chat.defs#zeroLeafLeaveEntry",
                     "entryId": b["transitionId"],
                     "conversationId": cid,
                     "seq": seq,
-                    "signedRequest": submitted,
+                    "signedRequest": signed_req,
                     "receivedAt": b["signedAt"],
-                    "sequencerReceipt": mint_i13_receipt(b, seq, b["transitionId"].as_str(), true),
                 });
-                return WireResponse::json(
-                    200,
-                    json!({
-                        "result": {
-                            "$type": "blue.catbird.chat.defs#immediateLeaveResult",
-                            "coordinates": b["next"],
-                            "entry": entry,
-                        }
-                    }),
-                );
+                if fault != Some("missing_receipt") {
+                    entry["sequencerReceipt"] =
+                        mint_i13_receipt(b, seq, b["transitionId"].as_str(), true);
+                }
+                let mut coords = b["next"].clone();
+                if fault == Some("mismatched_prior") {
+                    coords["stateVersion"] = json!(999);
+                }
+                let mut result = json!({
+                    "$type": "blue.catbird.chat.defs#zeroLeafLeaveResult",
+                    "coordinates": coords,
+                });
+                if fault != Some("missing_entry") {
+                    result["entry"] = entry;
+                }
+                return WireResponse::json(200, json!({ "result": result }));
             }
             assert_eq!(body_type, "blue.catbird.chat.defs#leaveRequestBody");
             let cid = b["prior"]["conversationId"].as_str().unwrap().to_owned();
             let req_id = b["leaveRequestId"].as_str().unwrap().to_owned();
+            let seq = WORLD.with(|cell| {
+                let mut w = cell.borrow_mut();
+                let s = w.convo_seq.entry(cid.clone()).or_insert(1);
+                *s += 1;
+                *s
+            });
+            let mut prior = b["prior"].clone();
+            if fault == Some("mismatched_prior") {
+                prior["stateVersion"] = json!(999);
+            }
             let leave_view = json!({
                 "leaveRequestId": req_id,
                 "requesterDid": b["actorDid"],
                 "requesterDeviceId": b["actorDeviceId"],
                 "status": "pending",
-                "prior": b["prior"],
+                "prior": prior,
                 "requestedAt": b["signedAt"],
                 "expiresAt": "2099-01-01T00:00:00.000Z",
             });
+            let mut signed_req = submitted.clone();
+            if fault == Some("mismatched_entry") {
+                signed_req["body"]["signedAt"] = json!("1999-01-01T00:00:00.000Z");
+            }
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#leaveRequestEntry",
+                "entryId": req_id,
+                "conversationId": cid,
+                "seq": seq,
+                "signedRequest": signed_req,
+                "receivedAt": b["signedAt"],
+            });
+            if fault != Some("missing_receipt") {
+                entry["sequencerReceipt"] = mint_i13_receipt(b, seq, Some(&req_id), true);
+            }
             WORLD.with(|cell| {
-                if let Some(st) = cell.borrow_mut().convo_states.get_mut(&cid) {
+                let mut w = cell.borrow_mut();
+                if let Some(st) = w.convo_states.get_mut(&cid) {
                     st.pending_leave_requests.push(leave_view.clone());
                 }
+                if fault.is_none() {
+                    w.convo_entries
+                        .entry(cid.clone())
+                        .or_default()
+                        .push(entry.clone());
+                }
             });
-            WireResponse::json(
-                200,
-                json!({
-                    "result": {
-                        "$type": "blue.catbird.chat.defs#durableLeaveRequestResult",
-                        "leaveRequest": leave_view,
-                    }
-                }),
-            )
+            let mut result = json!({
+                "$type": "blue.catbird.chat.defs#durableLeaveRequestResult",
+                "leaveRequest": leave_view,
+            });
+            if fault != Some("missing_entry") {
+                result["entry"] = entry;
+            }
+            WireResponse::json(200, json!({ "result": result }))
         }
         "blue.catbird.chat.submitTransition" => {
             let wire: Value = serde_json::from_slice(body).unwrap();
@@ -3615,6 +3657,25 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     );
 
     //    (b) Another active admin exists & Alice has 1 leaf -> `#leaveRequestBody`.
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let two_admin_roster = json!({
+            alice.clone(): { "status": "active", "role": "admin" },
+            bob.clone(): { "status": "active", "role": "admin" },
+        });
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &two_admin_roster.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
     WORLD.with(|c| {
         let mut w = c.borrow_mut();
         let st = w.convo_states.get_mut(cid).unwrap();
@@ -3634,6 +3695,35 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     let base_coords = WORLD.with(|c| c.borrow().convo_states[cid].coordinates.clone());
     let mut zero_coords = base_coords.clone();
     zero_coords["conversationId"] = json!(zero_cid);
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let zero_roster = json!({
+            alice.clone(): { "status": "active", "role": "member" },
+            bob.clone(): { "status": "active", "role": "admin" },
+        });
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &catbird_mls_web::security_policy::conversation_kind_key(zero_cid),
+                "group",
+                1,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(zero_cid),
+                &zero_roster.to_string(),
+                1,
+            )?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{zero_cid}"),
+                &zero_coords.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
     WORLD.with(|c| {
         let mut w = c.borrow_mut();
         w.convo_seq.insert(zero_cid.into(), 1);
@@ -3665,6 +3755,35 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     let direct_cid = "00000000-0000-4000-8000-0000000c0403";
     let mut direct_coords = base_coords.clone();
     direct_coords["conversationId"] = json!(direct_cid);
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let direct_roster = json!({
+            alice.clone(): { "status": "active", "role": "member" },
+            bob.clone(): { "status": "active", "role": "member" },
+        });
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &catbird_mls_web::security_policy::conversation_kind_key(direct_cid),
+                "direct",
+                1,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(direct_cid),
+                &direct_roster.to_string(),
+                1,
+            )?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{direct_cid}"),
+                &direct_coords.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
     WORLD.with(|c| {
         let mut w = c.borrow_mut();
         w.convo_seq.insert(direct_cid.into(), 1);
@@ -3692,8 +3811,9 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
     .unwrap();
     assert!(direct_out.left_immediately);
 
-    //    (e) `fulfillPendingGroupLeaves`: add Bob's MLS leaf to Alice's group `cid`, inject a
-    //        pending leave request from Bob, and verify Alice fulfills it via `#leaveCommitFulfillmentBody`!
+    //    (e) `fulfillPendingGroupLeaves`: add Bob's MLS leaf to Alice's group `cid`, persist a
+    //        verified `VerifiedLeaveRequestRecord` for Bob, inject the pending leave request hint,
+    //        and verify Alice fulfills it via `#leaveCommitFulfillmentBody`!
     drop(alice_client);
     add_bob_leaf_to_local_group(&alice, alice_dev, &bob, bob_dev, cid);
     let (prior_leave_snapshot, prior_leave_plaintext) = {
@@ -3711,7 +3831,43 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             .get_account_meta(&format!("conversation_coords:{cid}"))
             .unwrap()
             .unwrap();
-        serde_json::from_str::<Value>(&raw).unwrap()
+        let coords: Value = serde_json::from_str(&raw).unwrap();
+        let bob_leave_req_id = "00000000-0000-4000-8000-0000000f0401";
+        let verified_rec = catbird_mls_web::security_policy::VerifiedLeaveRequestRecord {
+            conversation_id: cid.into(),
+            leave_request_id: bob_leave_req_id.into(),
+            requester_did: bob.clone(),
+            prior: chat_wire::canonicalize_wire_coordinate(&coords, Some(cid)).unwrap(),
+            seq: 5,
+            cancelled: false,
+        };
+        let verified_roster = json!({
+            alice.clone(): { "status": "active", "role": "admin" },
+            bob.clone(): { "status": "active", "role": "member" },
+        });
+        db.write_tx(|tx| {
+            if let Some(mut c) = tx.get_conversation(cid)? {
+                let server_seq =
+                    WORLD.with(|w| *w.borrow().convo_seq.get(cid).unwrap_or(&1)) as i64;
+                c.last_seq = c.last_seq.max(server_seq);
+                tx.upsert_conversation(&c)?;
+            }
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &verified_roster.to_string(),
+                1,
+            )?;
+            tx.put_account_meta(
+                &catbird_mls_web::security_policy::verified_leave_request_key(
+                    cid,
+                    bob_leave_req_id,
+                ),
+                &serde_json::to_string(&verified_rec).unwrap(),
+                1,
+            )
+        })
+        .unwrap();
+        coords
     };
     let mut alice_client = open_client(&alice, alice_dev).await;
     WORLD.with(|c| {
@@ -4232,6 +4388,456 @@ async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
 
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&alice, alice_dev));
     let _ = SqliteConn::delete_opfs_database(&db_path_for(&bob, bob_dev));
+}
+
+#[wasm_bindgen_test]
+async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipts() {
+    let _fx = install_fixture();
+    let alice = make_did("leavegatealice");
+    let bob = make_did("leavegatebob");
+    let alice_dev = "00000000-0000-4000-8000-0000000a0901";
+    let bob_dev = "00000000-0000-4000-8000-0000000b0901";
+
+    let bob_client = open_client(&bob, bob_dev).await;
+    enroll(&bob_client).await;
+    drop(bob_client);
+    let bob_signer: SignatureKeyPair = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&bob, bob_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let raw = db
+            .backend()
+            .get_labyrinth_state("device_signer_json")
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+
+    let alice_client = open_client(&alice, alice_dev).await;
+    enroll(&alice_client).await;
+
+    let cid = "00000000-0000-4000-8000-0000000c0901".to_owned();
+    let peers_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid.clone(),
+            SEQUENCER.into(),
+            peers_js,
+            Some("Leave Gate Group".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(alice_client);
+    add_bob_leaf_to_local_group(&alice, alice_dev, &bob, bob_dev, &cid);
+
+    let synced_coords: Value = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let roster = json!({
+            alice.clone(): { "status": "active", "role": "admin" },
+            bob.clone(): { "status": "active", "role": "member" },
+        });
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(&cid),
+                &roster.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+        let raw = db
+            .backend()
+            .get_account_meta(&format!("conversation_coords:{cid}"))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    let alice_client = open_client(&alice, alice_dev).await;
+
+    // 1. Unverified `pendingLeaveRequests` item in `getConversationState` -> returns 0 and submits 0 commits.
+    let spoofed_req_id = "00000000-0000-4000-8000-0000000f0901";
+    let transitions_before = WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let st = w.convo_states.get_mut(&cid).unwrap();
+        st.coordinates = synced_coords.clone();
+        st.pending_leave_requests = vec![json!({
+            "leaveRequestId": spoofed_req_id,
+            "requesterDid": bob,
+            "requesterDeviceId": bob_dev,
+            "status": "pending",
+            "prior": synced_coords,
+            "requestedAt": "2026-11-14T00:03:00.000Z",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+        })];
+        *w.calls
+            .get("blue.catbird.chat.submitTransition")
+            .unwrap_or(&0)
+    });
+    assert_eq!(
+        alice_client.fulfill_pending_group_leaves().await.unwrap(),
+        0,
+        "unverified pendingLeaveRequests item must be skipped"
+    );
+    assert_eq!(
+        WORLD.with(|c| *c
+            .borrow()
+            .calls
+            .get("blue.catbird.chat.submitTransition")
+            .unwrap_or(&0)),
+        transitions_before,
+        "spoofed pending leave must submit zero commits"
+    );
+
+    // 2. Cancelled local `VerifiedLeaveRequestRecord` -> skipped (`0` commits).
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let cancelled_rec = catbird_mls_web::security_policy::VerifiedLeaveRequestRecord {
+            conversation_id: cid.clone(),
+            leave_request_id: spoofed_req_id.into(),
+            requester_did: bob.clone(),
+            prior: chat_wire::canonicalize_wire_coordinate(&synced_coords, Some(&cid)).unwrap(),
+            seq: 5,
+            cancelled: true,
+        };
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &catbird_mls_web::security_policy::verified_leave_request_key(&cid, spoofed_req_id),
+                &serde_json::to_string(&cancelled_rec).unwrap(),
+                1,
+            )
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
+    assert_eq!(
+        alice_client.fulfill_pending_group_leaves().await.unwrap(),
+        0,
+        "cancelled VerifiedLeaveRequestRecord must be skipped"
+    );
+
+    // 3. Verified `leaveRequestEntry` resolved via `getEntries` fallback (not in local store)
+    //    allows fulfillment!
+    let verified_req_id = "00000000-0000-4000-8000-0000000f0902";
+    let bob_leave_body = json!({
+        "$type": "blue.catbird.chat.defs#leaveRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAVE-REQUEST\0",
+        "leaveRequestId": verified_req_id,
+        "idempotencyKey": verified_req_id,
+        "actorDid": bob,
+        "actorDeviceId": bob_dev,
+        "keyId": catbird_mls::canonical_transport::derive_key_id(bob_signer.public()),
+        "authGeneration": 1,
+        "prior": synced_coords,
+        "signedAt": "2026-11-14T00:04:00.000Z",
+    });
+    let bob_prepared = chat_wire::sign_clean_chat_mutation(
+        &bob,
+        bob_dev,
+        Some(1),
+        catbird_mls::canonical_transport::CanonicalOperation::RequestLeave,
+        &bob_leave_body,
+        &bob_signer,
+    )
+    .unwrap();
+    let bob_wire: Value = serde_json::from_slice(bob_prepared.body.as_deref().unwrap()).unwrap();
+    let bob_entry_seq = 6u64;
+    let bob_leave_entry = json!({
+        "$type": "blue.catbird.chat.defs#leaveRequestEntry",
+        "entryId": verified_req_id,
+        "conversationId": cid,
+        "seq": bob_entry_seq,
+        "signedRequest": bob_wire["signedRequest"],
+        "receivedAt": "2026-11-14T00:04:00.000Z",
+        "sequencerReceipt": mint_i13_receipt(
+            &bob_wire["signedRequest"]["body"],
+            bob_entry_seq,
+            Some(verified_req_id),
+            true,
+        ),
+    });
+    WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        w.convo_entries
+            .entry(cid.clone())
+            .or_default()
+            .push(bob_leave_entry);
+        let st = w.convo_states.get_mut(&cid).unwrap();
+        st.pending_leave_requests = vec![json!({
+            "leaveRequestId": verified_req_id,
+            "requesterDid": bob,
+            "requesterDeviceId": bob_dev,
+            "status": "pending",
+            "prior": synced_coords,
+            "requestedAt": "2026-11-14T00:04:00.000Z",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+        })];
+    });
+    assert_eq!(
+        alice_client.fulfill_pending_group_leaves().await.unwrap(),
+        1,
+        "verified leaveRequestEntry resolved via getEntries fallback must fulfill"
+    );
+
+    // 4. Spoofed `getConversationState` claiming `direct`, `superseded`, solo-admin, and fake
+    //    pendingLeaveRequest on a verified multi-member group NEVER calls `closeConversation` or
+    //    `apply_terminal_close`, and submits a real `#leaveRequestBody`.
+    let cid2 = "00000000-0000-4000-8000-0000000c0902".to_owned();
+    let peers2_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid2.clone(),
+            SEQUENCER.into(),
+            peers2_js,
+            Some("Spoofed State Group".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(alice_client);
+    let cid2_coords: Value = {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let two_admins = json!({
+            alice.clone(): { "status": "active", "role": "admin" },
+            bob.clone(): { "status": "active", "role": "admin" },
+        });
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(&cid2),
+                &two_admins.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+        let raw = db
+            .backend()
+            .get_account_meta(&format!("conversation_coords:{cid2}"))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    let alice_client = open_client(&alice, alice_dev).await;
+    let fake_existing_id = "00000000-0000-4000-8000-0000000f0999";
+    let close_calls_before = WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        let st = w.convo_states.get_mut(&cid2).unwrap();
+        st.kind = "direct".into();
+        st.coordinates["lifecycle"] = json!("superseded");
+        st.participants =
+            vec![json!({"userDid": alice, "status": "active", "role": "admin", "leafCount": 0})];
+        st.pending_leave_requests = vec![json!({
+            "leaveRequestId": fake_existing_id,
+            "requesterDid": alice,
+            "requesterDeviceId": alice_dev,
+            "status": "pending",
+            "prior": cid2_coords,
+            "requestedAt": "2026-11-14T00:05:00.000Z",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+        })];
+        *w.calls
+            .get("blue.catbird.chat.closeConversation")
+            .unwrap_or(&0)
+    });
+    let spoofed_out: LeaveConversationOutcome = serde_wasm_bindgen::from_value(
+        alice_client.leave_conversation(cid2.clone()).await.unwrap(),
+    )
+    .unwrap();
+    assert!(!spoofed_out.left_immediately);
+    let real_leave_id = spoofed_out
+        .leave_request_id
+        .expect("must submit a fresh verified leaveRequestBody");
+    assert_ne!(
+        real_leave_id, fake_existing_id,
+        "unverified pendingLeaveRequests id must not be accepted"
+    );
+    assert_eq!(
+        WORLD.with(|c| *c
+            .borrow()
+            .calls
+            .get("blue.catbird.chat.closeConversation")
+            .unwrap_or(&0)),
+        close_calls_before,
+        "spoofed getConversationState must never invoke closeConversation"
+    );
+
+    // 5. Missing verified local state runs `getEntries` sync first and refuses close if unavailable.
+    let unverified_cid = "00000000-0000-4000-8000-0000000c0999".to_owned();
+    let peers_unverified = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            unverified_cid.clone(),
+            SEQUENCER.into(),
+            peers_unverified,
+            Some("Unverified State Group".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        db.write_tx(|tx| {
+            tx.delete_account_meta(&catbird_mls_web::security_policy::conversation_kind_key(
+                &unverified_cid,
+            ))?;
+            tx.delete_account_meta(&chat_wire::conversation_roster_key(&unverified_cid))
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
+    let (get_entries_before, close_before_unverified) = WORLD.with(|c| {
+        let mut w = c.borrow_mut();
+        if let Some(st) = w.convo_states.get_mut(&unverified_cid) {
+            st.kind = "direct".into();
+            st.participants = vec![json!({"userDid": alice, "status": "active", "role": "admin"})];
+        }
+        (
+            *w.calls.get("blue.catbird.chat.getEntries").unwrap_or(&0),
+            *w.calls
+                .get("blue.catbird.chat.closeConversation")
+                .unwrap_or(&0),
+        )
+    });
+    assert!(
+        alice_client
+            .leave_conversation(unverified_cid)
+            .await
+            .is_err(),
+        "missing verified local state must refuse leave/close"
+    );
+    assert!(
+        WORLD.with(|c| *c
+            .borrow()
+            .calls
+            .get("blue.catbird.chat.getEntries")
+            .unwrap_or(&0))
+            > get_entries_before,
+        "missing verified local state must run verified getEntries sync first"
+    );
+    assert_eq!(
+        WORLD.with(|c| *c
+            .borrow()
+            .calls
+            .get("blue.catbird.chat.closeConversation")
+            .unwrap_or(&0)),
+        close_before_unverified,
+        "missing verified local state must never call closeConversation"
+    );
+
+    // 6. `#leaveRequestBody` and `#zeroLeafLeaveBody` fail with `Cryptography` on missing,
+    //    mismatched, or unreceipted `entry`.
+    let cid3 = "00000000-0000-4000-8000-0000000c0904".to_owned();
+    let peers3_js = serde_wasm_bindgen::to_value(&vec![bob.clone()]).unwrap();
+    let _ = alice_client
+        .create_group(
+            cid3.clone(),
+            SEQUENCER.into(),
+            peers3_js,
+            Some("Receipt Check Group".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let zero_cid3 = "00000000-0000-4000-8000-0000000c0903";
+    drop(alice_client);
+    {
+        let db = WasmAccountDb::new(Rc::new(
+            SqliteConn::open(&db_path_for(&alice, alice_dev), &"ab".repeat(32)).unwrap(),
+        ));
+        let two_admins = json!({
+            alice.clone(): { "status": "active", "role": "admin" },
+            bob.clone(): { "status": "active", "role": "admin" },
+        });
+        let mut zero_coords = cid2_coords.clone();
+        zero_coords["conversationId"] = json!(zero_cid3);
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(&cid3),
+                &two_admins.to_string(),
+                1,
+            )?;
+            tx.put_account_meta(
+                &catbird_mls_web::security_policy::conversation_kind_key(zero_cid3),
+                "group",
+                1,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(zero_cid3),
+                &two_admins.to_string(),
+                1,
+            )?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{zero_cid3}"),
+                &zero_coords.to_string(),
+                1,
+            )
+        })
+        .unwrap();
+    }
+    let alice_client = open_client(&alice, alice_dev).await;
+    for fault in [
+        "missing_entry",
+        "missing_receipt",
+        "mismatched_entry",
+        "mismatched_prior",
+    ] {
+        WORLD.with(|c| c.borrow_mut().request_leave_fault = Some(fault));
+        let durable_err = alice_client
+            .leave_conversation(cid3.clone())
+            .await
+            .expect_err(&format!("durable leave must reject fault `{fault}`"))
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            durable_err.contains("Crypto")
+                || durable_err.contains("unverified")
+                || durable_err.contains("I13"),
+            "durable leave fault `{fault}` must fail with Cryptography: {durable_err}"
+        );
+        let zero_err = alice_client
+            .leave_conversation(zero_cid3.into())
+            .await
+            .expect_err(&format!("zero-leaf leave must reject fault `{fault}`"))
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            zero_err.contains("Crypto")
+                || zero_err.contains("unverified")
+                || zero_err.contains("I13"),
+            "zero-leaf leave fault `{fault}` must fail with Cryptography: {zero_err}"
+        );
+    }
+    WORLD.with(|c| c.borrow_mut().request_leave_fault = None);
+
+    // 7. Legitimate solo-admin 1-member group close succeeds via verified local state.
+    let solo_close_before = WORLD.with(|c| {
+        *c.borrow()
+            .calls
+            .get("blue.catbird.chat.closeConversation")
+            .unwrap_or(&0)
+    });
+    let solo_out: LeaveConversationOutcome =
+        serde_wasm_bindgen::from_value(alice_client.leave_conversation(cid.clone()).await.unwrap())
+            .unwrap();
+    assert!(solo_out.left_immediately);
+    assert_eq!(
+        WORLD.with(|c| *c
+            .borrow()
+            .calls
+            .get("blue.catbird.chat.closeConversation")
+            .unwrap_or(&0)),
+        solo_close_before + 1,
+        "legitimate solo-admin 1-member group must close via closeConversation"
+    );
 }
 
 // The transcript is in catbird-sim, which is not published, so a clean checkout cannot build this.

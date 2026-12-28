@@ -1152,6 +1152,219 @@ pub fn metadata_transition_may_loosen_history_backup(
         && roster[actor_did]["role"].as_str() == Some("admin")
 }
 
+/// Action chosen for `leave_conversation_impl` purely from verified local state
+/// (`conversation_closed:{cid}`, `conversation_kind:{cid}`, `stored_roster`, local MLS group
+/// leaves, and `conversation_coords:{cid}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalLeaveAction {
+    /// Conversation is already closed or retired in verified local state.
+    AlreadyClosed,
+    /// Conversation is a `direct` chat or a 1-member solo-admin `group` and should be closed via
+    /// `close_conversation_live`.
+    CloseConversation { conversation_kind: String },
+    /// Active multi-member group participant with zero local MLS leaves -> `#zeroLeafLeaveBody`.
+    ZeroLeafLeave,
+    /// Active multi-member group participant with at least one local MLS leaf -> `#leaveRequestBody`.
+    DurableLeaveRequest,
+}
+
+/// Failure category returned by [`decide_local_leave_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalLeaveDecisionError {
+    /// Required verified local state (`conversation_kind`, `stored_roster`, or
+    /// `conversation_coords`) is missing. Callers should run verified entry sync first and fail
+    /// closed if verified state remains unavailable.
+    MissingVerifiedState(&'static str),
+    /// Sole active admin in a multi-member group cannot leave without closing or promoting another
+    /// admin.
+    LastAdminCannotLeave,
+    /// Verified local roster does not list `own_did` as an active or pending participant.
+    NotActiveParticipant,
+    /// Local `conversation_kind:{cid}` is neither `"direct"` nor `"group"`.
+    UnsupportedConversationKind(String),
+}
+
+/// Decide how `leave_conversation_impl` should proceed using ONLY verified local state.
+///
+/// Unsigned fields from `getConversationState` (`lifecycle`, `conversationKind`, `participants`,
+/// `leaves`, `coordinates`) must never be passed into this function.
+pub fn decide_local_leave_action(
+    is_locally_closed: bool,
+    local_conversation_kind: Option<&str>,
+    local_coords: Option<&Value>,
+    stored_roster: Option<&Value>,
+    own_did: &str,
+    own_leaf_count: u64,
+) -> Result<LocalLeaveAction, LocalLeaveDecisionError> {
+    if is_locally_closed {
+        return Ok(LocalLeaveAction::AlreadyClosed);
+    }
+    if let Some(coords) = local_coords {
+        if coords["lifecycle"].as_str() != Some("active") {
+            return Ok(LocalLeaveAction::AlreadyClosed);
+        }
+    }
+    let kind = local_conversation_kind.ok_or(LocalLeaveDecisionError::MissingVerifiedState(
+        "verified local conversation_kind missing",
+    ))?;
+    if !matches!(kind, "direct" | "group") {
+        return Err(LocalLeaveDecisionError::UnsupportedConversationKind(
+            kind.to_owned(),
+        ));
+    }
+    if local_coords.is_none() {
+        return Err(LocalLeaveDecisionError::MissingVerifiedState(
+            "verified local conversation_coords missing",
+        ));
+    }
+    let roster = stored_roster.and_then(Value::as_object).ok_or(
+        LocalLeaveDecisionError::MissingVerifiedState("verified local roster missing"),
+    )?;
+    let Some(own) = roster.get(own_did) else {
+        return Err(LocalLeaveDecisionError::NotActiveParticipant);
+    };
+    let own_status = own["status"].as_str();
+    if !matches!(own_status, Some("active" | "pending")) {
+        return Err(LocalLeaveDecisionError::NotActiveParticipant);
+    }
+    let active_admin = own_status == Some("active") && own["role"].as_str() == Some("admin");
+    let active_participant_count = roster
+        .values()
+        .filter(|row| matches!(row["status"].as_str(), Some("active" | "pending")))
+        .count();
+    let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
+    if kind == "group" && !close && active_admin {
+        let another_active_admin = roster.iter().any(|(did, row)| {
+            did != own_did
+                && row["status"].as_str() == Some("active")
+                && row["role"].as_str() == Some("admin")
+        });
+        if !another_active_admin {
+            return Err(LocalLeaveDecisionError::LastAdminCannotLeave);
+        }
+    }
+    if close {
+        Ok(LocalLeaveAction::CloseConversation {
+            conversation_kind: kind.to_owned(),
+        })
+    } else if own_leaf_count == 0 {
+        Ok(LocalLeaveAction::ZeroLeafLeave)
+    } else {
+        Ok(LocalLeaveAction::DurableLeaveRequest)
+    }
+}
+
+/// Returns `true` only when `record` is an uncancelled verified `LeaveRequest` record for
+/// `(cid, leave_request_id, own_did)` whose canonical `prior` coordinate equals
+/// `canonical_local_coords`.
+pub fn matches_verified_own_pending_leave(
+    record: &VerifiedLeaveRequestRecord,
+    cid: &str,
+    leave_request_id: &str,
+    own_did: &str,
+    canonical_record_prior: &Value,
+    canonical_local_coords: &Value,
+) -> bool {
+    !record.cancelled
+        && record.seq > 0
+        && record.conversation_id == cid
+        && record.leave_request_id == leave_request_id
+        && record.requester_did == own_did
+        && canonical_record_prior == canonical_local_coords
+}
+
+/// Validate that a pending group leave request hint may be fulfilled by signing a
+/// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
+/// verified `VerifiedLeaveRequestRecord`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_outbound_leave_fulfillment(
+    cid: &str,
+    local_conversation_kind: Option<&str>,
+    local_coords: Option<&Value>,
+    stored_roster: Option<&Value>,
+    own_did: &str,
+    requester_did: &str,
+    leave_request_id: &str,
+    verified_record: Option<&VerifiedLeaveRequestRecord>,
+    canonical_record_prior: Option<&Value>,
+) -> Result<(), CommitAuthError> {
+    if local_conversation_kind != Some("group") {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment requires verified local group conversation_kind".into(),
+        ));
+    }
+    let coords = local_coords.ok_or_else(|| {
+        CommitAuthError::Rejected(
+            "outbound leave fulfillment requires verified local conversation_coords".into(),
+        )
+    })?;
+    if coords["lifecycle"].as_str() != Some("active") {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment requires active local conversation_coords".into(),
+        ));
+    }
+    if requester_did.is_empty() || requester_did == own_did {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment cannot target self or empty requester".into(),
+        ));
+    }
+    if leave_request_id.is_empty() {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment missing leaveRequestId".into(),
+        ));
+    }
+    let roster = stored_roster.and_then(Value::as_object).ok_or_else(|| {
+        CommitAuthError::RosterUnverified {
+            conversation_id: cid.to_owned(),
+        }
+    })?;
+    let Some(req_row) = roster.get(requester_did) else {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "requester is not in verified local roster".into(),
+        ));
+    };
+    if req_row["status"].as_str() != Some("active") {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "requester is not an active participant in verified local roster".into(),
+        ));
+    }
+    if req_row["role"].as_str() == Some("admin") {
+        let other_active_admin = roster.iter().any(|(did, row)| {
+            did != requester_did
+                && row["status"].as_str() == Some("active")
+                && row["role"].as_str() == Some("admin")
+        });
+        if !other_active_admin {
+            return Err(CommitAuthError::InsufficientPermissions(
+                "outbound leave fulfillment cannot remove the sole active admin".into(),
+            ));
+        }
+    }
+    let record = verified_record.ok_or_else(|| {
+        CommitAuthError::InsufficientPermissions(format!(
+            "outbound leave fulfillment `{leave_request_id}` has no verified LeaveRequest record"
+        ))
+    })?;
+    if record.cancelled
+        || record.seq <= 0
+        || record.conversation_id != cid
+        || record.leave_request_id != leave_request_id
+        || record.requester_did != requester_did
+    {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "outbound leave fulfillment does not match an active verified LeaveRequest record"
+                .into(),
+        ));
+    }
+    if canonical_record_prior != Some(coords) {
+        return Err(CommitAuthError::Rejected(
+            "verified LeaveRequest prior coordinate does not match local conversation_coords"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,5 +2187,331 @@ mod tests {
                 "expected blob_id `{bad:?}` to be rejected"
             );
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn decide_local_leave_action_gates_close_and_leave_on_verified_local_state() {
+        let active_coords = json!({
+            "conversationId": "00000000-0000-4000-8000-000000000101",
+            "generation": 1,
+            "stateVersion": 2,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let superseded_coords = json!({
+            "conversationId": "00000000-0000-4000-8000-000000000101",
+            "generation": 1,
+            "stateVersion": 3,
+            "epoch": 1,
+            "lifecycle": "superseded",
+        });
+        let multi_member_sole_admin = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+        let multi_member_two_admins = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+        });
+        let solo_admin_group = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "removed", "role": "member" },
+        });
+        let direct_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "member" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+
+        // Locally closed or locally superseded -> AlreadyClosed
+        assert_eq!(
+            decide_local_leave_action(true, None, None, None, "did:plc:alice", 1),
+            Ok(LocalLeaveAction::AlreadyClosed)
+        );
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&superseded_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::AlreadyClosed)
+        );
+
+        // Missing verified local state -> MissingVerifiedState (never closes)
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                None,
+                Some(&active_coords),
+                Some(&direct_roster),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                None,
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                None,
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+
+        // Multi-member group sole admin -> LastAdminCannotLeave
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_sole_admin),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::LastAdminCannotLeave)
+        );
+
+        // Multi-member group with another admin & 1 leaf -> DurableLeaveRequest
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::DurableLeaveRequest)
+        );
+
+        // Multi-member group with 0 own leaves -> ZeroLeafLeave
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                0
+            ),
+            Ok(LocalLeaveAction::ZeroLeafLeave)
+        );
+
+        // Solo admin in 1-active-member group -> CloseConversation
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&solo_admin_group),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::CloseConversation {
+                conversation_kind: "group".into()
+            })
+        );
+
+        // Direct conversation -> CloseConversation
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("direct"),
+                Some(&active_coords),
+                Some(&direct_roster),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::CloseConversation {
+                conversation_kind: "direct".into()
+            })
+        );
+
+        // Not active in verified roster -> NotActiveParticipant (never closes)
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&solo_admin_group),
+                "did:plc:bob",
+                0
+            ),
+            Err(LocalLeaveDecisionError::NotActiveParticipant)
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_outbound_leave_fulfillment_requires_verified_uncancelled_record_and_local_state() {
+        let cid = "00000000-0000-4000-8000-000000000202";
+        let req_id = "00000000-0000-4000-8000-000000000909";
+        let coords = json!({
+            "conversationId": cid,
+            "generation": 1,
+            "stateVersion": 2,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let stale_coords = json!({
+            "conversationId": cid,
+            "generation": 1,
+            "stateVersion": 1,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+        let valid_record = VerifiedLeaveRequestRecord {
+            conversation_id: cid.into(),
+            leave_request_id: req_id.into(),
+            requester_did: "did:plc:bob".into(),
+            prior: coords.clone(),
+            seq: 5,
+            cancelled: false,
+        };
+
+        // Valid verified uncancelled record in a group passes.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_ok());
+
+        // Missing verified record rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Cancelled record rejects.
+        let mut cancelled = valid_record.clone();
+        cancelled.cancelled = true;
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&cancelled),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Mismatched coordinate rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&stale_coords),
+        )
+        .is_err());
+
+        // Non-group conversation kind rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("direct"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Sole active admin requester rejects.
+        let bob_sole_admin = json!({
+            "did:plc:alice": { "status": "active", "role": "member" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+        });
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&bob_sole_admin),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Pending leave match helper rejects cancelled or wrong requester/coordinate.
+        assert!(matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &cancelled,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:alice",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &stale_coords,
+            &coords,
+        ));
     }
 }

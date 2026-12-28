@@ -388,50 +388,66 @@ pub fn catbird_mls_get_profiles(
             return Err(js_err!("profile request exceeded the item ceiling"));
         }
 
+        use futures_util::stream::{self, StreamExt};
+
+        const PROFILE_CHUNK_CONCURRENCY: usize = 3;
         let client = reqwest::Client::new();
+        let chunks: Vec<Vec<String>> = dids.chunks(25).map(|chunk| chunk.to_vec()).collect();
         let mut profiles = Vec::with_capacity(dids.len());
-        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Chunking
-        // here also gives callers a deterministic item ceiling per HTTP request.
-        for chunk in dids.chunks(25) {
-            let mut url =
-                reqwest::Url::parse("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles")
-                    .map_err(|e| js_err!("URL parse error: {}", e))?;
-            for did in chunk {
-                url.query_pairs_mut().append_pair("actors", did);
-            }
-
-            let out = crate::wasm_client_sync::send_bounded_http(
-                client.get(url),
-                crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
-                crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-                crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-            )
-            .await
-            .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
-
-            if !(200..300).contains(&out.status) {
-                return Err(js_err!("Profile fetch failed: {}", out.status));
-            }
-
-            let data: serde_json::Value = serde_json::from_slice(&out.body)
-                .map_err(|e| js_err!("Profile parse failed: {}", e))?;
-
-            if let Some(arr) = data["profiles"].as_array() {
-                if arr.len() > 25 {
-                    return Err(js_err!(
-                        "Profile response exceeded the 25-item page ceiling"
-                    ));
+        // app.bsky.actor.getProfiles has a hard 25-actor request limit. Bounded
+        // concurrent chunking avoids serial round-trips without overloading AppView.
+        let mut chunk_stream = stream::iter(chunks.into_iter().map(|chunk| {
+            let client = client.clone();
+            async move {
+                let mut url = reqwest::Url::parse(
+                    "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfiles",
+                )
+                .map_err(|e| js_err!("URL parse error: {}", e))?;
+                for did in &chunk {
+                    url.query_pairs_mut().append_pair("actors", did);
                 }
-                if profiles.len().saturating_add(arr.len()) > MAX_CONVERSATION_ITEMS {
-                    return Err(js_err!("profile results exceeded the item ceiling"));
+
+                let out = crate::wasm_client_sync::send_bounded_http(
+                    client.get(url),
+                    crate::security_policy::MAX_PUBLIC_API_RESPONSE_BYTES,
+                    crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+                    crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+                )
+                .await
+                .map_err(|e| js_err!("Profile fetch failed: {}", e))?;
+
+                if !(200..300).contains(&out.status) {
+                    return Err(js_err!("Profile fetch failed: {}", out.status));
                 }
-                profiles.extend(arr.iter().map(|p| ProfileView {
-                    did: p["did"].as_str().unwrap_or("").to_string(),
-                    handle: p["handle"].as_str().unwrap_or("").to_string(),
-                    display_name: p["displayName"].as_str().map(str::to_string),
-                    avatar: p["avatar"].as_str().map(str::to_string),
-                }));
+
+                let data: serde_json::Value = serde_json::from_slice(&out.body)
+                    .map_err(|e| js_err!("Profile parse failed: {}", e))?;
+
+                let mut chunk_profiles = Vec::new();
+                if let Some(arr) = data["profiles"].as_array() {
+                    if arr.len() > 25 {
+                        return Err(js_err!(
+                            "Profile response exceeded the 25-item page ceiling"
+                        ));
+                    }
+                    chunk_profiles.extend(arr.iter().map(|p| ProfileView {
+                        did: p["did"].as_str().unwrap_or("").to_string(),
+                        handle: p["handle"].as_str().unwrap_or("").to_string(),
+                        display_name: p["displayName"].as_str().map(str::to_string),
+                        avatar: p["avatar"].as_str().map(str::to_string),
+                    }));
+                }
+                Ok::<Vec<ProfileView>, JsValue>(chunk_profiles)
             }
+        }))
+        .buffered(PROFILE_CHUNK_CONCURRENCY);
+
+        while let Some(chunk_res) = chunk_stream.next().await {
+            let chunk_profiles = chunk_res?;
+            if profiles.len().saturating_add(chunk_profiles.len()) > MAX_CONVERSATION_ITEMS {
+                return Err(js_err!("profile results exceeded the item ceiling"));
+            }
+            profiles.extend(chunk_profiles);
         }
 
         to_js(&profiles)

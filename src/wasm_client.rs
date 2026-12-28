@@ -251,6 +251,12 @@ pub(crate) struct CachedPdsDeviceKeys {
     pub(crate) verified_at_ms: i64,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CachedGroupPartridgeFloors {
+    pub(crate) by_root_did:
+        HashMap<String, Result<catbird_mls::client::PartridgeEpochFloorExt, String>>,
+}
+
 /// Only rooms currently being read or awaited need a lock. HTTP views of this client share it.
 #[derive(Clone, Default)]
 pub(crate) struct RoomSyncLocks(
@@ -292,6 +298,8 @@ pub struct WasmMlsClient {
     /// it. Taken after `archive_flush` only with `try_lock`: its holders may flush.
     pub(crate) recovery_changes: Rc<futures_util::lock::Mutex<()>>,
     pub(crate) epoch_roster_cache: RefCell<HashMap<(Vec<u8>, i64), CachedEpochRoster>>,
+    pub(crate) peer_floor_cache: Rc<RefCell<HashMap<(Vec<u8>, i64), CachedGroupPartridgeFloors>>>,
+    pub(crate) peer_floor_group_loads: Rc<std::cell::Cell<u64>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
     pub(crate) service_auth_pool: Rc<RefCell<ServiceAuthTokenPool>>,
@@ -399,6 +407,7 @@ impl WasmMlsClient {
         *self.pending_otc_initiator.borrow_mut() = None;
         *self.pending_otc_offer_digits.borrow_mut() = None;
         self.epoch_roster_cache.borrow_mut().clear();
+        self.peer_floor_cache.borrow_mut().clear();
         self.last_read_states.borrow_mut().clear();
     }
 
@@ -1276,7 +1285,7 @@ impl WasmMlsClient {
 
     #[wasm_bindgen(js_name = flushLabyrinthQueue)]
     pub async fn flush_labyrinth_queue(&self) -> Result<u32, JsValue> {
-        self.flush_labyrinth_queue_impl()
+        self.flush_labyrinth_queue_impl(None)
             .await
             .map_err(mls_to_js_err)
     }
@@ -1676,6 +1685,33 @@ impl WasmMlsClient {
         self.epoch_roster_cache
             .borrow_mut()
             .retain(|(gid, _), _| gid.as_slice() != group_id);
+        self.peer_floor_cache
+            .borrow_mut()
+            .retain(|(gid, _), _| gid.as_slice() != group_id);
+    }
+
+    #[doc(hidden)]
+    pub fn peer_floor_group_load_count(&self) -> u64 {
+        self.peer_floor_group_loads.get()
+    }
+
+    #[doc(hidden)]
+    pub async fn flush_labyrinth_queue_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<u32, JsValue> {
+        self.flush_labyrinth_queue_impl(Some(conversation_id))
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[doc(hidden)]
+    pub fn test_backend(&self) -> Rc<SqliteConn> {
+        self.db
+            .as_ref()
+            .expect("WasmMlsClient handle is open")
+            .backend()
+            .clone()
     }
 
     pub(crate) fn cached_epoch_roster(
@@ -1813,6 +1849,8 @@ impl WasmMlsClient {
             archive_flush: Rc::default(),
             recovery_changes: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
             service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
@@ -2609,7 +2647,7 @@ pub fn wasm_parse_qr_rendezvous_payload(qr_json: String) -> Result<JsValue, JsVa
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::rc::Rc;
 
@@ -2693,6 +2731,8 @@ mod tests {
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
             service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),

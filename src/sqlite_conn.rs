@@ -72,19 +72,248 @@ fn sqlite_nonneg_usize(raw: i32) -> usize {
     usize::try_from(raw).unwrap_or(0)
 }
 
-/// RAII guard finalizing a prepared `sqlite3_stmt*` on every normal or early-error exit path.
-struct PreparedStmt(*mut sqlite3_stmt);
+const STMT_CACHE_MAX_ENTRIES: usize = 128;
+const DELETE_BATCH_MAX_VARS: usize = 500;
+const LABYRINTH_QUEUE_ORDER_INDEXES_MARKER_KEY: &str = "browser.labyrinth_queue_order_indexes_v1";
+const LABYRINTH_QUEUE_ORDER_INDEXES_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_convo_order \
+    ON labyrinth_queue (conversation_id, seq ASC, created_at_ms ASC, item_id ASC); \
+CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_global_order \
+    ON labyrinth_queue (seq ASC, created_at_ms ASC, item_id ASC);";
 
-impl Drop for PreparedStmt {
+/// Compute the smallest byte slice strictly greater than all byte slices
+/// starting with `prefix` under lexicographical (`memcmp`) ordering.
+///
+/// Carries leftward over trailing `0xFF` bytes, returning `None` when `prefix`
+/// is empty or consists solely of `0xFF` bytes (callers fall back to `>= ?1`).
+#[doc(hidden)]
+pub fn prefix_upper_bound_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = prefix.to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0xFF {
+            bytes.push(last + 1);
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Compute the smallest valid UTF-8 string strictly greater than all UTF-8
+/// strings starting with `prefix` under SQLite's `BINARY` (memcmp) collation.
+///
+/// Because UTF-8 preserves Unicode scalar ordering, incrementing the last
+/// scalar value (skipping the UTF-16 surrogate gap and carrying over
+/// `char::MAX`) yields an exact exclusive upper bound for all UTF-8 strings
+/// sharing `prefix`. Returns `None` if `prefix` is empty or all `char::MAX`.
+#[doc(hidden)]
+pub fn prefix_upper_bound_str(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let next_code = match u32::from(last) {
+            0xD7FF => Some(0xE000),
+            0x10_FFFF => None,
+            code => Some(code + 1),
+        };
+        if let Some(next_ch) = next_code.and_then(char::from_u32) {
+            chars.push(next_ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// Single RAII owner for every prepared `sqlite3_stmt*` (both cached and uncached).
+///
+/// Unconditionally resets and clears bindings on every exit path (normal, error, or panic)
+/// so any `SQLITE_STATIC` borrowed slices are released before leaving scope. If `sql_key`
+/// is `Some` and the bounded `stmt_cache` has capacity without an existing entry, the
+/// statement is returned to `stmt_cache`; otherwise it is finalized via `sqlite3_finalize`.
+struct PreparedStmt<'conn, 'bind> {
+    conn: &'conn SqliteConn,
+    sql_key: Option<String>,
+    stmt: *mut sqlite3_stmt,
+    _bound: std::marker::PhantomData<(&'bind str, &'bind [u8])>,
+}
+
+impl Drop for PreparedStmt<'_, '_> {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was produced by a successful `sqlite3_prepare_v2` call, is owned
-            // exclusively by this `PreparedStmt`, and is finalized at most once on drop.
+        if self.stmt.is_null() {
+            return;
+        }
+        // SAFETY: `self.stmt` is a live `sqlite3_stmt*` owned exclusively by this guard
+        // for the lifetime of `&'conn SqliteConn`. Resetting and clearing bindings releases
+        // any `SQLITE_STATIC` borrowed pointers before the caller's `'bind` slices end.
+        unsafe {
+            sqlite3_reset(self.stmt);
+            sqlite3_clear_bindings(self.stmt);
+        }
+        let Some(key) = self.sql_key.take() else {
+            // SAFETY: Uncached statement is exclusively owned by this guard and finalized once.
             unsafe {
-                sqlite3_finalize(self.0);
+                sqlite3_finalize(self.stmt);
+            }
+            return;
+        };
+        let mut cache = self.conn.stmt_cache.borrow_mut();
+        if cache.len() < STMT_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+            cache.insert(key, self.stmt);
+        } else {
+            drop(cache);
+            // SAFETY: Statement is not in `stmt_cache` and is exclusively owned by this guard.
+            unsafe {
+                sqlite3_finalize(self.stmt);
             }
         }
     }
+}
+
+/// Typed column reader for a `PreparedStmt` positioned on `SQLITE_ROW`.
+struct SqliteRow<'a> {
+    stmt: *mut sqlite3_stmt,
+    _lifetime: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> SqliteRow<'a> {
+    #[inline]
+    fn from_stmt(stmt: &'a PreparedStmt<'_, '_>) -> Self {
+        Self {
+            stmt: stmt.stmt,
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn text_opt(&self, col: i32) -> Option<String> {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`. Calling `sqlite3_column_text`
+        // before `sqlite3_column_bytes` follows SQLite's pointer-stability rule.
+        let ptr = unsafe { sqlite3_column_text(self.stmt, col) };
+        if ptr.is_null() {
+            return None;
+        }
+        let len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.stmt, col) });
+        if len == 0 {
+            return Some(String::new());
+        }
+        // SAFETY: `ptr` is non-null and valid for `len` bytes until the next step/reset.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    #[inline]
+    fn text(&self, col: i32) -> String {
+        self.text_opt(col).unwrap_or_default()
+    }
+
+    #[inline]
+    fn blob_opt(&self, col: i32) -> Option<Vec<u8>> {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        if unsafe { sqlite3_column_type(self.stmt, col) } == SQLITE_NULL {
+            return None;
+        }
+        let blob_ptr = unsafe { sqlite3_column_blob(self.stmt, col) };
+        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(self.stmt, col) });
+        if blob_ptr.is_null() || blob_len == 0 {
+            Some(Vec::new())
+        } else {
+            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len > 0` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
+            Some(slice.to_vec())
+        }
+    }
+
+    #[inline]
+    fn blob(&self, col: i32) -> Vec<u8> {
+        self.blob_opt(col).unwrap_or_default()
+    }
+
+    #[inline]
+    fn i64(&self, col: i32) -> i64 {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        unsafe { sqlite3_column_int64(self.stmt, col) }
+    }
+
+    #[inline]
+    fn i64_strict_opt(&self, col: i32) -> Result<Option<i64>, WasmSqliteError> {
+        // SAFETY: `self.stmt` is positioned on `SQLITE_ROW`.
+        match unsafe { sqlite3_column_type(self.stmt, col) } {
+            SQLITE_NULL => Ok(None),
+            SQLITE_INTEGER => Ok(Some(unsafe { sqlite3_column_int64(self.stmt, col) })),
+            SQLITE_TEXT => {
+                let raw = self.text(col);
+                raw.parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| WasmSqliteError::Serialization(format!("invalid integer: {raw}")))
+            }
+            other => Err(WasmSqliteError::Serialization(format!(
+                "unexpected SQLite column type {other} for integer column {col}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn bool(&self, col: i32) -> bool {
+        self.i64(col) != 0
+    }
+}
+
+#[inline]
+fn bind_text_static(
+    conn: &SqliteConn,
+    stmt: *mut sqlite3_stmt,
+    idx: i32,
+    val: &str,
+) -> Result<(), WasmSqliteError> {
+    if val.as_bytes().contains(&0) {
+        return Err(WasmSqliteError::Serialization(
+            "text parameter contains interior NUL byte".into(),
+        ));
+    }
+    let val_len = sqlite_len_i32(val.len())?;
+    // SAFETY: `stmt` is a live prepared statement; `val` is borrowed for `'bind` and bindings
+    // are cleared by `PreparedStmt::drop` before `val` can go out of scope.
+    // Rust `&str::as_ptr()` is always non-null even when `val_len == 0`, so empty strings
+    // bind as `""` rather than SQL `NULL`.
+    let ret =
+        unsafe { sqlite3_bind_text(stmt, idx, val.as_ptr().cast(), val_len, SQLITE_STATIC()) };
+    if ret != SQLITE_OK {
+        return Err(conn.last_error(ret));
+    }
+    Ok(())
+}
+
+#[inline]
+fn bind_int64(
+    conn: &SqliteConn,
+    stmt: *mut sqlite3_stmt,
+    idx: i32,
+    val: i64,
+) -> Result<(), WasmSqliteError> {
+    // SAFETY: `stmt` is a live prepared statement.
+    let ret = unsafe { sqlite3_bind_int64(stmt, idx, val) };
+    if ret != SQLITE_OK {
+        return Err(conn.last_error(ret));
+    }
+    Ok(())
+}
+
+#[inline]
+fn bind_blob_static(
+    conn: &SqliteConn,
+    stmt: *mut sqlite3_stmt,
+    idx: i32,
+    val: &[u8],
+) -> Result<(), WasmSqliteError> {
+    let val_len = sqlite_len_i32(val.len())?;
+    // SAFETY: `stmt` is a live prepared statement; `val` is borrowed for the entire
+    // execution of `stmt` and bindings are cleared before `val` can go out of scope.
+    // Rust `&[u8]::as_ptr()` is always non-null even when `val_len == 0`, so empty slices
+    // bind as `X''` rather than SQL `NULL`.
+    let ret =
+        unsafe { sqlite3_bind_blob(stmt, idx, val.as_ptr().cast(), val_len, SQLITE_STATIC()) };
+    if ret != SQLITE_OK {
+        return Err(conn.last_error(ret));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +327,9 @@ impl Drop for PreparedStmt {
 pub struct SqliteConn {
     db: *mut sqlite3,
     db_path: String,
+    stmt_cache: std::cell::RefCell<std::collections::HashMap<String, *mut sqlite3_stmt>>,
+    stmt_cache_hits: std::cell::Cell<u64>,
+    stmt_cache_misses: std::cell::Cell<u64>,
 }
 
 thread_local! {
@@ -1023,6 +1255,9 @@ impl SqliteConn {
         let conn = Self {
             db,
             db_path: db_path.to_owned(),
+            stmt_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            stmt_cache_hits: std::cell::Cell::new(0),
+            stmt_cache_misses: std::cell::Cell::new(0),
         };
 
         // Canonical WASM sqlite3mc pragma order:
@@ -1042,6 +1277,9 @@ impl SqliteConn {
         let pragma_res = conn.exec_raw_secret(&init_pragmas);
         drop(init_pragmas);
         pragma_res?;
+        // Keep temporary B-trees in RAM and give the page cache 16 MiB so OPFS SAH
+        // reads/sorts avoid redundant encrypted page reads without altering durability.
+        conn.exec_raw("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;")?;
         // Force key validation now, before callers can reserve remote work.
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
         // Ensure the unified 15-table schema (`Spec §6.1`) and enforce the
@@ -1050,6 +1288,23 @@ impl SqliteConn {
         conn.rewrite_legacy_space_uris_on_open()?;
 
         Ok(conn)
+    }
+
+    /// Test-only inspection hook for statement cache size and `(hits, misses)` counters.
+    #[doc(hidden)]
+    pub fn stmt_cache_stats_for_test(&self) -> (usize, u64, u64) {
+        (
+            self.stmt_cache.borrow().len(),
+            self.stmt_cache_hits.get(),
+            self.stmt_cache_misses.get(),
+        )
+    }
+
+    /// Test-only inspection hook returning `sqlite3_total_changes` on this connection.
+    #[doc(hidden)]
+    pub fn total_changes_for_test(&self) -> i32 {
+        // SAFETY: `self.db` is a valid open `sqlite3*` handle for the lifetime of `self`.
+        unsafe { sqlite3_total_changes(self.db) }
     }
 
     /// Open `db_path`, or if it belongs to an unsupported pre-cutover generation
@@ -1072,43 +1327,57 @@ impl SqliteConn {
     }
 
     fn count_user_tables(&self) -> Result<usize, WasmSqliteError> {
-        let rows = self.query_text(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            &[],
-            1,
-        )?;
-        let count = rows
-            .first()
-            .and_then(|row| row.first())
-            .and_then(|cell| cell.as_deref())
-            .and_then(|raw| raw.parse::<usize>().ok())
+        let count = self
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                &[],
+                &[],
+                |row| Ok(row.i64(0)),
+            )?
             .unwrap_or(0);
-        Ok(count)
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     fn count_unified_schema_tables(&self) -> Result<usize, WasmSqliteError> {
-        let mut count = 0usize;
-        for table in crate::protocol::UNIFIED_SCHEMA_TABLES {
-            if self.exists(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                &[(1, table)],
-            )? {
-                count += 1;
-            }
-        }
-        Ok(count)
+        const _: () = assert!(crate::protocol::UNIFIED_SCHEMA_TABLE_COUNT == 15);
+        let t = crate::protocol::UNIFIED_SCHEMA_TABLES;
+        let params: [(i32, &str); 15] = [
+            (1, t[0]),
+            (2, t[1]),
+            (3, t[2]),
+            (4, t[3]),
+            (5, t[4]),
+            (6, t[5]),
+            (7, t[6]),
+            (8, t[7]),
+            (9, t[8]),
+            (10, t[9]),
+            (11, t[10]),
+            (12, t[11]),
+            (13, t[12]),
+            (14, t[13]),
+            (15, t[14]),
+        ];
+        let count = self
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                &params,
+                &[],
+                |row| Ok(row.i64(0)),
+            )?
+            .unwrap_or(0);
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     fn read_account_meta_raw(&self, key: &str) -> Result<Option<String>, WasmSqliteError> {
-        let rows = self.query_text(
+        self.query_row(
             "SELECT value_json FROM account_meta WHERE key = ?1",
             &[(1, key)],
-            1,
-        )?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|mut row| row.pop().flatten()))
+            &[],
+            |row| Ok(row.text_opt(0)),
+        )
+        .map(Option::flatten)
     }
 
     fn stamp_local_state_generation(&self) -> Result<(), WasmSqliteError> {
@@ -1128,6 +1397,25 @@ impl SqliteConn {
             ],
         )?;
         Ok(())
+    }
+
+    fn ensure_labyrinth_queue_order_indexes_on_open(&self) -> Result<(), WasmSqliteError> {
+        if self
+            .read_account_meta_raw(LABYRINTH_QUEUE_ORDER_INDEXES_MARKER_KEY)?
+            .as_deref()
+            == Some("1")
+        {
+            return Ok(());
+        }
+        self.transaction(|| -> Result<(), WasmSqliteError> {
+            self.exec_raw("UPDATE labyrinth_queue SET seq = 0 WHERE seq < 0;")?;
+            self.exec_raw(LABYRINTH_QUEUE_ORDER_INDEXES_DDL)?;
+            self.exec_with_text_params(
+                "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, '1', 0)",
+                &[(1, LABYRINTH_QUEUE_ORDER_INDEXES_MARKER_KEY)],
+            )?;
+            Ok(())
+        })
     }
 
     fn enforce_local_state_generation_on_open(&self) -> Result<(), WasmSqliteError> {
@@ -1152,7 +1440,12 @@ impl SqliteConn {
             crate::protocol::LocalStateOpenAction::InitializeAndStamp => {
                 self.transaction(|| -> Result<(), WasmSqliteError> {
                     self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+                    self.exec_raw(LABYRINTH_QUEUE_ORDER_INDEXES_DDL)?;
                     self.stamp_local_state_generation()?;
+                    self.exec_with_text_params(
+                        "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, '1', 0)",
+                        &[(1, LABYRINTH_QUEUE_ORDER_INDEXES_MARKER_KEY)],
+                    )?;
                     let verified_format =
                         self.read_account_meta_raw(crate::protocol::LOCAL_STATE_FORMAT_KEY)?;
                     let verified_generation =
@@ -1167,7 +1460,7 @@ impl SqliteConn {
                 })?;
             }
             crate::protocol::LocalStateOpenAction::OpenExisting => {
-                self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+                self.ensure_labyrinth_queue_order_indexes_on_open()?;
             }
         }
         Ok(())
@@ -1178,6 +1471,14 @@ impl SqliteConn {
     /// commit together, so an interrupted run starts again on the next open.
     /// TODO: remove before beta.
     fn rewrite_legacy_space_uris_on_open(&self) -> Result<(), WasmSqliteError> {
+        if self
+            .read_account_meta_raw(
+                catbird_mls::storage::space_uri_rewrite::SPACE_URI_REWRITE_MARKER_KEY,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
         self.transaction(|| {
             self.rewrite_legacy_space_uris(0)
                 .map_err(|e| WasmSqliteError::Serialization(e.to_string()))
@@ -1229,6 +1530,9 @@ impl SqliteConn {
         let conn = Self {
             db,
             db_path: ":memory:".to_owned(),
+            stmt_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            stmt_cache_hits: std::cell::Cell::new(0),
+            stmt_cache_misses: std::cell::Cell::new(0),
         };
         let init_pragmas = Zeroizing::new(catbird_mls::storage::wasm_sqlite3mc_init_pragmas(
             &key_bytes,
@@ -1238,7 +1542,12 @@ impl SqliteConn {
         drop(init_pragmas);
         conn.exec_raw("SELECT count(*) FROM sqlite_master;")?;
         conn.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)?;
+        conn.exec_raw(LABYRINTH_QUEUE_ORDER_INDEXES_DDL)?;
         conn.stamp_local_state_generation()?;
+        conn.exec_with_text_params(
+            "INSERT OR REPLACE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, '1', 0)",
+            &[(1, LABYRINTH_QUEUE_ORDER_INDEXES_MARKER_KEY)],
+        )?;
         Ok(conn)
     }
 
@@ -1355,29 +1664,23 @@ impl SqliteConn {
         self.kv_delete_scoped(1, "", storage_key)
     }
 
-    /// Scoped read on `(version, scope, key_bytes)` in unified `openmls_kv`.
-    pub fn kv_get_scoped(
-        &self,
-        version: u16,
-        scope: &str,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let sql = c"SELECT value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3";
-        let c_scope =
-            CString::new(scope).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let scope_len = sqlite_len_i32(scope.len())?;
-        let key_len = sqlite_len_i32(key.len())?;
+    /// Compile `sql` into a raw `sqlite3_stmt*` using byte slices (no `CString` allocation),
+    /// rejecting interior NUL bytes to preserve legacy `CString::new` error semantics.
+    fn prepare_raw(&self, sql: &str) -> Result<*mut sqlite3_stmt, WasmSqliteError> {
+        if sql.as_bytes().contains(&0) {
+            return Err(WasmSqliteError::Serialization(
+                "SQL contains interior NUL byte".into(),
+            ));
+        }
+        let sql_len = sqlite_len_i32(sql.len())?;
         let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `sql` is a static NUL-terminated CStr (`nByte = -1`),
+        // SAFETY: `self.db` is an open `sqlite3*`, `sql.as_ptr()` is valid for `sql_len` bytes,
         // and `&mut raw_stmt` is a valid out-pointer.
         let ret = unsafe {
             sqlite3_prepare_v2(
                 self.db,
                 sql.as_ptr().cast(),
-                -1,
+                sql_len,
                 &mut raw_stmt,
                 std::ptr::null_mut(),
             )
@@ -1385,48 +1688,212 @@ impl SqliteConn {
         if ret != SQLITE_OK || raw_stmt.is_null() {
             return Err(self.last_error(ret));
         }
-        let stmt = PreparedStmt(raw_stmt);
+        Ok(raw_stmt)
+    }
 
-        // SAFETY: `stmt.0` is a live prepared statement; `c_scope` (`scope_len` non-negative bytes)
-        // and `key` (`key_len` non-negative bytes) are valid buffers copied immediately by SQLite
-        // under `SQLITE_TRANSIENT`.
-        if unsafe { sqlite3_bind_int64(stmt.0, 1, version as i64) } != SQLITE_OK
-            || unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    2,
-                    c_scope.as_ptr().cast(),
-                    scope_len,
-                    sqlite_transient(),
-                )
-            } != SQLITE_OK
-            || unsafe {
-                sqlite3_bind_blob(stmt.0, 3, key.as_ptr().cast(), key_len, sqlite_transient())
-            } != SQLITE_OK
-        {
-            return Err(self.last_error(SQLITE_ERROR));
+    /// Check out a prepared statement from `self.stmt_cache`, or prepare it once via
+    /// `prepare_raw`.
+    fn prepare_cached<'conn, 'bind>(
+        &'conn self,
+        sql: &str,
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
+        if let Some(stmt) = self.stmt_cache.borrow_mut().remove(sql) {
+            self.stmt_cache_hits
+                .set(self.stmt_cache_hits.get().saturating_add(1));
+            return Ok(PreparedStmt {
+                conn: self,
+                sql_key: Some(sql.to_owned()),
+                stmt,
+                _bound: std::marker::PhantomData,
+            });
         }
+        let raw_stmt = self.prepare_raw(sql)?;
+        self.stmt_cache_misses
+            .set(self.stmt_cache_misses.get().saturating_add(1));
+        Ok(PreparedStmt {
+            conn: self,
+            sql_key: Some(sql.to_owned()),
+            stmt: raw_stmt,
+            _bound: std::marker::PhantomData,
+        })
+    }
 
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step == SQLITE_ROW {
-            // SAFETY: Column 0 is valid while `stmt.0` is positioned on `SQLITE_ROW`; calling
-            // `sqlite3_column_blob` before `sqlite3_column_bytes` follows SQLite's conversion
-            // ordering rule so `blob_ptr` stays valid for `blob_len` bytes until `stmt` drops.
-            let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, 0) };
-            let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, 0) });
-            if blob_ptr.is_null() || blob_len == 0 {
-                Ok(Some(Vec::new()))
+    /// Prepare a one-shot statement that bypasses `stmt_cache` (used for dynamic
+    /// `IN (...)` batch deletes so variable placeholder counts never pollute the cache).
+    fn prepare_uncached<'conn, 'bind>(
+        &'conn self,
+        sql: &str,
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
+        let raw_stmt = self.prepare_raw(sql)?;
+        Ok(PreparedStmt {
+            conn: self,
+            sql_key: None,
+            stmt: raw_stmt,
+            _bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Prepare `sql` (reusing `self.stmt_cache`) and bind text, integer, and BLOB parameters
+    /// at their 1-based indices using `SQLITE_STATIC` for borrowed slices.
+    fn prepare_and_bind<'conn, 'bind>(
+        &'conn self,
+        sql: &str,
+        text_params: &[(i32, &'bind str)],
+        int_params: &[(i32, i64)],
+        blob_params: &[(i32, &'bind [u8])],
+    ) -> Result<PreparedStmt<'conn, 'bind>, WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        let stmt = self.prepare_cached(sql)?;
+        for &(idx, val) in text_params {
+            bind_text_static(self, stmt.stmt, idx, val)?;
+        }
+        for &(idx, val) in int_params {
+            bind_int64(self, stmt.stmt, idx, val)?;
+        }
+        for &(idx, val) in blob_params {
+            bind_blob_static(self, stmt.stmt, idx, val)?;
+        }
+        Ok(stmt)
+    }
+
+    /// Execute a prepared and bound statement expected to complete with `SQLITE_DONE`.
+    fn exec_bound(&self, stmt: PreparedStmt<'_, '_>) -> Result<(), WasmSqliteError> {
+        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
+        let step = unsafe { sqlite3_step(stmt.stmt) };
+        if step != SQLITE_DONE {
+            return Err(self.last_error(step));
+        }
+        Ok(())
+    }
+
+    /// Step all rows from a prepared and bound statement, mapping each `SQLITE_ROW` via `read_row`.
+    fn step_rows<T>(
+        &self,
+        stmt: PreparedStmt<'_, '_>,
+        mut read_row: impl FnMut(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
+        let mut rows = Vec::new();
+        loop {
+            // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
+            let step = unsafe { sqlite3_step(stmt.stmt) };
+            if step == SQLITE_ROW {
+                let row = SqliteRow::from_stmt(&stmt);
+                rows.push(read_row(&row)?);
+            } else if step == SQLITE_DONE {
+                break;
             } else {
-                // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len > 0` bytes.
-                let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
-                Ok(Some(slice.to_vec()))
+                return Err(self.last_error(step));
             }
+        }
+        Ok(rows)
+    }
+
+    /// Step at most one row from a prepared and bound statement, mapping `SQLITE_ROW` via `read_row`.
+    fn step_one<T>(
+        &self,
+        stmt: PreparedStmt<'_, '_>,
+        read_row: impl FnOnce(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Option<T>, WasmSqliteError> {
+        // SAFETY: `stmt.stmt` is prepared and all parameters are bound.
+        let step = unsafe { sqlite3_step(stmt.stmt) };
+        if step == SQLITE_ROW {
+            let row = SqliteRow::from_stmt(&stmt);
+            Ok(Some(read_row(&row)?))
         } else if step == SQLITE_DONE {
             Ok(None)
         } else {
             Err(self.last_error(step))
         }
+    }
+
+    /// Execute a cached query and map each row through `decode` using typed column readers.
+    fn query_map<T>(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+        decode: impl FnMut(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_rows(stmt, decode)
+    }
+
+    /// Execute a cached query expecting at most one row and map it through `decode`.
+    fn query_row<T>(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+        decode: impl FnOnce(&SqliteRow<'_>) -> Result<T, WasmSqliteError>,
+    ) -> Result<Option<T>, WasmSqliteError> {
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_one(stmt, decode)
+    }
+
+    /// Execute an uncached `DELETE ... IN (...)` batch over `items` in chunks of at most
+    /// `DELETE_BATCH_MAX_VARS` total SQL bind variables.
+    fn exec_uncached_batch_delete(
+        &self,
+        prefix_sql: &str,
+        fixed_prefix_param: Option<&str>,
+        items: &[String],
+    ) -> Result<(), WasmSqliteError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        let first_item_idx = if fixed_prefix_param.is_some() { 2 } else { 1 };
+        let chunk_size = if fixed_prefix_param.is_some() {
+            DELETE_BATCH_MAX_VARS - 1
+        } else {
+            DELETE_BATCH_MAX_VARS
+        };
+        for chunk in items.chunks(chunk_size) {
+            let mut sql = String::with_capacity(prefix_sql.len() + chunk.len() * 5 + 2);
+            sql.push_str(prefix_sql);
+            sql.push('(');
+            for offset in 0..chunk.len() {
+                if offset > 0 {
+                    sql.push(',');
+                }
+                let param_idx = first_item_idx + offset;
+                use std::fmt::Write as _;
+                let _ = write!(&mut sql, "?{param_idx}");
+            }
+            sql.push(')');
+
+            let stmt = self.prepare_uncached(&sql)?;
+            if let Some(fixed) = fixed_prefix_param {
+                bind_text_static(self, stmt.stmt, 1, fixed)?;
+            }
+            for (offset, item) in chunk.iter().enumerate() {
+                let param_idx = i32::try_from(first_item_idx + offset).map_err(|_| {
+                    WasmSqliteError::Sqlite {
+                        code: SQLITE_RANGE,
+                        message: "batch delete parameter index overflow".into(),
+                    }
+                })?;
+                bind_text_static(self, stmt.stmt, param_idx, item)?;
+            }
+            self.exec_bound(stmt)?;
+        }
+        Ok(())
+    }
+
+    /// Scoped read on `(version, scope, key_bytes)` in unified `openmls_kv`.
+    pub fn kv_get_scoped(
+        &self,
+        version: u16,
+        scope: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
+        const SQL: &str =
+            "SELECT value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3";
+        let stmt =
+            self.prepare_and_bind(SQL, &[(2, scope)], &[(1, i64::from(version))], &[(3, key)])?;
+        self.step_one(stmt, |row| Ok(row.blob(0)))
     }
 
     /// Scoped upsert on `(version, scope, key_bytes, value_bytes)` in unified `openmls_kv`.
@@ -1440,7 +1907,7 @@ impl SqliteConn {
         self.exec_with_text_int_blob_params(
             "INSERT OR REPLACE INTO openmls_kv (version, scope, key_bytes, value_bytes) VALUES (?1, ?2, ?3, ?4)",
             &[(2, scope)],
-            &[(1, version as i64)],
+            &[(1, i64::from(version))],
             &[(3, key), (4, value)],
         )
     }
@@ -1455,7 +1922,7 @@ impl SqliteConn {
         self.exec_with_text_int_blob_params(
             "DELETE FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3",
             &[(2, scope)],
-            &[(1, version as i64)],
+            &[(1, i64::from(version))],
             &[(3, key)],
         )
     }
@@ -1466,17 +1933,12 @@ impl SqliteConn {
         version: u16,
         scope: &str,
     ) -> Result<Vec<Vec<u8>>, WasmSqliteError> {
-        let rows = self.query_text_int_blob(
+        self.query_map(
             "SELECT key_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 ORDER BY key_bytes ASC",
             &[(2, scope)],
-            &[(1, version as i64)],
-            1,
-            &[0],
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|mut r| r.pop().and_then(|(_, b)| b).unwrap_or_default())
-            .collect())
+            &[(1, i64::from(version))],
+            |row| Ok(row.blob(0)),
+        )
     }
 
     /// List all `(key_bytes, value_bytes)` in `(version, scope)` in unified `openmls_kv`.
@@ -1485,202 +1947,22 @@ impl SqliteConn {
         version: u16,
         scope: &str,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, WasmSqliteError> {
-        let rows = self.query_text_int_blob(
+        self.query_map(
             "SELECT key_bytes, value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 ORDER BY key_bytes ASC",
             &[(2, scope)],
-            &[(1, version as i64)],
-            2,
-            &[0, 1],
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let k = r.first().and_then(|(_, b)| b.clone()).unwrap_or_default();
-                let v = r.get(1).and_then(|(_, b)| b.clone()).unwrap_or_default();
-                (k, v)
-            })
-            .collect())
+            &[(1, i64::from(version))],
+            |row| Ok((row.blob(0), row.blob(1))),
+        )
     }
 
     /// Count all rows in `openmls_kv`.
     pub fn kv_count_all_rows(&self) -> Result<usize, WasmSqliteError> {
-        let rows = self.query_text("SELECT COUNT(*) FROM openmls_kv", &[], 1)?;
-        let count = rows
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|v| v.as_deref())
-            .and_then(|s| s.parse::<usize>().ok())
+        let count = self
+            .query_row("SELECT COUNT(*) FROM openmls_kv", &[], &[], |row| {
+                Ok(row.i64(0))
+            })?
             .unwrap_or(0);
-        Ok(count)
-    }
-
-    /// Prepare `sql` and bind text, integer, and BLOB parameters at their 1-based indices.
-    fn prepare_and_bind(
-        &self,
-        sql: &str,
-        text_params: &[(i32, &str)],
-        int_params: &[(i32, i64)],
-        blob_params: &[(i32, &[u8])],
-    ) -> Result<PreparedStmt, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in blob_params {
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
-            // and copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    idx,
-                    val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        Ok(stmt)
-    }
-
-    /// Execute a prepared and bound statement expected to complete with `SQLITE_DONE`.
-    fn exec_bound(&self, stmt: PreparedStmt) -> Result<(), WasmSqliteError> {
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
-    }
-
-    /// Read column `col` of the current `SQLITE_ROW` as an optional UTF-8 string.
-    ///
-    /// # Safety
-    /// `stmt` must be positioned on `SQLITE_ROW`.
-    unsafe fn read_text_column(stmt: &PreparedStmt, col: i32) -> Option<String> {
-        // SAFETY: Caller guarantees `stmt.0` is positioned on `SQLITE_ROW`; non-null
-        // `sqlite3_column_text` returns a NUL-terminated UTF-8 buffer valid until the next
-        // step/finalize.
-        let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-            let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-            Some(c_str.to_string_lossy().into_owned())
-        }
-    }
-
-    /// Read column `col` of the current `SQLITE_ROW` as a non-empty byte vector,
-    /// returning `None` when the column is SQL NULL or a zero-length BLOB.
-    ///
-    /// # Safety
-    /// `stmt` must be positioned on `SQLITE_ROW`.
-    unsafe fn read_blob_column(stmt: &PreparedStmt, col: i32) -> Option<Vec<u8>> {
-        // SAFETY: Caller guarantees `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob`
-        // precedes `sqlite3_column_bytes` per SQLite's pointer-stability rule.
-        let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, col) };
-        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, col) });
-        if blob_ptr.is_null() || blob_len == 0 {
-            None
-        } else {
-            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len > 0` bytes.
-            let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
-            Some(slice.to_vec())
-        }
-    }
-
-    /// Step all rows from a prepared and bound statement, mapping each `SQLITE_ROW` via `read_row`.
-    fn step_rows<T>(
-        &self,
-        stmt: PreparedStmt,
-        mut read_row: impl FnMut(&PreparedStmt) -> Result<T, WasmSqliteError>,
-    ) -> Result<Vec<T>, WasmSqliteError> {
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                rows.push(read_row(&stmt)?);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Shared text-row query helper for `query_text` and `query_text_mixed`.
-    fn query_text_rows(
-        &self,
-        sql: &str,
-        text_params: &[(i32, &str)],
-        int_params: &[(i32, i64)],
-        col_count: usize,
-    ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
-        self.step_rows(stmt, |stmt| {
-            let mut row = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let col = sqlite_col_idx(i)?;
-                // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
-                row.push(unsafe { Self::read_text_column(stmt, col) });
-            }
-            Ok(row)
-        })
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Prepare a SQL statement, bind text parameters, execute, and return nothing.
@@ -1740,7 +2022,7 @@ impl SqliteConn {
         params: &[(i32, &str)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        self.query_text_rows(sql, params, &[], col_count)
+        self.query_text_mixed(sql, params, &[], col_count)
     }
 
     /// Query rows with mixed text/int params. Returns column values as strings.
@@ -1751,16 +2033,26 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        self.query_text_rows(sql, text_params, int_params, col_count)
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        let _ = sqlite_col_idx(col_count)?;
+        self.query_map(sql, text_params, int_params, |row| {
+            let mut cols = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let col = sqlite_col_idx(i)?;
+                cols.push(row.text_opt(col));
+            }
+            Ok(cols)
+        })
     }
 
     /// Query rows with text + int params, returning a heterogeneous row
     /// shape where some columns are textual and some are BLOBs.
     ///
-    /// `text_cols` is the set of column indices (0-based) that should be
-    /// decoded as UTF-8 strings via `sqlite3_column_text`. Every other
-    /// column up to `col_count` is read as a raw BLOB via
-    /// `sqlite3_column_blob`. Each row is returned as a vector of
+    /// `blob_cols` is the set of column indices (0-based) that should be
+    /// decoded as raw BLOBs via `sqlite3_column_blob`. Every other
+    /// column up to `col_count` is read as UTF-8 text via
+    /// `sqlite3_column_text`. Each row is returned as a vector of
     /// `(Option<String>, Option<Vec<u8>>)` where exactly one side of the
     /// tuple is populated per column.
     ///
@@ -1778,21 +2070,30 @@ impl SqliteConn {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let _ = sqlite_col_idx(col_count)?;
-        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
-        let blob_set: std::collections::HashSet<usize> = blob_cols.iter().copied().collect();
-        self.step_rows(stmt, |stmt| {
-            let mut row = Vec::with_capacity(col_count);
+        let mut blob_mask: u64 = 0;
+        for &col_idx in blob_cols {
+            if col_idx < 64 {
+                blob_mask |= 1u64 << col_idx;
+            }
+        }
+        self.query_map(sql, text_params, int_params, |row| {
+            let mut cols = Vec::with_capacity(col_count);
             for i in 0..col_count {
                 let col = sqlite_col_idx(i)?;
-                if blob_set.contains(&i) {
-                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
-                    row.push((None, unsafe { Self::read_blob_column(stmt, col) }));
+                let is_blob = if i < 64 {
+                    (blob_mask & (1u64 << i)) != 0
                 } else {
-                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
-                    row.push((unsafe { Self::read_text_column(stmt, col) }, None));
+                    blob_cols.contains(&i)
+                };
+                if is_blob {
+                    // Preserve empty/null -> None semantics of the legacy helper.
+                    let blob = row.blob_opt(col).filter(|b| !b.is_empty());
+                    cols.push((None, blob));
+                } else {
+                    cols.push((row.text_opt(col), None));
                 }
             }
-            Ok(row)
+            Ok(cols)
         })
     }
 
@@ -1802,27 +2103,13 @@ impl SqliteConn {
         sql: &str,
         text_params: &[(i32, &str)],
     ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
-        let stmt = self.prepare_and_bind(sql, text_params, &[], &[])?;
-        // SAFETY: `stmt.0` is prepared and bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step == SQLITE_ROW {
-            // SAFETY: `stmt` is positioned on `SQLITE_ROW`.
-            Ok(Some(
-                unsafe { Self::read_blob_column(&stmt, 0) }.unwrap_or_default(),
-            ))
-        } else if step == SQLITE_DONE {
-            Ok(None)
-        } else {
-            Err(self.last_error(step))
-        }
+        self.query_row(sql, text_params, &[], |row| Ok(row.blob(0)))
     }
 
     /// Check if a row exists (returns true if query returns at least one row).
     pub fn exists(&self, sql: &str, params: &[(i32, &str)]) -> Result<bool, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let rows = self.query_text(sql, params, 1)?;
-        Ok(!rows.is_empty())
+        self.query_row(sql, params, &[], |_| Ok(()))
+            .map(|row| row.is_some())
     }
 
     /// The stored message `message_id`, whatever its conversation or seq.
@@ -1830,17 +2117,14 @@ impl SqliteConn {
         &self,
         message_id: &str,
     ) -> Result<Option<catbird_mls::storage::MessageRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text_int_blob(
-                "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
-                 FROM messages WHERE message_id = ?1",
-                &[(1, message_id)],
-                &[],
-                10,
-                &[2],
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows.first().map(|row| message_row(row)))
+        self.query_row(
+            "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
+             FROM messages WHERE message_id = ?1",
+            &[(1, message_id)],
+            &[],
+            |row| Ok(decode_message_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     /// Upgrade earlier browser databases that removed display rows but retained receipt-backed
@@ -1854,21 +2138,29 @@ impl SqliteConn {
             return Ok(());
         }
         let prefix = "native.account_deleted:";
-        let rows = self.query_text_int_blob(
-            "SELECT state_key, value_bytes FROM labyrinth_state WHERE substr(state_key, 1, length(?1)) = ?1",
-            &[(1, prefix)], &[], 2, &[1],
-        ).map_err(map_wasm_mls_err)?;
-        for row in rows {
-            let (cid, did) = row[0]
-                .0
-                .as_deref()
-                .and_then(|s| s.strip_prefix(prefix))
+        let rows: Vec<(String, Vec<u8>)> = if let Some(upper) = prefix_upper_bound_str(prefix) {
+            self.query_map(
+                "SELECT state_key, value_bytes FROM labyrinth_state WHERE state_key >= ?1 AND state_key < ?2",
+                &[(1, prefix), (2, &upper)],
+                &[],
+                |row| Ok((row.text(0), row.blob(1))),
+            )
+            .map_err(map_wasm_mls_err)?
+        } else {
+            self.query_map(
+                "SELECT state_key, value_bytes FROM labyrinth_state WHERE state_key >= ?1",
+                &[(1, prefix)],
+                &[],
+                |row| Ok((row.text(0), row.blob(1))),
+            )
+            .map_err(map_wasm_mls_err)?
+        };
+        for (state_key, value_bytes) in rows {
+            let (cid, did) = state_key
+                .strip_prefix(prefix)
                 .and_then(|s| s.find(":did:").map(|n| (&s[..n], &s[n + 1..])))
                 .ok_or_else(|| MLSError::Internal("invalid stored deletion key".into()))?;
-            let marker = row[1]
-                .1
-                .as_deref()
-                .and_then(AppliedAccountDeletion::decode)
+            let marker = AppliedAccountDeletion::decode(&value_bytes)
                 .ok_or_else(|| MLSError::Internal("invalid stored deletion marker".into()))?;
             self.purge_covered_account_data(cid, did, &marker)?;
         }
@@ -2203,77 +2495,133 @@ impl SqliteConn {
         marker: &catbird_mls::client::deletion_authority::StoredAccountDeletion,
     ) -> Result<(), catbird_mls::MLSError> {
         use catbird_mls::client::chat_wire;
-        use catbird_mls::storage::driver_wasm::WasmSqlBackend;
         use catbird_mls::MLSError;
 
         self.scrub_direct_request_openings(cid, did, marker)?;
-        let rows = self.query_text(
-            "SELECT m.message_id, m.seq, COALESCE(
-                json_extract(CAST(s.value_bytes AS TEXT), '$.issued_at_ms'),
-                json_extract(json_extract(CAST(e.value_bytes AS TEXT), '$.sequencer_receipt_json'), '$.issued_at_ms'),
-                json_extract(CAST(u.value_bytes AS TEXT), '$.receipt.issuedAtMs'), m.created_at_ms)
-             FROM messages m
-             LEFT JOIN labyrinth_state s ON s.state_key = 'c33_opening_receipt:' || ?1 || ':' || m.message_id
-             LEFT JOIN labyrinth_state e ON e.state_key = 'native.message:' || ?1 || ':' || m.message_id
-             LEFT JOIN labyrinth_state u ON u.state_key = 'native.unavailable:' || ?1 || ':' || m.message_id
-             WHERE m.conversation_id = ?1 AND m.sender_did = ?2",
-            &[(1, cid), (2, did)], 3,
-        ).map_err(map_wasm_mls_err)?;
-        let covered = |row: &[Option<String>]| -> Result<bool, MLSError> {
-            let seq = row[1]
-                .as_deref()
-                .and_then(|v| v.parse().ok())
+
+        let decode_candidate = |row: &SqliteRow<'_>| -> Result<
+            (Option<String>, Option<i64>, Result<Option<i64>, ()>),
+            WasmSqliteError,
+        > {
+            let id = row.text_opt(0);
+            let seq = row.i64_strict_opt(1).ok().flatten();
+            let issued = row.i64_strict_opt(2).map_err(|_| ());
+            Ok((id, seq, issued))
+        };
+        let is_covered = |seq: Option<i64>,
+                          issued: Result<Option<i64>, ()>|
+         -> Result<bool, MLSError> {
+            let seq = seq
                 .ok_or_else(|| MLSError::Internal("missing deletion candidate sequence".into()))?;
-            let issued = row[2]
-                .as_deref()
-                .map(str::parse::<i64>)
-                .transpose()
-                .map_err(|_| MLSError::Internal("invalid deletion candidate issue time".into()))?;
+            let issued = issued
+                .map_err(|()| MLSError::Internal("invalid deletion candidate issue time".into()))?;
             Ok(marker.covers(seq, issued))
         };
-        for row in rows {
-            if covered(&row)? {
-                let id = row[0]
-                    .as_deref()
-                    .ok_or_else(|| MLSError::Internal("missing message id".into()))?;
-                self.delete_message(cid, id)?;
-                self.delete_labyrinth_state_key(&format!("native.message:{cid}:{id}"))?;
-                self.delete_labyrinth_state_key(&chat_wire::unavailable_message_key(cid, id))?;
-                self.delete_labyrinth_state_key(&chat_wire::undecryptable_evidence_key(cid, id))?;
+
+        let message_rows = self
+            .query_map(
+                "SELECT m.message_id, m.seq, COALESCE( \
+                    json_extract(CAST(s.value_bytes AS TEXT), '$.issued_at_ms'), \
+                    json_extract(json_extract(CAST(e.value_bytes AS TEXT), '$.sequencer_receipt_json'), '$.issued_at_ms'), \
+                    json_extract(CAST(u.value_bytes AS TEXT), '$.receipt.issuedAtMs'), m.created_at_ms) \
+                 FROM messages m \
+                 LEFT JOIN labyrinth_state s ON s.state_key = 'c33_opening_receipt:' || ?1 || ':' || m.message_id \
+                 LEFT JOIN labyrinth_state e ON e.state_key = 'native.message:' || ?1 || ':' || m.message_id \
+                 LEFT JOIN labyrinth_state u ON u.state_key = 'native.unavailable:' || ?1 || ':' || m.message_id \
+                 WHERE m.conversation_id = ?1 AND m.sender_did = ?2",
+                &[(1, cid), (2, did)],
+                &[],
+                decode_candidate,
+            )
+            .map_err(map_wasm_mls_err)?;
+
+        let mut covered_message_ids: Vec<String> = Vec::new();
+        let mut covered_state_keys: Vec<String> = Vec::new();
+        for (id_opt, seq, issued) in message_rows {
+            if is_covered(seq, issued)? {
+                let id = id_opt.ok_or_else(|| MLSError::Internal("missing message id".into()))?;
+                covered_state_keys.push(format!("native.message:{cid}:{id}"));
+                covered_state_keys.push(chat_wire::unavailable_message_key(cid, &id));
+                covered_state_keys.push(chat_wire::undecryptable_evidence_key(cid, &id));
+                covered_message_ids.push(id);
             }
         }
+
         let prefix = format!("native.message:{cid}:");
-        let evidence = self.query_text(
-            "WITH frames AS (
-                SELECT state_key, json_extract(CAST(value_bytes AS TEXT), '$.sequencer_receipt_json') AS receipt
-                FROM labyrinth_state WHERE substr(state_key, 1, length(?1)) = ?1
-             ) SELECT state_key, json_extract(receipt, '$.seq'), json_extract(receipt, '$.issued_at_ms')
-             FROM frames WHERE substr(json_extract(receipt, '$.sender_device_did_url'), 1, length(?2)+1) = ?2 || '#'",
-            &[(1, &prefix), (2, did)], 3,
-        ).map_err(map_wasm_mls_err)?;
-        for row in evidence {
-            if covered(&row)? {
-                let key = row[0]
-                    .as_deref()
-                    .ok_or_else(|| MLSError::Internal("missing frame key".into()))?;
-                self.delete_labyrinth_state_key(key)?;
+        let evidence_rows = if let Some(upper) = prefix_upper_bound_str(&prefix) {
+            self.query_map(
+                "WITH frames AS ( \
+                    SELECT state_key, json_extract(CAST(value_bytes AS TEXT), '$.sequencer_receipt_json') AS receipt \
+                    FROM labyrinth_state WHERE state_key >= ?1 AND state_key < ?2 \
+                 ) SELECT state_key, json_extract(receipt, '$.seq'), json_extract(receipt, '$.issued_at_ms') \
+                 FROM frames WHERE substr(json_extract(receipt, '$.sender_device_did_url'), 1, length(?3)+1) = ?3 || '#'",
+                &[(1, &prefix), (2, &upper), (3, did)],
+                &[],
+                decode_candidate,
+            )
+            .map_err(map_wasm_mls_err)?
+        } else {
+            self.query_map(
+                "WITH frames AS ( \
+                    SELECT state_key, json_extract(CAST(value_bytes AS TEXT), '$.sequencer_receipt_json') AS receipt \
+                    FROM labyrinth_state WHERE state_key >= ?1 \
+                 ) SELECT state_key, json_extract(receipt, '$.seq'), json_extract(receipt, '$.issued_at_ms') \
+                 FROM frames WHERE substr(json_extract(receipt, '$.sender_device_did_url'), 1, length(?2)+1) = ?2 || '#'",
+                &[(1, &prefix), (2, did)],
+                &[],
+                decode_candidate,
+            )
+            .map_err(map_wasm_mls_err)?
+        };
+        for (key_opt, seq, issued) in evidence_rows {
+            if is_covered(seq, issued)? {
+                let key = key_opt.ok_or_else(|| MLSError::Internal("missing frame key".into()))?;
+                covered_state_keys.push(key);
             }
         }
-        let queued = self.query_text(
-            "SELECT item_id, seq, COALESCE(
-                json_extract(json_extract(CAST(payload_bytes AS TEXT), '$.sequencer_receipt_json'), '$.issued_at_ms'),
-                json_extract(CAST(payload_bytes AS TEXT), '$.created_at_ms'))
-             FROM labyrinth_queue WHERE conversation_id = ?1 AND json_extract(CAST(payload_bytes AS TEXT), '$.sender_did') = ?2",
-            &[(1, cid), (2, did)], 3,
-        ).map_err(map_wasm_mls_err)?;
-        for row in queued {
-            if covered(&row)? {
-                let id = row[0]
-                    .as_deref()
-                    .ok_or_else(|| MLSError::Internal("missing queue id".into()))?;
-                self.dequeue_labyrinth_item(id)?;
+
+        let queued_rows = self
+            .query_map(
+                "SELECT item_id, seq, COALESCE( \
+                    json_extract(json_extract(CAST(payload_bytes AS TEXT), '$.sequencer_receipt_json'), '$.issued_at_ms'), \
+                    json_extract(CAST(payload_bytes AS TEXT), '$.created_at_ms')) \
+                 FROM labyrinth_queue WHERE conversation_id = ?1 AND json_extract(CAST(payload_bytes AS TEXT), '$.sender_did') = ?2",
+                &[(1, cid), (2, did)],
+                &[],
+                decode_candidate,
+            )
+            .map_err(map_wasm_mls_err)?;
+        let mut covered_queue_ids: Vec<String> = Vec::new();
+        for (id_opt, seq, issued) in queued_rows {
+            if is_covered(seq, issued)? {
+                let id = id_opt.ok_or_else(|| MLSError::Internal("missing queue id".into()))?;
+                covered_queue_ids.push(id);
             }
         }
+
+        self.exec_uncached_batch_delete(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND message_id IN ",
+            Some(cid),
+            &covered_message_ids,
+        )
+        .map_err(map_wasm_mls_err)?;
+
+        covered_state_keys.sort_unstable();
+        covered_state_keys.dedup();
+        self.exec_uncached_batch_delete(
+            "DELETE FROM labyrinth_state WHERE state_key IN ",
+            None,
+            &covered_state_keys,
+        )
+        .map_err(map_wasm_mls_err)?;
+
+        self.exec_uncached_batch_delete(
+            "DELETE FROM labyrinth_queue WHERE item_id IN ",
+            None,
+            &covered_queue_ids,
+        )
+        .map_err(map_wasm_mls_err)?;
+
         Ok(())
     }
 
@@ -2377,25 +2725,20 @@ impl SqliteConn {
 
     /// Total `(item_count, total_payload_bytes)` stored in `labyrinth_queue`.
     pub fn labyrinth_queue_usage(&self) -> Result<(usize, usize), catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
+        let usage = self
+            .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_bytes)), 0) FROM labyrinth_queue",
                 &[],
-                2,
+                &[],
+                |row| {
+                    Ok((
+                        usize::try_from(row.i64(0)).unwrap_or(0),
+                        usize::try_from(row.i64(1)).unwrap_or(0),
+                    ))
+                },
             )
             .map_err(map_wasm_mls_err)?;
-        let Some(row) = rows.into_iter().next() else {
-            return Ok((0, 0));
-        };
-        let count = row[0]
-            .as_deref()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let bytes = row[1]
-            .as_deref()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        Ok((count, bytes))
+        Ok(usage.unwrap_or((0, 0)))
     }
 
     /// Minimum sequenced `seq >= 1` among unflushed `labyrinth_queue` rows for `conversation_id`.
@@ -2403,8 +2746,8 @@ impl SqliteConn {
         &self,
         conversation_id: &str,
     ) -> Result<Option<i64>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
+        let seq = self
+            .query_row(
                 "SELECT MIN(CASE \
                      WHEN seq >= 1 THEN seq \
                      WHEN json_valid(CAST(payload_bytes AS TEXT)) \
@@ -2416,14 +2759,12 @@ impl SqliteConn {
                  FROM labyrinth_queue \
                  WHERE conversation_id = ?1",
                 &[(1, conversation_id)],
-                1,
+                &[],
+                |row| row.i64_strict_opt(0),
             )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|r| r[0].as_deref().and_then(|s| s.parse::<i64>().ok()))
-            .filter(|seq| *seq >= 1))
+            .map_err(map_wasm_mls_err)?
+            .flatten();
+        Ok(seq.filter(|s| *s >= 1))
     }
 
     /// Extract the last error message from the database handle.
@@ -2458,9 +2799,21 @@ impl SqliteConn {
 
 impl Drop for SqliteConn {
     fn drop(&mut self) {
+        // Finalize every cached `sqlite3_stmt*` BEFORE closing `self.db`, otherwise
+        // `sqlite3_close` returns `SQLITE_BUSY` and leaves `db_path` stuck in `OPEN_DATABASES`.
+        for (_, stmt) in self.stmt_cache.get_mut().drain() {
+            if !stmt.is_null() {
+                // SAFETY: Every pointer in `stmt_cache` was created by `sqlite3_prepare_v2`
+                // on `self.db`, is uniquely owned by `self.stmt_cache` (all `PreparedStmt`
+                // borrows ended before `Drop::drop`), and is finalized exactly once here.
+                unsafe {
+                    sqlite3_finalize(stmt);
+                }
+            }
+        }
         if !self.db.is_null() {
             // SAFETY: `self.db` was opened by `sqlite3_open_v2`, is uniquely owned by `self`,
-            // and all `PreparedStmt` borrows on `&self` have ended before `Drop::drop` runs.
+            // and all cached and uncached statements on `self.db` have been finalized above.
             unsafe {
                 if sqlite3_close(self.db) == SQLITE_OK {
                     self.db = std::ptr::null_mut();
@@ -2483,18 +2836,98 @@ fn map_wasm_mls_err(err: WasmSqliteError) -> catbird_mls::MLSError {
 
 /// A `messages` row selected as `message_id, conversation_id, group_id (blob), epoch, seq,
 /// sender_did, sender_device_id, plaintext_json, created_at_ms, is_own`.
-fn message_row(r: &[(Option<String>, Option<Vec<u8>>)]) -> catbird_mls::storage::MessageRow {
+fn decode_message_row(row: &SqliteRow<'_>) -> catbird_mls::storage::MessageRow {
     catbird_mls::storage::MessageRow {
-        message_id: r[0].0.clone().unwrap_or_default(),
-        conversation_id: r[1].0.clone().unwrap_or_default(),
-        group_id: r[2].1.clone().unwrap_or_default(),
-        epoch: r[3].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        seq: r[4].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        sender_did: r[5].0.clone().unwrap_or_default(),
-        sender_device_id: r[6].0.clone().unwrap_or_default(),
-        plaintext_json: r[7].0.clone().unwrap_or_default(),
-        created_at_ms: r[8].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        is_own: r[9].0.as_deref() == Some("1"),
+        message_id: row.text(0),
+        conversation_id: row.text(1),
+        group_id: row.blob(2),
+        epoch: row.i64(3),
+        seq: row.i64(4),
+        sender_did: row.text(5),
+        sender_device_id: row.text(6),
+        plaintext_json: row.text(7),
+        created_at_ms: row.i64(8),
+        is_own: row.bool(9),
+    }
+}
+
+fn decode_conversation_row(row: &SqliteRow<'_>) -> catbird_mls::storage::ConversationRow {
+    catbird_mls::storage::ConversationRow {
+        conversation_id: row.text(0),
+        group_id: row.blob(1),
+        generation: row.i64(2),
+        epoch: row.i64(3),
+        last_seq: row.i64(4),
+        sequencer_did: row.text(5),
+        space_uri: row.text_opt(6),
+        title: row.text_opt(7),
+        unread_count: row.i64(8),
+        updated_at_ms: row.i64(9),
+    }
+}
+
+fn decode_request_row(row: &SqliteRow<'_>) -> catbird_mls::storage::RequestRow {
+    catbird_mls::storage::RequestRow {
+        request_id: row.text(0),
+        conversation_id: row.text(1),
+        sender_did: row.text(2),
+        recipient_did: row.text(3),
+        consent: row.text(4),
+        first_message_id: row.text_opt(5),
+        first_message_archived: row.bool(6),
+        payload_json: row.text(7),
+        expires_at_ms: row.i64(8),
+        updated_at_ms: row.i64(9),
+    }
+}
+
+fn decode_group_metadata_row(row: &SqliteRow<'_>) -> catbird_mls::storage::GroupMetadataRow {
+    catbird_mls::storage::GroupMetadataRow {
+        conversation_id: row.text(0),
+        metadata_version: row.i64(1),
+        epoch: row.i64(2),
+        title: row.text_opt(3),
+        description: row.text_opt(4),
+        avatar_setter_did: row.text_opt(5),
+        avatar_blob_cid: row.text_opt(6),
+        avatar_sym_key: row.blob_opt(7).filter(|b| !b.is_empty()),
+        avatar_sha256: row.blob_opt(8).filter(|b| !b.is_empty()),
+        avatar_mime_type: row.text_opt(9),
+        metadata_json: row.text(10),
+        updated_at_ms: row.i64(11),
+    }
+}
+
+fn decode_mutation_journal_row(row: &SqliteRow<'_>) -> catbird_mls::storage::MutationJournalRow {
+    catbird_mls::storage::MutationJournalRow {
+        journal_id: row.text(0),
+        op_type: row.text(1),
+        epoch_seq: u64::try_from(row.i64(2)).unwrap_or(0),
+        state_json: row.text(3),
+        status: row.text(4),
+        created_at_ms: row.i64(5),
+        updated_at_ms: row.i64(6),
+    }
+}
+
+fn decode_routing_cache_row(row: &SqliteRow<'_>) -> catbird_mls::storage::RoutingCacheRow {
+    catbird_mls::storage::RoutingCacheRow {
+        did: row.text(0),
+        home_ds_did: row.text(1),
+        home_ds_endpoint: row.text_opt(2),
+        pds_endpoint: row.text_opt(3),
+        resolved_at_ms: row.i64(4),
+    }
+}
+
+fn decode_labyrinth_queue_row(row: &SqliteRow<'_>) -> catbird_mls::storage::LabyrinthQueueRow {
+    catbird_mls::storage::LabyrinthQueueRow {
+        item_id: row.text(0),
+        conversation_id: row.text(1),
+        group_id_hex: row.text(2),
+        seq: row.i64(3),
+        payload_bytes: row.blob(4),
+        created_at_ms: row.i64(5),
     }
 }
 
@@ -2567,14 +3000,14 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
     }
 
     fn get_account_meta(&self, key: &str) -> Result<Option<String>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
-                "SELECT value_json FROM account_meta WHERE key = ?1 LIMIT 1",
-                &[(1, key)],
-                1,
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows.into_iter().next().and_then(|mut r| r.pop().flatten()))
+        self.query_row(
+            "SELECT value_json FROM account_meta WHERE key = ?1 LIMIT 1",
+            &[(1, key)],
+            &[],
+            |row| Ok(row.text_opt(0)),
+        )
+        .map(Option::flatten)
+        .map_err(map_wasm_mls_err)
     }
 
     fn put_account_meta(
@@ -2632,31 +3065,14 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         &self,
         conversation_id: &str,
     ) -> Result<Option<catbird_mls::storage::ConversationRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text_int_blob(
-                "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, space_uri, title, unread_count, updated_at_ms \
-                 FROM conversations WHERE conversation_id = ?1 LIMIT 1",
-                &[(1, conversation_id)],
-                &[],
-                10,
-                &[1],
-            )
-            .map_err(map_wasm_mls_err)?;
-        let Some(r) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(catbird_mls::storage::ConversationRow {
-            conversation_id: r[0].0.clone().unwrap_or_default(),
-            group_id: r[1].1.clone().unwrap_or_default(),
-            generation: r[2].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            epoch: r[3].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            last_seq: r[4].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            sequencer_did: r[5].0.clone().unwrap_or_default(),
-            space_uri: r[6].0.clone(),
-            title: r[7].0.clone(),
-            unread_count: r[8].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            updated_at_ms: r[9].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        }))
+        self.query_row(
+            "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, space_uri, title, unread_count, updated_at_ms \
+             FROM conversations WHERE conversation_id = ?1 LIMIT 1",
+            &[(1, conversation_id)],
+            &[],
+            |row| Ok(decode_conversation_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn list_conversations(
@@ -2665,31 +3081,15 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         limit: usize,
     ) -> Result<Vec<catbird_mls::storage::ConversationRow>, catbird_mls::MLSError> {
         let bound = before_updated_ms.unwrap_or(i64::MAX);
-        let rows = self
-            .query_text_int_blob(
-                "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, space_uri, title, unread_count, updated_at_ms \
-                 FROM conversations WHERE updated_at_ms < ?1 ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?2",
-                &[],
-                &[(1, bound), (2, limit as i64)],
-                10,
-                &[1],
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| catbird_mls::storage::ConversationRow {
-                conversation_id: r[0].0.clone().unwrap_or_default(),
-                group_id: r[1].1.clone().unwrap_or_default(),
-                generation: r[2].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                epoch: r[3].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                last_seq: r[4].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                sequencer_did: r[5].0.clone().unwrap_or_default(),
-                space_uri: r[6].0.clone(),
-                title: r[7].0.clone(),
-                unread_count: r[8].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                updated_at_ms: r[9].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            })
-            .collect())
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.query_map(
+            "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, space_uri, title, unread_count, updated_at_ms \
+             FROM conversations WHERE updated_at_ms < ?1 ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?2",
+            &[],
+            &[(1, bound), (2, sql_limit)],
+            |row| Ok(decode_conversation_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn delete_conversation(&self, conversation_id: &str) -> Result<(), catbird_mls::MLSError> {
@@ -2733,17 +3133,15 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         limit: usize,
     ) -> Result<Vec<catbird_mls::storage::MessageRow>, catbird_mls::MLSError> {
         let bound = before_seq.unwrap_or(i64::MAX);
-        let rows = self
-            .query_text_int_blob(
-                "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
-                 FROM messages WHERE conversation_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
-                &[(1, conversation_id)],
-                &[(2, bound), (3, limit as i64)],
-                10,
-                &[2],
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows.iter().map(|row| message_row(row)).collect())
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.query_map(
+            "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, created_at_ms, is_own \
+             FROM messages WHERE conversation_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+            &[(1, conversation_id)],
+            &[(2, bound), (3, sql_limit)],
+            |row| Ok(decode_message_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn purge_messages_from_sender(
@@ -2798,92 +3196,68 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         &self,
         request_id: &str,
     ) -> Result<Option<catbird_mls::storage::RequestRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
-                "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
-                 FROM requests WHERE request_id = ?1 LIMIT 1",
-                &[(1, request_id)],
-                10,
-            )
-            .map_err(map_wasm_mls_err)?;
-        let Some(r) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(catbird_mls::storage::RequestRow {
-            request_id: r[0].clone().unwrap_or_default(),
-            conversation_id: r[1].clone().unwrap_or_default(),
-            sender_did: r[2].clone().unwrap_or_default(),
-            recipient_did: r[3].clone().unwrap_or_default(),
-            consent: r[4].clone().unwrap_or_default(),
-            first_message_id: r[5].clone(),
-            first_message_archived: r[6].as_deref() == Some("1"),
-            payload_json: r[7].clone().unwrap_or_default(),
-            expires_at_ms: r[8].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            updated_at_ms: r[9].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        }))
+        self.query_row(
+            "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
+             FROM requests WHERE request_id = ?1 LIMIT 1",
+            &[(1, request_id)],
+            &[],
+            |row| Ok(decode_request_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn list_requests(
         &self,
         consent_filter: Option<&str>,
     ) -> Result<Vec<catbird_mls::storage::RequestRow>, catbird_mls::MLSError> {
-        let rows = if let Some(filter) = consent_filter {
+        if let Some(filter) = consent_filter {
             match filter {
-                "pending" => self.query_text(
+                "pending" => self.query_map(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests WHERE consent IN ('pending', 'incomingPending', 'outgoingPending', 'incoming_pending', 'outgoing_pending') ORDER BY updated_at_ms DESC, request_id ASC",
                     &[],
-                    10,
+                    &[],
+                    |row| Ok(decode_request_row(row)),
                 ),
-                "incomingPending" | "incoming_pending" => self.query_text(
+                "incomingPending" | "incoming_pending" => self.query_map(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests WHERE consent IN ('incomingPending', 'incoming_pending') ORDER BY updated_at_ms DESC, request_id ASC",
                     &[],
-                    10,
+                    &[],
+                    |row| Ok(decode_request_row(row)),
                 ),
-                "outgoingPending" | "outgoing_pending" => self.query_text(
+                "outgoingPending" | "outgoing_pending" => self.query_map(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests WHERE consent IN ('outgoingPending', 'outgoing_pending') ORDER BY updated_at_ms DESC, request_id ASC",
                     &[],
-                    10,
+                    &[],
+                    |row| Ok(decode_request_row(row)),
                 ),
-                "declined" | "closed" => self.query_text(
+                "declined" | "closed" => self.query_map(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests WHERE consent IN ('declined', 'closed') ORDER BY updated_at_ms DESC, request_id ASC",
                     &[],
-                    10,
+                    &[],
+                    |row| Ok(decode_request_row(row)),
                 ),
-                _ => self.query_text(
+                _ => self.query_map(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests WHERE consent = ?1 ORDER BY updated_at_ms DESC, request_id ASC",
                     &[(1, filter)],
-                    10,
+                    &[],
+                    |row| Ok(decode_request_row(row)),
                 ),
             }
         } else {
-            self.query_text(
+            self.query_map(
                 "SELECT request_id, conversation_id, sender_did, recipient_did, consent, first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                  FROM requests ORDER BY updated_at_ms DESC, request_id ASC",
                 &[],
-                10,
+                &[],
+                |row| Ok(decode_request_row(row)),
             )
         }
-        .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| catbird_mls::storage::RequestRow {
-                request_id: r[0].clone().unwrap_or_default(),
-                conversation_id: r[1].clone().unwrap_or_default(),
-                sender_did: r[2].clone().unwrap_or_default(),
-                recipient_did: r[3].clone().unwrap_or_default(),
-                consent: r[4].clone().unwrap_or_default(),
-                first_message_id: r[5].clone(),
-                first_message_archived: r[6].as_deref() == Some("1"),
-                payload_json: r[7].clone().unwrap_or_default(),
-                expires_at_ms: r[8].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                updated_at_ms: r[9].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            })
-            .collect())
+        .map_err(map_wasm_mls_err)
     }
 
     fn upsert_group_metadata(
@@ -2924,33 +3298,14 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         &self,
         conversation_id: &str,
     ) -> Result<Option<catbird_mls::storage::GroupMetadataRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text_int_blob(
-                "SELECT conversation_id, metadata_version, epoch, title, description, avatar_setter_did, avatar_blob_cid, avatar_sym_key, avatar_sha256, avatar_mime_type, metadata_json, updated_at_ms \
-                 FROM group_metadata_cache WHERE conversation_id = ?1 LIMIT 1",
-                &[(1, conversation_id)],
-                &[],
-                12,
-                &[7, 8],
-            )
-            .map_err(map_wasm_mls_err)?;
-        let Some(r) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(catbird_mls::storage::GroupMetadataRow {
-            conversation_id: r[0].0.clone().unwrap_or_default(),
-            metadata_version: r[1].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            epoch: r[2].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            title: r[3].0.clone(),
-            description: r[4].0.clone(),
-            avatar_setter_did: r[5].0.clone(),
-            avatar_blob_cid: r[6].0.clone(),
-            avatar_sym_key: r[7].1.clone().filter(|b| !b.is_empty()),
-            avatar_sha256: r[8].1.clone().filter(|b| !b.is_empty()),
-            avatar_mime_type: r[9].0.clone(),
-            metadata_json: r[10].0.clone().unwrap_or_default(),
-            updated_at_ms: r[11].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        }))
+        self.query_row(
+            "SELECT conversation_id, metadata_version, epoch, title, description, avatar_setter_did, avatar_blob_cid, avatar_sym_key, avatar_sha256, avatar_mime_type, metadata_json, updated_at_ms \
+             FROM group_metadata_cache WHERE conversation_id = ?1 LIMIT 1",
+            &[(1, conversation_id)],
+            &[],
+            |row| Ok(decode_group_metadata_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn upsert_mutation_journal(
@@ -2979,26 +3334,14 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
     fn list_mutation_journal_pending(
         &self,
     ) -> Result<Vec<catbird_mls::storage::MutationJournalRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
-                "SELECT journal_id, op_type, epoch_seq, state_json, status, created_at_ms, updated_at_ms \
-                 FROM mutation_journal WHERE status != 'done' ORDER BY created_at_ms ASC",
-                &[],
-                7,
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| catbird_mls::storage::MutationJournalRow {
-                journal_id: r[0].clone().unwrap_or_default(),
-                op_type: r[1].clone().unwrap_or_default(),
-                epoch_seq: r[2].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                state_json: r[3].clone().unwrap_or_default(),
-                status: r[4].clone().unwrap_or_default(),
-                created_at_ms: r[5].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                updated_at_ms: r[6].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            })
-            .collect())
+        self.query_map(
+            "SELECT journal_id, op_type, epoch_seq, state_json, status, created_at_ms, updated_at_ms \
+             FROM mutation_journal WHERE status != 'done' ORDER BY created_at_ms ASC",
+            &[],
+            &[],
+            |row| Ok(decode_mutation_journal_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn delete_mutation_journal(&self, journal_id: &str) -> Result<(), catbird_mls::MLSError> {
@@ -3034,24 +3377,14 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         &self,
         did: &str,
     ) -> Result<Option<catbird_mls::storage::RoutingCacheRow>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
-                "SELECT did, home_ds_did, home_ds_endpoint, pds_endpoint, resolved_at_ms \
-                 FROM routing_cache WHERE did = ?1 LIMIT 1",
-                &[(1, did)],
-                5,
-            )
-            .map_err(map_wasm_mls_err)?;
-        let Some(r) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(catbird_mls::storage::RoutingCacheRow {
-            did: r[0].clone().unwrap_or_default(),
-            home_ds_did: r[1].clone().unwrap_or_default(),
-            home_ds_endpoint: r[2].clone(),
-            pds_endpoint: r[3].clone(),
-            resolved_at_ms: r[4].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-        }))
+        self.query_row(
+            "SELECT did, home_ds_did, home_ds_endpoint, pds_endpoint, resolved_at_ms \
+             FROM routing_cache WHERE did = ?1 LIMIT 1",
+            &[(1, did)],
+            &[],
+            |row| Ok(decode_routing_cache_row(row)),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     fn put_labyrinth_state(
@@ -3084,6 +3417,7 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         &self,
         row: &catbird_mls::storage::LabyrinthQueueRow,
     ) -> Result<(), catbird_mls::MLSError> {
+        let clamped_seq = row.seq.max(0);
         self.exec_with_text_int_blob_params(
             "INSERT OR REPLACE INTO labyrinth_queue \
              (item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms) \
@@ -3093,7 +3427,7 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
                 (2, &row.conversation_id),
                 (3, &row.group_id_hex),
             ],
-            &[(4, row.seq), (6, row.created_at_ms)],
+            &[(4, clamped_seq), (6, row.created_at_ms)],
             &[(5, &row.payload_bytes)],
         )
         .map_err(map_wasm_mls_err)
@@ -3105,39 +3439,26 @@ impl catbird_mls::storage::driver_wasm::WasmSqlBackend for SqliteConn {
         limit: usize,
     ) -> Result<Vec<catbird_mls::storage::LabyrinthQueueRow>, catbird_mls::MLSError> {
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = if let Some(cid) = conversation_id {
-            self.query_text_int_blob(
+        if let Some(cid) = conversation_id {
+            self.query_map(
                 "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
                  FROM labyrinth_queue WHERE conversation_id = ?1 \
-                 ORDER BY CASE WHEN seq >= 1 THEN seq ELSE 0 END ASC, created_at_ms ASC, item_id ASC LIMIT ?2",
+                 ORDER BY seq ASC, created_at_ms ASC, item_id ASC LIMIT ?2",
                 &[(1, cid)],
                 &[(2, sql_limit)],
-                6,
-                &[4],
+                |row| Ok(decode_labyrinth_queue_row(row)),
             )
         } else {
-            self.query_text_int_blob(
+            self.query_map(
                 "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
                  FROM labyrinth_queue \
-                 ORDER BY CASE WHEN seq >= 1 THEN seq ELSE 0 END ASC, created_at_ms ASC, item_id ASC LIMIT ?1",
+                 ORDER BY seq ASC, created_at_ms ASC, item_id ASC LIMIT ?1",
                 &[],
                 &[(1, sql_limit)],
-                6,
-                &[4],
+                |row| Ok(decode_labyrinth_queue_row(row)),
             )
         }
-        .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| catbird_mls::storage::LabyrinthQueueRow {
-                item_id: r[0].0.clone().unwrap_or_default(),
-                conversation_id: r[1].0.clone().unwrap_or_default(),
-                group_id_hex: r[2].0.clone().unwrap_or_default(),
-                seq: r[3].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-                payload_bytes: r[4].1.clone().unwrap_or_default(),
-                created_at_ms: r[5].0.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
-            })
-            .collect())
+        .map_err(map_wasm_mls_err)
     }
 
     fn dequeue_labyrinth_item(&self, item_id: &str) -> Result<(), catbird_mls::MLSError> {

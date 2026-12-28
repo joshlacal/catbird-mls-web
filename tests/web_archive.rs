@@ -19,7 +19,7 @@ use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
 };
-use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
+use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
 use catbird_mls::storage::{GroupMetadataRow, LabyrinthQueueRow};
 use common::client::{account_db, device_signer, did, enroll_client, open_client as open};
 use common::fetch::RestoreFetch;

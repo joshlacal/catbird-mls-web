@@ -709,6 +709,7 @@ pub(crate) fn observe_frame(
         tx,
         &payload.conversation_id,
         payload.seq,
+        &payload.sender_did,
         &payload.labyrinth_frame_json,
         payload.created_at_ms,
     )
@@ -718,22 +719,43 @@ pub(crate) fn observe_verified_frame(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
     seq: i64,
+    sender_did: &str,
     frame_json: &str,
     created_at_ms: i64,
 ) -> Result<(), MLSError> {
     let frame = frame_value(frame_json);
-    let change = frame.as_ref().and_then(|frame| {
+    let Some(requested) = frame.as_ref().and_then(|frame| {
         (frame["messageType"] == "system"
             && frame["backupPolicy"] == 1
             && frame["noBackup"] == true)
             .then(|| frame.get("historyBackupChange").and_then(Value::as_bool))
             .flatten()
-    });
-    let requested = match change {
-        Some(enabled) => enabled,
-        None if frame_no_backup(frame_json) => false,
-        None => return Ok(()),
+    }) else {
+        return Ok(());
     };
+    let roster = match crate::wasm_client_sync::stored_roster(tx, conversation_id) {
+        Ok(roster) => roster,
+        Err(error) => {
+            tracing::warn!(
+                conversation_id,
+                seq,
+                sender_did,
+                %error,
+                "ignoring historyBackupChange frame because stored_roster could not be read or parsed"
+            );
+            return Ok(());
+        }
+    };
+    if !crate::security_policy::is_verified_active_admin(roster.as_ref(), sender_did) {
+        tracing::warn!(
+            conversation_id,
+            seq,
+            sender_did,
+            requested,
+            "ignoring historyBackupChange frame from non-admin or without verified roster"
+        );
+        return Ok(());
+    }
     if requested != enabled_at_seq(tx, conversation_id, seq)? {
         record_flip(tx, conversation_id, seq, requested, created_at_ms)?;
     }

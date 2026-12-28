@@ -926,6 +926,19 @@ pub fn validate_optional_raster_image_mime(
     }
 }
 
+/// Returns `true` only when `roster` is a verified stored roster object in which `actor_did` is
+/// marked with `status == "active"` and `role == "admin"`. Fails closed (`false`) when `roster`
+/// is `None`, not a JSON object, or does not list `actor_did` as an active admin.
+pub fn is_verified_active_admin(roster: Option<&serde_json::Value>, actor_did: &str) -> bool {
+    let Some(entry) = roster
+        .and_then(serde_json::Value::as_object)
+        .and_then(|map| map.get(actor_did))
+    else {
+        return false;
+    };
+    entry["status"].as_str() == Some("active") && entry["role"].as_str() == Some("admin")
+}
+
 /// Returns `true` only when `roster` is a verified stored roster in which `actor_did` is an
 /// active admin. Used to gate `MetadataTransition` loosening of `historyBackup` from `false` to
 /// `true` (`17596a00` / SOL `a070d8e3`): both non-admin members and devices with an unverified
@@ -934,11 +947,7 @@ pub fn metadata_transition_may_loosen_history_backup(
     roster: Option<&serde_json::Value>,
     actor_did: &str,
 ) -> bool {
-    let Some(roster) = roster else {
-        return false;
-    };
-    roster[actor_did]["status"].as_str() == Some("active")
-        && roster[actor_did]["role"].as_str() == Some("admin")
+    is_verified_active_admin(roster, actor_did)
 }
 
 #[cfg(test)]
@@ -1604,5 +1613,18 @@ mod tests {
             !metadata_transition_may_loosen_history_backup(None, "did:plc:admin"),
             "missing stored roster must fail closed even for an admin actor"
         );
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("not-a-roster"),
+            serde_json::json!({ "did:plc:admin": "not-an-entry" }),
+            serde_json::json!({ "did:plc:admin": { "status": "active" } }),
+            serde_json::json!({ "did:plc:admin": { "role": "admin" } }),
+        ] {
+            assert!(
+                !is_verified_active_admin(Some(&malformed), "did:plc:admin"),
+                "malformed roster {malformed} must fail closed"
+            );
+        }
     }
 }

@@ -2710,3 +2710,309 @@ async fn peer_add_sequenced_after_the_key_package_expired_is_refused() {
     assert_eq!(after, before);
     assert!(!identities(&after).contains(&added));
 }
+
+#[wasm_bindgen_test]
+async fn set_history_backup_enabled_requires_verified_active_admin() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b1";
+    let (mut alice, bob) = group_with(&did("poladminalice"), &did("poladminbob"), cid).await;
+
+    let before_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert!(
+        bob.client
+            .set_history_backup_enabled(cid.into(), false)
+            .await
+            .is_err(),
+        "non-admin must not be able to disable history backup"
+    );
+    assert!(
+        bob.client
+            .set_history_backup_enabled(cid.into(), true)
+            .await
+            .is_err(),
+        "non-admin must not be able to enable history backup"
+    );
+    let after_bob_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(
+        after_bob_entries.len(),
+        before_entries.len(),
+        "rejected non-admin setHistoryBackupEnabled must send no MLS application frame"
+    );
+
+    let saved_roster = alice
+        .read(|db| {
+            let key = chat_wire::conversation_roster_key(cid);
+            let raw = db.backend().get_account_meta(&key).unwrap().unwrap();
+            db.write_tx(|tx| tx.delete_account_meta(&key)).unwrap();
+            raw
+        })
+        .await;
+    assert!(
+        alice
+            .client
+            .set_history_backup_enabled(cid.into(), false)
+            .await
+            .is_err(),
+        "missing stored_roster must fail closed on setHistoryBackupEnabled"
+    );
+    let after_missing_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(
+        after_missing_entries.len(),
+        before_entries.len(),
+        "missing stored_roster must send no MLS application frame"
+    );
+
+    alice
+        .read(|db| {
+            db.write_tx(|tx| {
+                tx.put_account_meta(&chat_wire::conversation_roster_key(cid), &saved_roster, 1)
+            })
+            .unwrap();
+        })
+        .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("verified active admin can toggle history backup");
+    let after_admin_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(after_admin_entries.len(), before_entries.len() + 1);
+}
+
+#[wasm_bindgen_test]
+async fn non_admin_history_backup_change_frames_are_ignored_on_sync_and_replay() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b2";
+    let (mut alice, mut bob) = group_with(&did("polsyncalice"), &did("polsyncbob"), cid).await;
+
+    // 1. Admin disables history backup; both peers record the OFF flip.
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("admin disables history backup");
+    bob.sync().await.expect("bob syncs admin OFF flip");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+
+    // 2. Non-admin injects a crafted `historyBackupChange: true` frame via sendMessage.
+    let crafted_on = json!({
+        "version": 1,
+        "messageType": "system",
+        "text": "History backup turned on",
+        "historyBackupChange": true,
+        "backupPolicy": 1,
+        "noBackup": true,
+    })
+    .to_string();
+    let crafted_on_id = new_id();
+    bob.client
+        .send_message(cid.into(), crafted_on_id.clone(), crafted_on)
+        .await
+        .expect("non-admin sends crafted application frame");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "outbound reconciliation must ignore non-admin historyBackupChange: true"
+    );
+
+    let seq_before_crafted = alice
+        .read(|db| {
+            db.backend()
+                .get_conversation(cid)
+                .unwrap()
+                .unwrap()
+                .last_seq
+        })
+        .await;
+    alice
+        .sync()
+        .await
+        .expect("inbound sync must decrypt non-admin crafted frame cleanly");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "inbound sync must ignore non-admin historyBackupChange: true"
+    );
+
+    // 3. Cached archive proof replay must also ignore non-admin historyBackupChange: true.
+    alice
+        .read(|db| {
+            db.write_tx(|tx| {
+                let mut convo = tx.get_conversation(cid)?.unwrap();
+                convo.last_seq = seq_before_crafted;
+                tx.upsert_conversation(&convo)
+            })
+            .unwrap();
+        })
+        .await;
+    alice
+        .sync()
+        .await
+        .expect("cached proof replay must succeed without applying non-admin flip");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "cached proof replay must ignore non-admin historyBackupChange: true"
+    );
+
+    // 4. Verified active admin re-enables history backup; both peers record the ON flip.
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("admin re-enables history backup");
+    bob.sync().await.expect("bob syncs admin ON flip");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true)
+    );
+
+    // 5. Non-admin injects a crafted `historyBackupChange: false` frame; peers ignore it.
+    let crafted_off = json!({
+        "version": 1,
+        "messageType": "system",
+        "text": "History backup turned off",
+        "historyBackupChange": false,
+        "backupPolicy": 1,
+        "noBackup": true,
+    })
+    .to_string();
+    bob.client
+        .send_message(cid.into(), new_id(), crafted_off)
+        .await
+        .expect("non-admin sends crafted OFF frame");
+    alice
+        .sync()
+        .await
+        .expect("alice decrypts non-admin crafted OFF frame cleanly");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true),
+        "inbound sync must ignore non-admin historyBackupChange: false"
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true),
+        "outbound reconciliation must ignore non-admin historyBackupChange: false"
+    );
+
+    // 6. Missing or malformed stored_roster on a peer fails closed without breaking sync.
+    bob.read(|db| {
+        db.write_tx(|tx| tx.delete_account_meta(&chat_wire::conversation_roster_key(cid)))
+            .unwrap();
+    })
+    .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("admin disables history backup while bob has no roster");
+    bob.sync()
+        .await
+        .expect("bob without stored_roster still decrypts cleanly");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true),
+        "missing stored_roster must fail closed and ignore admin historyBackupChange"
+    );
+
+    bob.read(|db| {
+        db.write_tx(|tx| tx.put_account_meta(&chat_wire::conversation_roster_key(cid), "[]", 1))
+            .unwrap();
+    })
+    .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("admin toggles history backup while bob has malformed roster");
+    bob.sync()
+        .await
+        .expect("bob with malformed stored_roster still decrypts cleanly");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true),
+        "malformed stored_roster must fail closed without blocking sync"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn non_system_no_backup_frame_skips_message_without_flipping_group_policy() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b3";
+    let (mut alice, bob) = group_with(&did("polnobackupalice"), &did("polnobackupbob"), cid).await;
+
+    let ephemeral_id = new_id();
+    let ephemeral_frame = json!({
+        "version": 1,
+        "messageType": "text",
+        "text": "ephemeral",
+        "backupPolicy": 1,
+        "noBackup": true,
+    })
+    .to_string();
+    bob.client
+        .send_message(cid.into(), ephemeral_id.clone(), ephemeral_frame)
+        .await
+        .expect("non-admin sends non-system noBackup frame");
+    alice
+        .sync()
+        .await
+        .expect("alice syncs non-system noBackup frame");
+
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        None,
+        "non-system noBackup: true frame must not record a group-wide disabled flip"
+    );
+    let queued_ids: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(None, 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        !queued_ids.contains(&ephemeral_id),
+        "non-system noBackup: true frame itself must still be excluded from labyrinth_queue"
+    );
+
+    let normal_id = new_id();
+    bob.client
+        .send_message(
+            cid.into(),
+            normal_id.clone(),
+            "normal after ephemeral".into(),
+        )
+        .await
+        .expect("non-admin sends follow-up normal message");
+    alice.sync().await.expect("alice syncs follow-up message");
+    let queued_ids_after: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(None, 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        queued_ids_after.contains(&normal_id),
+        "follow-up normal message must still be archived because group policy stayed enabled"
+    );
+}

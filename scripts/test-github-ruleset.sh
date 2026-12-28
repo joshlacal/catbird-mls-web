@@ -67,6 +67,49 @@ if "$SCRIPT" audit-local --ruleset "$TMPDIR/bad-app.json" >/dev/null 2>&1; then
   fail "audit-local should reject non-15368 integration_id"
 fi
 
+# 4b. Mixed-event expression that still runs on pull_request must NOT be marked skipped
+MIXED_WF_DIR="$TMPDIR/workflows-mixed"
+mkdir -p "$MIXED_WF_DIR"
+cp "$ROOT/.github/workflows/"*.yml "$MIXED_WF_DIR/"
+python3 - "$MIXED_WF_DIR/ci.yml" <<'PY'
+from pathlib import Path
+import sys
+
+wf = Path(sys.argv[1])
+text = wf.read_text(encoding="utf-8")
+marker = "  verify:\n"
+assert marker in text, "verify job not found in ci.yml"
+replacement = (
+    "  verify:\n"
+    "    if: github.event_name == 'workflow_dispatch' || github.event_name != 'push'\n"
+)
+wf.write_text(text.replace(marker, replacement, 1), encoding="utf-8")
+PY
+"$SCRIPT" audit-local --workflows-dir "$MIXED_WF_DIR" >/dev/null || \
+  fail "audit-local should treat mixed-event condition (workflow_dispatch || != push) as active on pull_request"
+
+# 4c. Mixed-event expression that actually excludes pull_request must still be rejected
+SKIP_WF_DIR="$TMPDIR/workflows-skip"
+mkdir -p "$SKIP_WF_DIR"
+cp "$ROOT/.github/workflows/"*.yml "$SKIP_WF_DIR/"
+python3 - "$SKIP_WF_DIR/ci.yml" <<'PY'
+from pathlib import Path
+import sys
+
+wf = Path(sys.argv[1])
+text = wf.read_text(encoding="utf-8")
+marker = "  verify:\n"
+assert marker in text, "verify job not found in ci.yml"
+replacement = (
+    "  verify:\n"
+    "    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')\n"
+)
+wf.write_text(text.replace(marker, replacement, 1), encoding="utf-8")
+PY
+if "$SCRIPT" audit-local --workflows-dir "$SKIP_WF_DIR" >/dev/null 2>&1; then
+  fail "audit-local should reject required job gated to push/workflow_dispatch only"
+fi
+
 # 5. Mock gh CLI to test live audit and idempotent apply
 MOCK_BIN="$TMPDIR/bin"
 STATE_DIR="$TMPDIR/state"

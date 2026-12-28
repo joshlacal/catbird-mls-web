@@ -92,12 +92,7 @@ fn signed_request_body(wrapper: &[u8]) -> Vec<u8> {
     body
 }
 
-/// A `mls-ds` answer of any status, for `c33_refused` to decide on.
-struct DsResponse {
-    status: u16,
-    retry_after: Option<String>,
-    body: Vec<u8>,
-}
+use crate::wasm_client_sync::DsResponse;
 
 #[derive(serde::Deserialize)]
 struct ChatProtocolFailure {
@@ -391,9 +386,7 @@ impl WasmMlsClient {
             "preparationDigest": prep_digest_b64,
         }))?;
 
-        let mut group_id = vec![0u8; 32];
-        getrandom::getrandom(&mut group_id)
-            .map_err(|e| MLSError::Internal(format!("getrandom: {e}")))?;
+        let group_id = crate::wasm_util::random_array::<32>()?.to_vec();
         let overlay = KvWriteOverlay::new(self.require_db_mls()?.backend());
         let (_, bootstrap) = direct_request_bootstrap::prepare_with_provider_and_partridge_ext(
             &OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?,
@@ -899,39 +892,6 @@ impl WasmMlsClient {
             Ok(false) => MLSError::InvalidState("DirectRequestOwnershipChanged".into()),
             Err(db) => db,
         }
-    }
-
-    /// `ds_post_json` that returns every answer with its status and `Retry-After`, so
-    /// `c33_refused` can decide. A transport failure stays an `Err`: its outcome is unknown.
-    async fn ds_post_raw(
-        &self,
-        session_token: &str,
-        nsid: &str,
-        body: Vec<u8>,
-    ) -> Result<DsResponse, MLSError> {
-        let jwt = self.mint_ds_auth_token(session_token, nsid).await?;
-        let out = crate::wasm_client_sync::send_bounded_http(
-            self.http
-                .post(format!("{}/xrpc/{nsid}", self.ds_base()))
-                .bearer_auth(&jwt)
-                .header("Content-Type", "application/json")
-                .body(body),
-            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
-            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
-            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
-        )
-        .await
-        .map_err(|e| MLSError::Internal(format!("POST {nsid} failed: {e}")))?;
-        let retry_after = out
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .map(|(_, val)| val.clone());
-        Ok(DsResponse {
-            status: out.status,
-            retry_after,
-            body: out.body,
-        })
     }
 }
 

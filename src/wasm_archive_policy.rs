@@ -26,10 +26,7 @@ const HISTORY_BACKUP: &str = "historyBackup";
 const FLIPS_PREFIX: &str = "archive.policy.flips:";
 
 fn metadata_nonce() -> Result<[u8; 12], MLSError> {
-    let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut nonce)
-        .map_err(|error| MLSError::Internal(format!("metadata nonce: {error}")))?;
-    Ok(nonce)
+    crate::wasm_util::random_array()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +63,16 @@ fn row_enabled(row: &GroupMetadataRow) -> bool {
         .unwrap_or(false)
 }
 
+fn metadata_fallback_enabled(
+    tx: &impl WasmSqlBackend,
+    conversation_id: &str,
+) -> Result<bool, MLSError> {
+    Ok(tx
+        .get_group_metadata(conversation_id)?
+        .as_ref()
+        .is_none_or(row_enabled))
+}
+
 pub(crate) fn current_enabled(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
@@ -73,10 +80,7 @@ pub(crate) fn current_enabled(
     if let Some(last) = flips(tx, conversation_id)?.last() {
         return Ok(last.enabled);
     }
-    Ok(tx
-        .get_group_metadata(conversation_id)?
-        .as_ref()
-        .is_none_or(row_enabled))
+    metadata_fallback_enabled(tx, conversation_id)
 }
 
 enum MetadataCarryScheme {
@@ -544,14 +548,17 @@ fn enabled_at_seq(
     seq: i64,
 ) -> Result<bool, MLSError> {
     let flips = flips(tx, conversation_id)?;
-    if !flips.is_empty() && seq > 0 {
-        return Ok(flips
-            .iter()
-            .rev()
-            .find(|flip| flip.seq <= seq)
-            .is_none_or(|flip| flip.enabled));
+    if let Some(last) = flips.last() {
+        if seq > 0 {
+            return Ok(flips
+                .iter()
+                .rev()
+                .find(|flip| flip.seq <= seq)
+                .is_none_or(|flip| flip.enabled));
+        }
+        return Ok(last.enabled);
     }
-    current_enabled(tx, conversation_id)
+    metadata_fallback_enabled(tx, conversation_id)
 }
 
 fn record_flip(
@@ -618,23 +625,78 @@ fn frame_value(frame_json: &str) -> Option<Value> {
     serde_json::from_str::<Value>(frame_json).ok()
 }
 
+/// A Labyrinth archive frame parsed once so policy inspection, observation, and enqueue checks
+/// reuse one JSON tree per item. Malformed or non-object JSON is stored as `None` and remains
+/// fail-closed.
+pub(crate) struct ParsedArchiveFrame {
+    value: Option<Value>,
+}
+
+impl ParsedArchiveFrame {
+    pub(crate) fn parse(frame_json: &str) -> Self {
+        Self {
+            value: frame_value(frame_json).filter(Value::is_object),
+        }
+    }
+
+    pub(crate) fn tightens_policy(&self) -> bool {
+        let Some(Value::Object(obj)) = &self.value else {
+            return true;
+        };
+        if let Some(no_backup) = obj.get("noBackup") {
+            if no_backup.as_bool() != Some(false) {
+                return true;
+            }
+        }
+        if let Some(change) = obj.get("historyBackupChange") {
+            if change.as_bool() != Some(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn no_backup(&self) -> bool {
+        let Some(Value::Object(obj)) = &self.value else {
+            return true;
+        };
+        match obj.get("noBackup") {
+            None => false,
+            Some(value) => value.as_bool().unwrap_or(true),
+        }
+    }
+
+    fn history_backup_change(&self) -> Option<bool> {
+        let frame = self.value.as_ref()?;
+        (frame["messageType"] == "system"
+            && frame["backupPolicy"] == 1
+            && frame["noBackup"] == true)
+            .then(|| frame.get("historyBackupChange").and_then(Value::as_bool))
+            .flatten()
+    }
+
+    fn is_history_backup_opt_in(&self) -> bool {
+        self.value
+            .as_ref()
+            .is_some_and(|frame| frame["historyBackupChange"] == true)
+    }
+
+    fn as_value(&self) -> Option<&Value> {
+        self.value.as_ref()
+    }
+}
+
 /// A malformed policy field vetoes backup. Only an absent field uses the old default.
 pub(crate) fn is_frame_no_backup(frame_json: &str) -> bool {
-    frame_no_backup(frame_json)
+    ParsedArchiveFrame::parse(frame_json).no_backup()
 }
 
 pub(crate) fn frame_tightens_policy(frame_json: &str) -> bool {
-    crate::security_policy::frame_tightens_policy(frame_json)
+    ParsedArchiveFrame::parse(frame_json).tightens_policy()
 }
 
 fn frame_no_backup(frame_json: &str) -> bool {
-    let Some(value) = frame_value(frame_json) else {
-        return true;
-    };
-    match value.get("noBackup") {
-        None => false,
-        Some(value) => value.as_bool().unwrap_or(true),
-    }
+    ParsedArchiveFrame::parse(frame_json).no_backup()
 }
 
 fn referenced_message_id(value: &Value) -> Option<&str> {
@@ -649,15 +711,15 @@ fn referenced_message_id(value: &Value) -> Option<&str> {
     .find_map(|path| value.pointer(path).and_then(Value::as_str))
 }
 
-fn target_no_backup(
+fn target_no_backup_for_value(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
-    frame_json: &str,
+    value: Option<&Value>,
 ) -> Result<bool, MLSError> {
-    let Some(value) = frame_value(frame_json) else {
+    let Some(value) = value else {
         return Ok(true);
     };
-    let Some(target_id) = referenced_message_id(&value) else {
+    let Some(target_id) = referenced_message_id(value) else {
         return Ok(false);
     };
     if let Some(raw) =
@@ -678,6 +740,14 @@ fn target_no_backup(
     Ok(true)
 }
 
+fn target_no_backup_parsed(
+    tx: &impl WasmSqlBackend,
+    conversation_id: &str,
+    frame: &ParsedArchiveFrame,
+) -> Result<bool, MLSError> {
+    target_no_backup_for_value(tx, conversation_id, frame.as_value())
+}
+
 pub(crate) fn stamp_outgoing(
     tx: &impl WasmSqlBackend,
     conversation_id: &str,
@@ -685,14 +755,19 @@ pub(crate) fn stamp_outgoing(
 ) -> Result<String, MLSError> {
     let mut value = frame_value(frame_json)
         .ok_or_else(|| MLSError::Cryptography("outgoing archive frame is not JSON".into()))?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        MLSError::Cryptography("outgoing archive frame is not a JSON object".into())
-    })?;
+    if !value.is_object() {
+        return Err(MLSError::Cryptography(
+            "outgoing archive frame is not a JSON object".into(),
+        ));
+    }
+    let inherited_off = target_no_backup_for_value(tx, conversation_id, Some(&value))?;
+    let group_off = !current_enabled(tx, conversation_id)?;
+    let object = value
+        .as_object_mut()
+        .expect("outgoing archive frame was verified to be a JSON object");
     let already_off = object
         .get("noBackup")
         .is_some_and(|flag| flag != &json!(false));
-    let inherited_off = target_no_backup(tx, conversation_id, frame_json)?;
-    let group_off = !current_enabled(tx, conversation_id)?;
     object.insert("backupPolicy".into(), json!(1));
     if already_off || inherited_off || group_off {
         object.insert("noBackup".into(), json!(true));
@@ -705,11 +780,20 @@ pub(crate) fn observe_frame(
     tx: &impl WasmSqlBackend,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<(), MLSError> {
-    observe_verified_frame(
+    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
+    observe_frame_parsed(tx, payload, &frame)
+}
+
+pub(crate) fn observe_frame_parsed(
+    tx: &impl WasmSqlBackend,
+    payload: &QueuedLabyrinthArchivePayload,
+    frame: &ParsedArchiveFrame,
+) -> Result<(), MLSError> {
+    observe_verified_frame_parsed(
         tx,
         &payload.conversation_id,
         payload.seq,
-        &payload.labyrinth_frame_json,
+        frame,
         payload.created_at_ms,
     )
 }
@@ -721,17 +805,20 @@ pub(crate) fn observe_verified_frame(
     frame_json: &str,
     created_at_ms: i64,
 ) -> Result<(), MLSError> {
-    let frame = frame_value(frame_json);
-    let change = frame.as_ref().and_then(|frame| {
-        (frame["messageType"] == "system"
-            && frame["backupPolicy"] == 1
-            && frame["noBackup"] == true)
-            .then(|| frame.get("historyBackupChange").and_then(Value::as_bool))
-            .flatten()
-    });
-    let requested = match change {
+    let frame = ParsedArchiveFrame::parse(frame_json);
+    observe_verified_frame_parsed(tx, conversation_id, seq, &frame, created_at_ms)
+}
+
+pub(crate) fn observe_verified_frame_parsed(
+    tx: &impl WasmSqlBackend,
+    conversation_id: &str,
+    seq: i64,
+    frame: &ParsedArchiveFrame,
+    created_at_ms: i64,
+) -> Result<(), MLSError> {
+    let requested = match frame.history_backup_change() {
         Some(enabled) => enabled,
-        None if frame_no_backup(frame_json) => false,
+        None if frame.no_backup() => false,
         None => return Ok(()),
     };
     if requested != enabled_at_seq(tx, conversation_id, seq)? {
@@ -746,21 +833,36 @@ pub(crate) fn observe_frame_tighten_only(
     tx: &impl WasmSqlBackend,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<(), MLSError> {
-    if frame_value(&payload.labyrinth_frame_json)
-        .as_ref()
-        .is_some_and(|frame| frame["historyBackupChange"] == true)
-    {
+    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
+    observe_frame_tighten_only_parsed(tx, payload, &frame)
+}
+
+pub(crate) fn observe_frame_tighten_only_parsed(
+    tx: &impl WasmSqlBackend,
+    payload: &QueuedLabyrinthArchivePayload,
+    frame: &ParsedArchiveFrame,
+) -> Result<(), MLSError> {
+    if frame.is_history_backup_opt_in() {
         return Ok(());
     }
-    observe_frame(tx, payload)
+    observe_frame_parsed(tx, payload, frame)
 }
 
 pub(crate) fn should_enqueue(
     tx: &impl WasmSqlBackend,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<bool, MLSError> {
-    Ok(!frame_no_backup(&payload.labyrinth_frame_json)
-        && !target_no_backup(tx, &payload.conversation_id, &payload.labyrinth_frame_json)?
+    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
+    should_enqueue_parsed(tx, payload, &frame)
+}
+
+pub(crate) fn should_enqueue_parsed(
+    tx: &impl WasmSqlBackend,
+    payload: &QueuedLabyrinthArchivePayload,
+    frame: &ParsedArchiveFrame,
+) -> Result<bool, MLSError> {
+    Ok(!frame.no_backup()
+        && !target_no_backup_parsed(tx, &payload.conversation_id, frame)?
         && enabled_at_seq(tx, &payload.conversation_id, payload.seq)?)
 }
 
@@ -768,8 +870,9 @@ pub(crate) fn enqueue(
     tx: &impl WasmSqlBackend,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<bool, MLSError> {
-    observe_frame(tx, payload)?;
-    if !should_enqueue(tx, payload)? {
+    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
+    observe_frame_parsed(tx, payload, &frame)?;
+    if !should_enqueue_parsed(tx, payload, &frame)? {
         return Ok(false);
     }
     tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
@@ -791,8 +894,9 @@ pub(crate) fn enqueue_inbound_witness(
     tx: &crate::sqlite_conn::SqliteConn,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<bool, MLSError> {
-    observe_frame(tx, payload)?;
-    if !should_enqueue(tx, payload)? {
+    let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
+    observe_frame_parsed(tx, payload, &frame)?;
+    if !should_enqueue_parsed(tx, payload, &frame)? {
         return Ok(false);
     }
     let payload_bytes = serde_json::to_vec(payload)?;

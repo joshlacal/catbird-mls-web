@@ -4587,3 +4587,126 @@ async fn single_entry_path_tombstones_undecryptable_current_epoch_entry() {
         (12, 1, "TooDistantInThePast", bob.as_str(), BOB_DEVICE)
     );
 }
+
+#[wasm_bindgen_test]
+async fn local_offline_reaction_round_trip() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("reactalice"), did("reactbob"));
+    let cid = "00000000-0000-4000-8000-0000000d0902";
+    let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
+
+    let target_row = send(&bob_client, cid, 1, "offline target")
+        .await
+        .expect("bob sends target message");
+    assert_eq!(target_row.message_id, message_id(1));
+    alice_client.sync().await.expect("alice syncs target");
+
+    let assert_reaction_json = |label: &str, plaintext_json: &str, expected_action: &str| {
+        let parsed: Value = serde_json::from_str(plaintext_json)
+            .unwrap_or_else(|e| panic!("{label}: invalid JSON {plaintext_json:?}: {e}"));
+        assert_eq!(
+            parsed["messageType"], "reaction",
+            "{label}: expected top-level messageType \"reaction\", got {parsed}"
+        );
+        assert!(
+            parsed.get("text").is_none(),
+            "{label}: reaction payload must not have an outer text wrapper: {parsed}"
+        );
+        assert_eq!(parsed["reaction"]["messageId"], message_id(1), "{label}");
+        assert_eq!(parsed["reaction"]["emoji"], "🐦", "{label}");
+        assert_eq!(parsed["reaction"]["action"], expected_action, "{label}");
+    };
+
+    for (msg_num, action) in [(2u32, "add"), (3u32, "remove")] {
+        let reaction_id = message_id(msg_num);
+        let sent_js = alice_client
+            .send_reaction(
+                cid.into(),
+                reaction_id.clone(),
+                message_id(1),
+                "🐦".into(),
+                action.into(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("alice send_reaction({action}) failed: {err:?}"));
+        let sent_row: MessageRow = serde_wasm_bindgen::from_value(sent_js).unwrap();
+        assert_eq!(sent_row.message_id, reaction_id);
+        assert_reaction_json(
+            &format!("sender row ({action})"),
+            &sent_row.plaintext_json,
+            action,
+        );
+
+        bob_client
+            .sync()
+            .await
+            .unwrap_or_else(|err| panic!("bob sync ({action}) failed: {err:?}"));
+        let bob_rows: Vec<MessageRow> =
+            serde_wasm_bindgen::from_value(bob_client.list_messages(cid.into(), None, 50).unwrap())
+                .unwrap();
+        let received_row = bob_rows
+            .into_iter()
+            .find(|row| row.message_id == reaction_id)
+            .unwrap_or_else(|| panic!("bob missing received reaction {reaction_id} ({action})"));
+        assert_reaction_json(
+            &format!("received row ({action})"),
+            &received_row.plaintext_json,
+            action,
+        );
+    }
+
+    // Normal text that looks like a reaction JSON frame must still round-trip as text.
+    let json_looking_text = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"00000000-0000-4000-8000-000000000001","emoji":"🐦","action":"add"}}"#;
+    let text_sent = send(&bob_client, cid, 4, json_looking_text)
+        .await
+        .expect("bob sends json-looking text");
+    alice_client
+        .sync()
+        .await
+        .expect("alice syncs json-looking text");
+    let alice_rows: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    let text_received = alice_rows
+        .into_iter()
+        .find(|row| row.message_id == message_id(4))
+        .expect("alice received json-looking text");
+    for (label, raw) in [
+        ("json-looking sender row", text_sent.plaintext_json.as_str()),
+        (
+            "json-looking received row",
+            text_received.plaintext_json.as_str(),
+        ),
+    ] {
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["text"], json_looking_text, "{label}");
+        assert!(parsed.get("reaction").is_none(), "{label}");
+        assert_ne!(parsed["messageType"], "reaction", "{label}");
+    }
+
+    // Verify Bob's persisted archive representation for both received reactions.
+    drop(alice_client);
+    drop(bob_client);
+    let bob_db = account_db(&bob);
+    for (msg_num, action) in [(2u32, "add"), (3u32, "remove")] {
+        let reaction_id = message_id(msg_num);
+        let evidence_key = format!("native.message:{cid}:{reaction_id}");
+        let raw = bob_db
+            .backend()
+            .get_labyrinth_state(&evidence_key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("bob missing archive evidence for {reaction_id}"));
+        let archive: QueuedLabyrinthArchivePayload = serde_json::from_slice(&raw).unwrap();
+        assert_reaction_json(
+            &format!("archive plaintext_json ({action})"),
+            &archive.plaintext_json,
+            action,
+        );
+        assert_reaction_json(
+            &format!("archive labyrinth_frame_json ({action})"),
+            &archive.labyrinth_frame_json,
+            action,
+        );
+        assert_eq!(archive.plaintext_json, archive.labyrinth_frame_json);
+    }
+}

@@ -1487,6 +1487,7 @@ impl SqliteConn {
 
     /// Open an isolated in-memory unified SQLite database (`:memory:`) for
     /// deterministic WASM conformance replay (`T7-GOLDEN-50` / `Spec §6.1`).
+    #[cfg(any(test, feature = "golden-conformance", feature = "test-support"))]
     pub fn open_in_memory(key: &str) -> Result<Self, WasmSqliteError> {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;

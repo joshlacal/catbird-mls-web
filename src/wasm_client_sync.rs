@@ -72,6 +72,14 @@ const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
 const DECLARATION_RKEY: &str = "self";
 pub(crate) const MAX_CONCURRENT_ROOM_TASKS: usize = 6;
 
+struct VerifiedPdsDeviceRecords {
+    pds_endpoint: String,
+    atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
+    allow_test_fallback: bool,
+    entries: Vec<(String, Vec<u8>, Value)>,
+    enrolled_map: BTreeMap<String, Vec<u8>>,
+}
+
 fn leaf_recovery_requests<'a>(state: &'a Value, target_request_id: Option<&str>) -> Vec<&'a Value> {
     let mut requests: Vec<&Value> = state["pendingLeafRecoveryRequests"]
         .as_array()
@@ -2407,12 +2415,11 @@ impl WasmMlsClient {
         }
     }
 
-    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
+    async fn fetch_verified_pds_device_entries_or_tombstone_via_pds(
         &self,
         session_token: &str,
         did: &str,
-        persist: bool,
-    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+    ) -> Result<(Option<VerifiedPdsDeviceRecords>, bool), MLSError> {
         let require_repo_proof = did != self.account_did;
         let resolved_doc = self
             .resolve_did_document(session_token, did)
@@ -2478,6 +2485,59 @@ impl WasmMlsClient {
         for (device_id, pk, _) in &entries {
             enrolled_map.insert(device_id.clone(), pk.clone());
         }
+        Ok((
+            Some(VerifiedPdsDeviceRecords {
+                pds_endpoint,
+                atproto_key,
+                allow_test_fallback,
+                entries,
+                enrolled_map,
+            }),
+            false,
+        ))
+    }
+
+    /// Return the CAR-proof-verified `device_id -> signature_public_key` map for all of this
+    /// account's `blue.catbird.chat.device` records on its PDS, including already-revoked devices.
+    pub(crate) async fn fetch_verified_own_pds_device_keys(
+        &self,
+        session_token: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, MLSError> {
+        match self
+            .fetch_verified_pds_device_entries_or_tombstone_via_pds(
+                session_token,
+                &self.account_did,
+            )
+            .await?
+        {
+            (Some(verified), _) => Ok(verified.enrolled_map),
+            (None, _) => Err(MLSError::Cryptography(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{}`",
+                self.account_did
+            ))),
+        }
+    }
+
+    pub(crate) async fn fetch_pds_device_and_revocation_keys_or_tombstone_via_pds(
+        &self,
+        session_token: &str,
+        did: &str,
+        persist: bool,
+    ) -> Result<(Option<(Vec<(String, Vec<u8>)>, Vec<([u8; 32], u64)>)>, bool), MLSError> {
+        let require_repo_proof = did != self.account_did;
+        let (verified, tombstoned) = self
+            .fetch_verified_pds_device_entries_or_tombstone_via_pds(session_token, did)
+            .await?;
+        let Some(VerifiedPdsDeviceRecords {
+            pds_endpoint,
+            atproto_key,
+            allow_test_fallback,
+            entries,
+            enrolled_map,
+        }) = verified
+        else {
+            return Ok((None, tombstoned));
+        };
         let raw_revocation_records = self
             .paginate_pds_collection_or_tombstone_wasm(
                 &pds_endpoint,

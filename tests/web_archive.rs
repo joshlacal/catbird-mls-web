@@ -568,15 +568,6 @@ async fn flush_observes_all_queued_opt_outs_before_selecting_rows() {
     );
     account_db(&alice)
         .write_tx(|tx| {
-            tx.put_account_meta(
-                &chat_wire::conversation_roster_key(cid),
-                &json!({
-                    alice.as_str(): { "status": "active", "role": "admin" },
-                    bob.as_str(): { "status": "active", "role": "member" },
-                })
-                .to_string(),
-                normal.created_at_ms,
-            )?;
             tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
                 item_id: control_id.into(),
                 conversation_id: cid.into(),
@@ -595,11 +586,11 @@ async fn flush_observes_all_queued_opt_outs_before_selecting_rows() {
     assert!(space_writes().is_empty());
 }
 
-/// Without a verified active-admin roster entry, a queued `historyBackupChange: false` control
-/// frame must not flip group-wide archive policy during flush (though the `noBackup: true`
-/// control frame itself is still dropped by `should_enqueue`).
+/// Even without a `stored_roster`, a queued `historyBackupChange: false` opt-out control frame
+/// must still tighten the conversation's archive policy during flush so later messages remain
+/// unarchived (`observe_frame_tighten_only` parity with core).
 #[wasm_bindgen_test]
-async fn flush_ignores_queued_opt_out_without_verified_admin_roster() {
+async fn flush_respects_queued_opt_out_without_stored_roster() {
     let _fetch = install();
     let (alice, bob) = (did("archivenorosteralice"), did("archivenorosterbob"));
     let cid = "00000000-0000-4000-8000-0000000c0018";
@@ -638,17 +629,76 @@ async fn flush_ignores_queued_opt_out_without_verified_admin_roster() {
         .unwrap();
 
     let client = open(&alice, ALICE_DEVICE).await;
-    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 1);
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
     drop(client);
     assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
+    let flips_raw = account_db(&alice)
+        .backend()
+        .get_account_meta(&format!("archive.policy.flips:{cid}"))
+        .unwrap()
+        .expect("queued opt-out must record archive.policy.flips even without stored_roster");
+    let flips: Value = serde_json::from_str(&flips_raw).unwrap();
     assert_eq!(
-        account_db(&alice)
-            .backend()
-            .get_account_meta(&format!("archive.policy.flips:{cid}"))
-            .unwrap(),
-        None,
-        "missing stored_roster must fail closed and leave archive.policy.flips unchanged"
+        flips
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|f| f["enabled"].as_bool()),
+        Some(false)
     );
+}
+
+/// During queue flush, `observe_frame_tighten_only` must never loosen an already-off policy from
+/// a queued `historyBackupChange: true` frame, leaving subsequent messages unarchived.
+#[wasm_bindgen_test]
+async fn flush_does_not_loosen_policy_from_queued_opt_in() {
+    let _fetch = install();
+    let (alice, bob) = (did("archiveoptinalice"), did("archiveoptinbob"));
+    let cid = "00000000-0000-4000-8000-0000000c0019";
+    let message_id = "00000000-0000-4000-8000-0000000d001a";
+    let control_id = "00000000-0000-4000-8000-0000000d001b";
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 1, true, true);
+    publish_epoch(&bob, &bob_signer, 2, false, true);
+    let normal = queue_own_send(&alice, &bob, &alice_signer, cid, message_id);
+    let frame = json!({
+        "version": 1, "messageType": "system", "text": "History backup turned on",
+        "historyBackupChange": true, "backupPolicy": 1, "noBackup": true,
+    })
+    .to_string();
+    let control = queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        cid,
+        control_id,
+        2,
+        &frame,
+        frame.clone(),
+    );
+    account_db(&alice)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &format!("archive.policy.flips:{cid}"),
+                &json!([{ "seq": 1, "enabled": false }]).to_string(),
+                normal.created_at_ms,
+            )?;
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: control_id.into(),
+                conversation_id: cid.into(),
+                group_id_hex: control.group_id_hex.clone(),
+                seq: 2,
+                payload_bytes: serde_json::to_vec(&control).unwrap(),
+                created_at_ms: normal.created_at_ms + 1,
+            })
+        })
+        .unwrap();
+
+    let client = open(&alice, ALICE_DEVICE).await;
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    drop(client);
+    assert_eq!(queued_rows(&alice), 0);
+    assert!(space_writes().is_empty());
 }
 
 #[wasm_bindgen_test]

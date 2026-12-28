@@ -633,3 +633,182 @@ async fn opfs_lock_fails_fast_when_held_and_releases_on_error_and_handoff() {
     SqliteConn::initialize_opfs().await.unwrap();
     SqliteConn::delete_opfs_database(&path).unwrap();
 }
+
+#[wasm_bindgen_test]
+fn sqlite_conn_exec_and_query_helpers_cover_bindings_blobs_and_errors() {
+    let conn = SqliteConn::open_in_memory(&"bc".repeat(32)).unwrap();
+    conn.exec_raw(
+        "CREATE TABLE helper_test (
+            id TEXT PRIMARY KEY,
+            label TEXT,
+            count INTEGER,
+            payload BLOB
+        )",
+    )
+    .unwrap();
+
+    // 1. Exercise all four execute methods with text, integer, and BLOB bindings.
+    conn.exec_with_text_params(
+        "INSERT INTO helper_test (id, label, count, payload) VALUES (?1, ?2, 10, NULL)",
+        &[(1, "text-only"), (2, "alpha")],
+    )
+    .unwrap();
+    conn.exec_with_mixed_params(
+        "INSERT INTO helper_test (id, label, count, payload) VALUES (?1, ?2, ?3, X'')",
+        &[(1, "mixed-empty-blob"), (2, "beta")],
+        &[(3, -42)],
+    )
+    .unwrap();
+    conn.exec_with_text_and_blob_params(
+        "INSERT INTO helper_test (id, label, count, payload) VALUES (?1, NULL, 30, ?2)",
+        &[(1, "text-blob-null-label")],
+        &[(2, b"\x00\x01\x02\xff")],
+    )
+    .unwrap();
+    conn.exec_with_text_int_blob_params(
+        "INSERT INTO helper_test (id, label, count, payload) VALUES (?1, ?2, ?3, ?4)",
+        &[(1, "all-types"), (2, "gamma")],
+        &[(3, 9_007_199_254_740_991)],
+        &[(4, b"payload-bytes")],
+    )
+    .unwrap();
+
+    // 2. query_text & query_text_mixed: NULL and non-NULL text + integer filtering.
+    assert_eq!(
+        conn.query_text(
+            "SELECT id, label, count FROM helper_test WHERE id = ?1",
+            &[(1, "text-blob-null-label")],
+            3,
+        )
+        .unwrap(),
+        vec![vec![
+            Some("text-blob-null-label".into()),
+            None,
+            Some("30".into()),
+        ]]
+    );
+    assert_eq!(
+        conn.query_text_mixed(
+            "SELECT id, label, count FROM helper_test WHERE label = ?1 AND count = ?2",
+            &[(1, "beta")],
+            &[(2, -42)],
+            3,
+        )
+        .unwrap(),
+        vec![vec![
+            Some("mixed-empty-blob".into()),
+            Some("beta".into()),
+            Some("-42".into()),
+        ]]
+    );
+
+    // 3. query_text_int_blob vs query_blob semantics for NULL, empty, non-empty, and missing rows.
+    let heterogenous = conn
+        .query_text_int_blob(
+            "SELECT id, label, payload FROM helper_test WHERE count >= ?1 ORDER BY id ASC",
+            &[],
+            &[(1, -100)],
+            3,
+            &[2],
+        )
+        .unwrap();
+    assert_eq!(
+        heterogenous,
+        vec![
+            vec![
+                (Some("all-types".into()), None),
+                (Some("gamma".into()), None),
+                (None, Some(b"payload-bytes".to_vec())),
+            ],
+            vec![
+                (Some("mixed-empty-blob".into()), None),
+                (Some("beta".into()), None),
+                // Zero-length BLOB maps to (None, None) in query_text_int_blob.
+                (None, None),
+            ],
+            vec![
+                (Some("text-blob-null-label".into()), None),
+                (None, None),
+                (None, Some(b"\x00\x01\x02\xff".to_vec())),
+            ],
+            vec![
+                (Some("text-only".into()), None),
+                (Some("alpha".into()), None),
+                // SQL NULL BLOB maps to (None, None) in query_text_int_blob.
+                (None, None),
+            ],
+        ]
+    );
+
+    // query_blob returns Ok(Some(Vec::new())) for NULL or zero-length BLOBs and Ok(None) when absent.
+    assert_eq!(
+        conn.query_blob(
+            "SELECT payload FROM helper_test WHERE id = ?1",
+            &[(1, "all-types")],
+        )
+        .unwrap(),
+        Some(b"payload-bytes".to_vec())
+    );
+    assert_eq!(
+        conn.query_blob(
+            "SELECT payload FROM helper_test WHERE id = ?1",
+            &[(1, "text-only")],
+        )
+        .unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        conn.query_blob(
+            "SELECT payload FROM helper_test WHERE id = ?1",
+            &[(1, "mixed-empty-blob")],
+        )
+        .unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        conn.query_blob(
+            "SELECT payload FROM helper_test WHERE id = ?1",
+            &[(1, "does-not-exist")],
+        )
+        .unwrap(),
+        None
+    );
+
+    // 4. Early error handling: invalid SQL, embedded NUL bytes, bad bind index, and col_count range.
+    assert!(matches!(
+        conn.exec_with_text_params("NOT VALID SQL", &[]),
+        Err(WasmSqliteError::Sqlite { .. })
+    ));
+    assert!(matches!(
+        conn.query_blob("SELECT * FROM missing_table WHERE id = ?1", &[(1, "a")]),
+        Err(WasmSqliteError::Sqlite { .. })
+    ));
+    assert!(matches!(
+        conn.exec_with_text_params("SELECT 1\0", &[]),
+        Err(WasmSqliteError::Serialization(_))
+    ));
+    assert!(matches!(
+        conn.exec_with_text_params(
+            "INSERT INTO helper_test (id) VALUES (?1)",
+            &[(1, "bad\0value")],
+        ),
+        Err(WasmSqliteError::Serialization(_))
+    ));
+    assert!(matches!(
+        conn.exec_with_mixed_params("SELECT ?1", &[], &[(99, 1)]),
+        Err(WasmSqliteError::Sqlite { .. })
+    ));
+    // sqlite_col_idx(col_count) must run before sqlite3_prepare_v2 (SQLITE_RANGE = 25).
+    assert!(matches!(
+        conn.query_text("NOT VALID SQL", &[], usize::MAX),
+        Err(WasmSqliteError::Sqlite { code: 25, .. })
+    ));
+    assert!(matches!(
+        conn.query_text_mixed("NOT VALID SQL", &[], &[], usize::MAX),
+        Err(WasmSqliteError::Sqlite { code: 25, .. })
+    ));
+    assert!(matches!(
+        conn.query_text_int_blob("NOT VALID SQL", &[], &[], usize::MAX, &[]),
+        Err(WasmSqliteError::Sqlite { code: 25, .. })
+    ));
+}

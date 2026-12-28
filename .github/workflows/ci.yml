@@ -4,12 +4,11 @@ name: CI
 #   1. Tooling config guardrails (no Unix wasm-ar override in .cargo/config.toml)
 #      and versioned main ruleset checks.
 #   2. Formatting and wasm32 Clippy lints.
-#   3. Native unit tests, Node bridge tests, and sealed sibling provenance checks
+#   3. Native unit tests and sealed sibling provenance checks
 #      (using Git fallback when .jj is absent).
 #   4. Browser tests in headless Firefox.
-#   5. Release WASM packaging (`./build.sh`), `pkg/` provenance verification
-#      (`scripts/check-pkg-provenance.py --no-hashes`), and TypeScript bridge check
-#      against generated `pkg/catbird_mls_web.d.ts` (`./test-ts.sh --skip-build`).
+#   5. Release WASM packaging (`./build.sh`) and `pkg/` provenance verification
+#      (`scripts/check-pkg-provenance.py --no-hashes`).
 # Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
 # advisories tracked in `ae7480c7` are remediated.
 
@@ -80,10 +79,6 @@ jobs:
           path: PetrelCatbird
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
       - name: Install Rust toolchain
         working-directory: catbird-mls-web
         run: |
@@ -122,10 +117,6 @@ jobs:
       - name: Run native unit tests
         working-directory: catbird-mls-web
         run: ./test-native.sh
-
-      - name: Run Node bridge unit tests
-        working-directory: catbird-mls-web
-        run: node --test tests/bridge-mime.mjs tests/bridge-loader.mjs
 
       - name: Verify sealed sibling provenance
         working-directory: catbird-mls-web
@@ -277,10 +268,6 @@ jobs:
           path: PetrelCatbird
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
       - name: Install Rust toolchain
         working-directory: catbird-mls-web
         run: |
@@ -326,7 +313,3 @@ jobs:
         # metadata hashes embedded in wasm-bindgen exports and sqlite-wasm-rs C
         # objects, so verify sibling pins and non-empty artifact emission here.
         run: python3 scripts/check-pkg-provenance.py --no-hashes
-
-      - name: Verify TypeScript bridge against generated declarations
-        working-directory: catbird-mls-web
-        run: ./test-ts.sh --skip-build

@@ -1465,70 +1465,14 @@ impl SqliteConn {
         Ok(count)
     }
 
-    /// Prepare a SQL statement, bind text parameters, execute, and return nothing.
-    ///
-    /// `params` is a list of `(index, value)` pairs where index is 1-based.
-    pub fn exec_with_text_params(
-        &self,
-        sql: &str,
-        params: &[(i32, &str)],
-    ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` points to `val_len` non-negative readable bytes
-            // copied immediately by SQLite under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
-    }
-
-    /// Prepare a SQL statement, bind text and integer parameters, execute.
-    pub fn exec_with_mixed_params(
+    /// Prepare `sql` and bind text, integer, and BLOB parameters at their 1-based indices.
+    fn prepare_and_bind(
         &self,
         sql: &str,
         text_params: &[(i32, &str)],
         int_params: &[(i32, i64)],
-    ) -> Result<(), WasmSqliteError> {
+        blob_params: &[(i32, &[u8])],
+    ) -> Result<PreparedStmt, WasmSqliteError> {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
@@ -1578,12 +1522,137 @@ impl SqliteConn {
             }
         }
 
+        for &(idx, val) in blob_params {
+            let val_len = sqlite_len_i32(val.len())?;
+            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
+            // and copied immediately under `SQLITE_TRANSIENT`.
+            let ret = unsafe {
+                sqlite3_bind_blob(
+                    stmt.0,
+                    idx,
+                    val.as_ptr().cast(),
+                    val_len,
+                    sqlite_transient(),
+                )
+            };
+            if ret != SQLITE_OK {
+                return Err(self.last_error(ret));
+            }
+        }
+
+        Ok(stmt)
+    }
+
+    /// Execute a prepared and bound statement expected to complete with `SQLITE_DONE`.
+    fn exec_bound(&self, stmt: PreparedStmt) -> Result<(), WasmSqliteError> {
         // SAFETY: `stmt.0` is prepared and all parameters are bound.
         let step = unsafe { sqlite3_step(stmt.0) };
         if step != SQLITE_DONE {
             return Err(self.last_error(step));
         }
         Ok(())
+    }
+
+    /// Read column `col` of the current `SQLITE_ROW` as an optional UTF-8 string.
+    ///
+    /// # Safety
+    /// `stmt` must be positioned on `SQLITE_ROW`.
+    unsafe fn read_text_column(stmt: &PreparedStmt, col: i32) -> Option<String> {
+        // SAFETY: Caller guarantees `stmt.0` is positioned on `SQLITE_ROW`; non-null
+        // `sqlite3_column_text` returns a NUL-terminated UTF-8 buffer valid until the next
+        // step/finalize.
+        let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
+            let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
+            Some(c_str.to_string_lossy().into_owned())
+        }
+    }
+
+    /// Read column `col` of the current `SQLITE_ROW` as a non-empty byte vector,
+    /// returning `None` when the column is SQL NULL or a zero-length BLOB.
+    ///
+    /// # Safety
+    /// `stmt` must be positioned on `SQLITE_ROW`.
+    unsafe fn read_blob_column(stmt: &PreparedStmt, col: i32) -> Option<Vec<u8>> {
+        // SAFETY: Caller guarantees `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob`
+        // precedes `sqlite3_column_bytes` per SQLite's pointer-stability rule.
+        let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, col) };
+        let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, col) });
+        if blob_ptr.is_null() || blob_len == 0 {
+            None
+        } else {
+            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len > 0` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
+            Some(slice.to_vec())
+        }
+    }
+
+    /// Step all rows from a prepared and bound statement, mapping each `SQLITE_ROW` via `read_row`.
+    fn step_rows<T>(
+        &self,
+        stmt: PreparedStmt,
+        mut read_row: impl FnMut(&PreparedStmt) -> Result<T, WasmSqliteError>,
+    ) -> Result<Vec<T>, WasmSqliteError> {
+        let mut rows = Vec::new();
+        loop {
+            // SAFETY: `stmt.0` is prepared and bound.
+            let step = unsafe { sqlite3_step(stmt.0) };
+            if step == SQLITE_ROW {
+                rows.push(read_row(&stmt)?);
+            } else if step == SQLITE_DONE {
+                break;
+            } else {
+                return Err(self.last_error(step));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Shared text-row query helper for `query_text` and `query_text_mixed`.
+    fn query_text_rows(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+        col_count: usize,
+    ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
+        crate::browser_session::check()
+            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
+        let _ = sqlite_col_idx(col_count)?;
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
+        self.step_rows(stmt, |stmt| {
+            let mut row = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let col = sqlite_col_idx(i)?;
+                // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                row.push(unsafe { Self::read_text_column(stmt, col) });
+            }
+            Ok(row)
+        })
+    }
+
+    /// Prepare a SQL statement, bind text parameters, execute, and return nothing.
+    ///
+    /// `params` is a list of `(index, value)` pairs where index is 1-based.
+    pub fn exec_with_text_params(
+        &self,
+        sql: &str,
+        params: &[(i32, &str)],
+    ) -> Result<(), WasmSqliteError> {
+        self.exec_with_text_int_blob_params(sql, params, &[], &[])
+    }
+
+    /// Prepare a SQL statement, bind text and integer parameters, execute.
+    pub fn exec_with_mixed_params(
+        &self,
+        sql: &str,
+        text_params: &[(i32, &str)],
+        int_params: &[(i32, i64)],
+    ) -> Result<(), WasmSqliteError> {
+        self.exec_with_text_int_blob_params(sql, text_params, int_params, &[])
     }
 
     /// Prepare a SQL statement, bind text and blob parameters, execute.
@@ -1602,79 +1671,8 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in blob_params {
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
-            // and copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    idx,
-                    val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, blob_params)?;
+        self.exec_bound(stmt)
     }
 
     pub fn exec_with_text_and_blob_params(
@@ -1683,71 +1681,7 @@ impl SqliteConn {
         text_params: &[(i32, &str)],
         blob_params: &[(i32, &[u8])],
     ) -> Result<(), WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in blob_params {
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `val.as_ptr()` is valid for `val_len` non-negative bytes
-            // and copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_blob(
-                    stmt.0,
-                    idx,
-                    val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        // SAFETY: `stmt.0` is prepared and all parameters are bound.
-        let step = unsafe { sqlite3_step(stmt.0) };
-        if step != SQLITE_DONE {
-            return Err(self.last_error(step));
-        }
-        Ok(())
+        self.exec_with_text_int_blob_params(sql, text_params, &[], blob_params)
     }
 
     /// Query rows with text params. Returns column values as strings for each row.
@@ -1757,76 +1691,7 @@ impl SqliteConn {
         params: &[(i32, &str)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    // SAFETY: `stmt.0` is positioned on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                    // returns a NUL-terminated UTF-8 buffer valid until the next step/finalize.
-                    let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                    if ptr.is_null() {
-                        row.push(None);
-                    } else {
-                        // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-                        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                        row.push(Some(c_str.to_string_lossy().into_owned()));
-                    }
-                }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-
-        Ok(rows)
+        self.query_text_rows(sql, params, &[], col_count)
     }
 
     /// Query rows with mixed text/int params. Returns column values as strings.
@@ -1837,84 +1702,7 @@ impl SqliteConn {
         int_params: &[(i32, i64)],
         col_count: usize,
     ) -> Result<Vec<Vec<Option<String>>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    // SAFETY: `stmt.0` is positioned on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                    // returns a NUL-terminated UTF-8 buffer valid until the next step/finalize.
-                    let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                    if ptr.is_null() {
-                        row.push(None);
-                    } else {
-                        // SAFETY: `ptr` is non-null, NUL-terminated by SQLite, and copied immediately.
-                        let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                        row.push(Some(c_str.to_string_lossy().into_owned()));
-                    }
-                }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
-            }
-        }
-
-        Ok(rows)
+        self.query_text_rows(sql, text_params, int_params, col_count)
     }
 
     /// Query rows with text + int params, returning a heterogeneous row
@@ -1941,99 +1729,22 @@ impl SqliteConn {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         let _ = sqlite_col_idx(col_count)?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
-        for &(idx, val) in int_params {
-            // SAFETY: `stmt.0` is a live prepared statement.
-            let ret = unsafe { sqlite3_bind_int64(stmt.0, idx, val) };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
+        let stmt = self.prepare_and_bind(sql, text_params, int_params, &[])?;
         let blob_set: std::collections::HashSet<usize> = blob_cols.iter().copied().collect();
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: `stmt.0` is prepared and bound.
-            let step = unsafe { sqlite3_step(stmt.0) };
-            if step == SQLITE_ROW {
-                let mut row = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let col = sqlite_col_idx(i)?;
-                    if blob_set.contains(&i) {
-                        // SAFETY: `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob` precedes
-                        // `sqlite3_column_bytes` per SQLite's pointer-stability rule.
-                        let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, col) };
-                        let blob_len =
-                            sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, col) });
-                        if blob_ptr.is_null() || blob_len == 0 {
-                            row.push((None, None));
-                        } else {
-                            // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len` bytes.
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len)
-                            };
-                            row.push((None, Some(slice.to_vec())));
-                        }
-                    } else {
-                        // SAFETY: `stmt.0` is on `SQLITE_ROW`; non-null `sqlite3_column_text`
-                        // returns a NUL-terminated buffer valid until the next step/finalize.
-                        let ptr = unsafe { sqlite3_column_text(stmt.0, col) };
-                        if ptr.is_null() {
-                            row.push((None, None));
-                        } else {
-                            // SAFETY: `ptr` is non-null, NUL-terminated, and copied immediately.
-                            let c_str = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                            row.push((Some(c_str.to_string_lossy().into_owned()), None));
-                        }
-                    }
+        self.step_rows(stmt, |stmt| {
+            let mut row = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let col = sqlite_col_idx(i)?;
+                if blob_set.contains(&i) {
+                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                    row.push((None, unsafe { Self::read_blob_column(stmt, col) }));
+                } else {
+                    // SAFETY: `step_rows` invokes `read_row` only when `stmt` is on `SQLITE_ROW`.
+                    row.push((unsafe { Self::read_text_column(stmt, col) }, None));
                 }
-                rows.push(row);
-            } else if step == SQLITE_DONE {
-                break;
-            } else {
-                return Err(self.last_error(step));
             }
-        }
-
-        Ok(rows)
+            Ok(row)
+        })
     }
 
     /// Query that returns blob data from column 0.
@@ -2042,61 +1753,14 @@ impl SqliteConn {
         sql: &str,
         text_params: &[(i32, &str)],
     ) -> Result<Option<Vec<u8>>, WasmSqliteError> {
-        crate::browser_session::check()
-            .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
-        let c_sql = CString::new(sql).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-        let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-
-        // SAFETY: `self.db` is an open `sqlite3*`, `c_sql` is NUL-terminated, and `&mut raw_stmt`
-        // is a valid out-pointer.
-        let ret = unsafe {
-            sqlite3_prepare_v2(
-                self.db,
-                c_sql.as_ptr().cast(),
-                -1,
-                &mut raw_stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if ret != SQLITE_OK || raw_stmt.is_null() {
-            return Err(self.last_error(ret));
-        }
-        let stmt = PreparedStmt(raw_stmt);
-
-        for &(idx, val) in text_params {
-            let c_val =
-                CString::new(val).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
-            let val_len = sqlite_len_i32(val.len())?;
-            // SAFETY: `stmt.0` is live; `c_val` is valid for `val_len` non-negative bytes and
-            // copied immediately under `SQLITE_TRANSIENT`.
-            let ret = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    idx,
-                    c_val.as_ptr().cast(),
-                    val_len,
-                    sqlite_transient(),
-                )
-            };
-            if ret != SQLITE_OK {
-                return Err(self.last_error(ret));
-            }
-        }
-
+        let stmt = self.prepare_and_bind(sql, text_params, &[], &[])?;
         // SAFETY: `stmt.0` is prepared and bound.
         let step = unsafe { sqlite3_step(stmt.0) };
         if step == SQLITE_ROW {
-            // SAFETY: `stmt.0` is on `SQLITE_ROW`; `sqlite3_column_blob` precedes
-            // `sqlite3_column_bytes` per SQLite's pointer-stability rule.
-            let blob_ptr = unsafe { sqlite3_column_blob(stmt.0, 0) };
-            let blob_len = sqlite_nonneg_usize(unsafe { sqlite3_column_bytes(stmt.0, 0) });
-            if blob_ptr.is_null() || blob_len == 0 {
-                Ok(Some(Vec::new()))
-            } else {
-                // SAFETY: `blob_ptr` is non-null, `u8`-aligned, and valid for `blob_len` bytes.
-                let slice = unsafe { std::slice::from_raw_parts(blob_ptr.cast::<u8>(), blob_len) };
-                Ok(Some(slice.to_vec()))
-            }
+            // SAFETY: `stmt` is positioned on `SQLITE_ROW`.
+            Ok(Some(
+                unsafe { Self::read_blob_column(&stmt, 0) }.unwrap_or_default(),
+            ))
         } else if step == SQLITE_DONE {
             Ok(None)
         } else {

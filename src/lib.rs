@@ -272,17 +272,14 @@ pub struct OptInStatusResult {
 
 /// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn build_get_devices_url(
-    base_url: &str,
-    dids: &[String],
-) -> Result<reqwest::Url, String> {
+pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<url::Url, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("MLS base URL is not configured".to_string());
     }
     let endpoint = format!("{trimmed}/xrpc/blue.catbird.chat.getDevices");
     let dids_param = dids.join(",");
-    reqwest::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
+    url::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
         .map_err(|e| format!("URL parse error: {e}"))
 }
 

@@ -22,6 +22,10 @@ parser.add_argument('--fixture', default=str(root / 'tests/fixtures/chat-artifac
 parser.add_argument('--no-siblings', action='store_true',
                     help='skip comparing the recorded revisions with ../catbird-mls, '
                          '../labyrinth, ../catbird-atproto, ../Petrel and ../PetrelCatbird')
+parser.add_argument('--no-hashes', action='store_true',
+                    help='verify that every recorded pkg/ file exists and is non-empty '
+                         'without requiring cross-host SHA-256 equality (rustc/wasm-bindgen '
+                         'embed host- and path-dependent metadata hashes)')
 args = parser.parse_args()
 pkg = Path(args.pkg_dir).resolve()
 manifest = json.loads(Path(args.fixture).read_bytes())
@@ -70,7 +74,14 @@ for name, expected in sorted(package['files'].items()):
     if not path.is_file():
         failures.append(f'missing {path}')
         continue
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    if not data:
+        failures.append(f'empty {path}')
+        continue
+    actual = hashlib.sha256(data).hexdigest()
+    if args.no_hashes:
+        print(f'ok {name} {actual} ({len(data)} bytes; hash check skipped)')
+        continue
     status = 'ok' if actual == expected else 'MISMATCH'
     print(f'{status} {name} {actual}')
     if actual != expected:

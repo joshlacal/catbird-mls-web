@@ -102,7 +102,18 @@ pub struct SqliteConn {
 thread_local! {
     static OPEN_DATABASES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static OPFS_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPFS_OWNER_RELEASE: std::cell::RefCell<Option<js_sys::Function>> = const { std::cell::RefCell::new(None) };
+    static OPFS_OWNER_DONE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
+    static OPFS_PENDING_RELEASE: std::cell::RefCell<Option<js_sys::Promise>> = const { std::cell::RefCell::new(None) };
+    static OPFS_POOL_PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> = std::cell::RefCell::new(None);
+    static OPFS_POOL_PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPFS_INIT_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+
+const OPFS_OWNER_LOCK_NAME: &str = "catbird-mls-web:opfs-sahpool-owner";
+const OPFS_INIT_FAULT_NONE: u8 = 0;
+const OPFS_INIT_FAULT_INSTALL: u8 = 1;
+const OPFS_INIT_FAULT_ENSURE_CAPACITY: u8 = 2;
 
 /// Use the signed archive time when available. Older queued records may lack a receipt.
 pub(crate) fn archive_frame_position(
@@ -127,14 +138,58 @@ pub(crate) fn archive_frame_position(
     Ok((frame.seq, receipt.issued_at_ms))
 }
 
+fn release_opfs_owner_lock() {
+    OPFS_OWNER.with(|owner| owner.set(false));
+    let release = OPFS_OWNER_RELEASE.with(|cell| cell.borrow_mut().take());
+    let done = OPFS_OWNER_DONE.with(|cell| cell.borrow_mut().take());
+    if let Some(resolve) = release {
+        let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+    }
+    if let Some(promise) = done {
+        OPFS_PENDING_RELEASE.with(|cell| {
+            *cell.borrow_mut() = Some(promise);
+        });
+    }
+}
+
+/// Await completion of any asynchronous Web Lock release triggered in this
+/// Worker. Per the Web Locks API, resolving the callback's hold promise releases
+/// the lock asynchronously when the outer `navigator.locks.request()` promise
+/// settles; awaiting it avoids spurious `ifAvailable: true` contention on immediate retry.
+async fn await_pending_opfs_release() {
+    let pending = OPFS_PENDING_RELEASE.with(|cell| cell.borrow_mut().take());
+    if let Some(promise) = pending {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+}
+
+fn pause_opfs_pool_if_installed() {
+    if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
+        return;
+    }
+    let pause_fn = OPFS_POOL_PAUSE.with(|cell| cell.borrow_mut().take());
+    if let Some(pause) = pause_fn {
+        pause();
+        OPFS_POOL_PAUSED.with(|paused| paused.set(true));
+    }
+}
+
 /// Origin-wide exclusive owner of the persistent SAH pool. The pool itself does
 /// not exclude other Workers or tabs: on a cold directory each context creates
-/// its own backing files for the same database name (split brain). The Web Lock
-/// is held until this Worker's global is destroyed (terminate, reload, close).
-async fn acquire_opfs_owner() -> Result<(), WasmSqliteError> {
+/// its own backing files for the same database name (split brain).
+///
+/// Requests the Web Lock with `{ mode: "exclusive", ifAvailable: true }` so a
+/// second Worker fails fast with `SQLITE_BUSY` instead of hanging forever, and
+/// stores a release handle in thread-local state so setup errors or explicit
+/// hand-off can release the lock cleanly before Worker termination.
+async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
     if OPFS_OWNER.with(std::cell::Cell::get) {
-        return Ok(());
+        return Ok(false);
+    }
+    await_pending_opfs_release().await;
+    if OPFS_OWNER.with(std::cell::Cell::get) {
+        return Ok(false);
     }
     let unavailable = |detail: &str| WasmSqliteError::Sqlite {
         code: SQLITE_CANTOPEN,
@@ -150,37 +205,73 @@ async fn acquire_opfs_owner() -> Result<(), WasmSqliteError> {
         .ok()
         .and_then(|value| value.dyn_into().ok())
         .ok_or_else(|| unavailable("Web Locks API missing"))?;
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"mode".into(), &"exclusive".into())
+        .map_err(|_| unavailable("lock options"))?;
+    js_sys::Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE)
+        .map_err(|_| unavailable("lock options"))?;
+
     let mut granted_resolve = None;
-    let granted = js_sys::Promise::new(&mut |resolve, _| granted_resolve = Some(resolve));
+    let mut granted_reject = None;
+    let granted = js_sys::Promise::new(&mut |resolve, reject| {
+        granted_resolve = Some(resolve);
+        granted_reject = Some(reject);
+    });
     let granted_resolve = granted_resolve.ok_or_else(|| unavailable("promise"))?;
+    let granted_reject = granted_reject.ok_or_else(|| unavailable("promise"))?;
+
     let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
-        let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::from_bool(!lock.is_null()));
-        if lock.is_null() {
+        if lock.is_null() || lock.is_undefined() {
+            let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::FALSE);
             JsValue::UNDEFINED
         } else {
-            // Never settles: the lock lives until this Worker global terminates/reloads,
-            // allowing subsequent Workers/reloads to queue cleanly via Web Locks.
-            js_sys::Promise::new(&mut |_, _| {}).into()
+            let mut release_fn = None;
+            let hold_promise = js_sys::Promise::new(&mut |resolve, _| {
+                release_fn = Some(resolve);
+            });
+            OPFS_OWNER_RELEASE.with(|cell| {
+                let prev = std::mem::replace(&mut *cell.borrow_mut(), release_fn);
+                if let Some(prev_resolve) = prev {
+                    let _ = prev_resolve.call0(&JsValue::UNDEFINED);
+                }
+            });
+            let _ = granted_resolve.call1(&JsValue::UNDEFINED, &JsValue::TRUE);
+            hold_promise.into()
         }
     });
-    request
-        .call2(
-            &locks,
-            &"catbird-mls-web:opfs-sahpool-owner".into(),
-            &callback,
-        )
+    let req_result = request
+        .call3(&locks, &OPFS_OWNER_LOCK_NAME.into(), &options, &callback)
         .map_err(|_| unavailable("request rejected"))?;
+    let req_promise: Option<js_sys::Promise> = req_result.clone().dyn_into().ok();
+    if let Ok(catch_fn) = js_sys::Reflect::get(&req_result, &"catch".into())
+        .and_then(|value| value.dyn_into::<js_sys::Function>())
+    {
+        let _ = catch_fn.call1(&req_result, &granted_reject);
+    }
     let owned = wasm_bindgen_futures::JsFuture::from(granted)
         .await
         .map_err(|_| unavailable("request failed"))?;
     if owned.as_bool() != Some(true) {
         return Err(WasmSqliteError::Sqlite {
             code: SQLITE_BUSY,
-            message: "Protected OPFS storage lock was not granted".into(),
+            message: "Protected OPFS storage lock is held by another Worker".into(),
         });
     }
+    let still_held = OPFS_OWNER_RELEASE.with(|cell| cell.borrow().is_some());
+    if !still_held {
+        if let Some(promise) = req_promise {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        }
+        return Err(WasmSqliteError::Sqlite {
+            code: SQLITE_BUSY,
+            message: "Protected OPFS storage lock was released during acquisition".into(),
+        });
+    }
+    OPFS_OWNER_DONE.with(|cell| {
+        *cell.borrow_mut() = req_promise;
+    });
     OPFS_OWNER.with(|owner| owner.set(true));
-    Ok(())
+    Ok(true)
 }
 const OPFS_RAW_VFS_NAME: &std::ffi::CStr = c"opfs-sahpool";
 const OPFS_SECTOR512_VFS_NAME: &std::ffi::CStr = c"opfs-sahpool-mc";
@@ -714,56 +805,160 @@ pub fn clear_opfs_torn_sector_fault_for_test() {
     opfs_sector512_vfs::clear_torn_sector_fault();
 }
 
+/// Test-only fault-injection hook for `SqliteConn::initialize_opfs`.
+/// Accepts `"install"` or `"ensure_capacity"` to inject a one-shot failure and
+/// verify that the OPFS Web Lock and `OPFS_OWNER` flag are released on error.
+#[doc(hidden)]
+pub fn arm_opfs_init_failure_for_test(stage: &str) {
+    let code = match stage {
+        "install" => OPFS_INIT_FAULT_INSTALL,
+        "ensure_capacity" => OPFS_INIT_FAULT_ENSURE_CAPACITY,
+        _ => panic!("unsupported OPFS init failure stage: {stage}"),
+    };
+    OPFS_INIT_FAULT.with(|fault| fault.set(code));
+}
+
+#[doc(hidden)]
+pub fn clear_opfs_init_failure_for_test() {
+    OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+}
+
+#[doc(hidden)]
+pub fn opfs_owner_held_for_test() -> bool {
+    OPFS_OWNER.with(std::cell::Cell::get)
+}
+
 impl SqliteConn {
     /// Register persistent OPFS storage in a dedicated Worker. A locked or
     /// unavailable pool is an error; never fall back to the default RAM VFS.
     /// Exactly one Worker per origin may own the pool at a time.
+    ///
+    /// If any setup step fails after acquiring the origin-wide Web Lock, the
+    /// lock is released and `OPFS_OWNER` is reset to `false` so retries or
+    /// other Workers do not deadlock.
     pub async fn initialize_opfs() -> Result<(), WasmSqliteError> {
-        acquire_opfs_owner().await?;
+        let acquired_now = acquire_opfs_owner().await?;
+        let pool_paused = OPFS_POOL_PAUSED.with(std::cell::Cell::get);
         // SAFETY: `ENCRYPTED_OPFS_VFS_NAME` is a static NUL-terminated CStr; `sqlite3_vfs_find`
         // reads the name without retaining it.
-        if unsafe { !sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()).is_null() } {
+        if !pool_paused
+            && OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_NONE
+            && unsafe { !sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()).is_null() }
+        {
             return Ok(());
         }
-        let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
-            &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
-            false,
-        )
-        .await
-        .map_err(|error| WasmSqliteError::Sqlite {
-            code: SQLITE_CANTOPEN,
-            message: format!("OPFS initialization failed: {error}"),
-        })?;
-        // DELETE releases the journal entry after each transaction, so the
-        // original 128 slots still hold 128 persistent account databases.
-        // ensure_capacity grows existing smaller pools in place.
-        pool.ensure_capacity(128)
+
+        let setup_res: Result<(), WasmSqliteError> = async {
+            if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_INSTALL {
+                OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+                return Err(WasmSqliteError::Sqlite {
+                    code: SQLITE_CANTOPEN,
+                    message: "OPFS initialization failed: injected sahpool::install failure".into(),
+                });
+            }
+            let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
+                &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
+                false,
+            )
             .await
             .map_err(|error| WasmSqliteError::Sqlite {
                 code: SQLITE_CANTOPEN,
-                message: format!("Protected OPFS capacity unavailable: {error}"),
+                message: format!("OPFS initialization failed: {error}"),
             })?;
-        // SAFETY: `sahpool::install` completed above in this dedicated single-threaded Worker.
-        let shim_rc = unsafe { opfs_sector512_vfs::ensure_registered() };
-        if shim_rc != SQLITE_OK {
-            return Err(WasmSqliteError::Sqlite {
-                code: shim_rc,
-                message: "cannot register 512-sector OPFS VFS adapter".into(),
-            });
-        }
-        // sqlite3mc encryption requires its wrapper around the persistent VFS,
-        // not an open directly against the underlying OPFS implementation.
-        // SAFETY: Both VFS names are static NUL-terminated CStrs, and `OPFS_SECTOR512_VFS_NAME`
-        // was registered with `SQLITE_OK` above.
-        if unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) }.is_null() {
-            let result = unsafe { sqlite3mc_vfs_create(OPFS_SECTOR512_VFS_NAME.as_ptr(), 0) };
-            if result != SQLITE_OK {
+            if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
+                pool.resume()
+                    .await
+                    .map_err(|error| WasmSqliteError::Sqlite {
+                        code: SQLITE_CANTOPEN,
+                        message: format!("OPFS pool resume failed: {error}"),
+                    })?;
+                OPFS_POOL_PAUSED.with(|paused| paused.set(false));
+            }
+            if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_ENSURE_CAPACITY {
+                OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+                let _ = pool.pause();
+                OPFS_POOL_PAUSED.with(|paused| paused.set(true));
                 return Err(WasmSqliteError::Sqlite {
-                    code: result,
-                    message: "cannot register encrypted OPFS VFS".into(),
+                    code: SQLITE_CANTOPEN,
+                    message:
+                        "Protected OPFS capacity unavailable: injected ensure_capacity failure"
+                            .into(),
                 });
             }
+            // DELETE releases the journal entry after each transaction, so the
+            // original 128 slots still hold 128 persistent account databases.
+            // ensure_capacity grows existing smaller pools in place.
+            if let Err(error) = pool.ensure_capacity(128).await {
+                let _ = pool.pause();
+                OPFS_POOL_PAUSED.with(|paused| paused.set(true));
+                return Err(WasmSqliteError::Sqlite {
+                    code: SQLITE_CANTOPEN,
+                    message: format!("Protected OPFS capacity unavailable: {error}"),
+                });
+            }
+            OPFS_POOL_PAUSE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = pool.pause();
+                }));
+            });
+            // SAFETY: `sahpool::install` completed above in this dedicated single-threaded Worker.
+            let shim_rc = unsafe { opfs_sector512_vfs::ensure_registered() };
+            if shim_rc != SQLITE_OK {
+                return Err(WasmSqliteError::Sqlite {
+                    code: shim_rc,
+                    message: "cannot register 512-sector OPFS VFS adapter".into(),
+                });
+            }
+            // sqlite3mc encryption requires its wrapper around the persistent VFS,
+            // not an open directly against the underlying OPFS implementation.
+            // SAFETY: Both VFS names are static NUL-terminated CStrs, and `OPFS_SECTOR512_VFS_NAME`
+            // was registered with `SQLITE_OK` above.
+            if unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) }.is_null() {
+                let result = unsafe { sqlite3mc_vfs_create(OPFS_SECTOR512_VFS_NAME.as_ptr(), 0) };
+                if result != SQLITE_OK {
+                    return Err(WasmSqliteError::Sqlite {
+                        code: result,
+                        message: "cannot register encrypted OPFS VFS".into(),
+                    });
+                }
+            }
+            Ok(())
         }
+        .await;
+
+        if let Err(err) = setup_res {
+            if acquired_now || OPEN_DATABASES.with(|paths| paths.borrow().is_empty()) {
+                pause_opfs_pool_if_installed();
+                release_opfs_owner_lock();
+                await_pending_opfs_release().await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Cleanly pause the OPFS SAH pool and release the origin-wide Web Lock
+    /// after all databases in this Worker have been closed.
+    ///
+    /// Fails with `SQLITE_BUSY` if any `SqliteConn` is still open so two
+    /// Workers can never hold the same OPFS pool concurrently.
+    pub fn release_opfs_owner() -> Result<(), WasmSqliteError> {
+        if OPEN_DATABASES.with(|paths| !paths.borrow().is_empty()) {
+            return Err(WasmSqliteError::Sqlite {
+                code: SQLITE_BUSY,
+                message: "Cannot release OPFS owner lock while databases are still open".into(),
+            });
+        }
+        pause_opfs_pool_if_installed();
+        release_opfs_owner_lock();
+        Ok(())
+    }
+
+    /// Async variant of [`Self::release_opfs_owner`] that also awaits settlement
+    /// of the browser Web Locks API request promise before returning.
+    pub async fn release_opfs_owner_async() -> Result<(), WasmSqliteError> {
+        Self::release_opfs_owner()?;
+        await_pending_opfs_release().await;
         Ok(())
     }
 

@@ -2168,6 +2168,8 @@ export function restoreInviteFetchMock() {
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
             warm_send_auth: Rc::new(RefCell::new(None)),
             warming_send_auth: Rc::new(Cell::new(false)),

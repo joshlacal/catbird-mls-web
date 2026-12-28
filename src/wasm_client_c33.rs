@@ -14,7 +14,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use openmls::prelude::tls_codec::Deserialize as TlsDeserialize;
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -199,35 +198,28 @@ impl WasmMlsClient {
                 signer.public(),
             )
             .map_err(|e| MLSError::Cryptography(format!("verify self C33 prepare: {e}")))?;
+            let session = crate::wasm_client_sync::SyncSessionContext {
+                session_token,
+                canonical_dev_id,
+                signer: &signer,
+                auth_gen: auth_generation,
+            };
             if pending.publish.is_none()
                 && !self
                     .prepare_c33_publication(
-                        session_token,
+                        &session,
                         &mut pending,
                         &mut raw,
                         &prepare,
                         peer_did,
-                        canonical_dev_id,
-                        &signer,
                         &key_id,
-                        auth_generation,
                     )
                     .await?
             {
                 continue;
             }
             return self
-                .publish_c33_direct_request(
-                    session_token,
-                    pending,
-                    raw,
-                    &prepare,
-                    peer_did,
-                    canonical_dev_id,
-                    &signer,
-                    &key_id,
-                    auth_generation,
-                )
+                .publish_c33_direct_request(&session, pending, raw, &prepare, peer_did, &key_id)
                 .await;
         }
     }
@@ -235,19 +227,21 @@ impl WasmMlsClient {
     /// Prepare stage of `create_c33_direct_request_live`: replay the journaled prepare, verify
     /// the preparation, build the MLS bootstrap as an unapplied overlay, sign its publication
     /// and journal all of it before anything is published. `false`: ownership was lost.
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_c33_publication(
         &self,
-        session_token: &str,
+        session: &crate::wasm_client_sync::SyncSessionContext<'_>,
         pending: &mut PendingDirectRequestCreation,
         raw: &mut String,
         prepare: &dr_transcript::VerifiedDirectRequest,
         peer_did: &str,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
         key_id: &str,
-        auth_generation: i64,
     ) -> Result<bool, MLSError> {
+        let crate::wasm_client_sync::SyncSessionContext {
+            session_token,
+            canonical_dev_id,
+            signer,
+            auth_gen: auth_generation,
+        } = *session;
         // PDS `blue.catbird.chat.device` keys (`I4`) for both accounts, up front.
         let mut peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
         for did in [self.account_did.as_str(), peer_did] {
@@ -523,19 +517,21 @@ impl WasmMlsClient {
     /// commit its bootstrap only on the verified published receipt, in the same write that
     /// drops the journal. An unsigned, malformed or unbound answer commits nothing and keeps
     /// the journal.
-    #[allow(clippy::too_many_arguments)]
     async fn publish_c33_direct_request(
         &self,
-        session_token: &str,
+        session: &crate::wasm_client_sync::SyncSessionContext<'_>,
         mut pending: PendingDirectRequestCreation,
         mut raw: String,
         prepare: &dr_transcript::VerifiedDirectRequest,
         peer_did: &str,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
         key_id: &str,
-        auth_generation: i64,
     ) -> Result<ConversationRow, MLSError> {
+        let crate::wasm_client_sync::SyncSessionContext {
+            session_token,
+            canonical_dev_id,
+            signer,
+            auth_gen: auth_generation,
+        } = *session;
         let publication = pending
             .publish
             .as_ref()

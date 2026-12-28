@@ -7,8 +7,9 @@ name: CI
 #   3. Native unit tests and sealed sibling provenance checks
 #      (using Git fallback when .jj is absent).
 #   4. Browser tests in headless Firefox.
-#   5. Release WASM packaging (`./build.sh`) and `pkg/` provenance verification
-#      (`scripts/check-pkg-provenance.py --no-hashes`).
+#   5. Release WASM packaging (`./build.sh`), `pkg/` provenance verification
+#      (`scripts/check-pkg-provenance.py --no-hashes`), SHA-256 checksum
+#      verification (`pkg/SHA256SUMS.txt`), and `pkg/` artifact upload.
 # Note: `cargo audit` gate will follow once the locked `serde_json 1.0.149`
 # advisories tracked in `ae7480c7` are remediated.
 
@@ -309,3 +310,38 @@ jobs:
         # metadata hashes embedded in wasm-bindgen exports and sqlite-wasm-rs C
         # objects, so verify sibling pins and non-empty artifact emission here.
         run: python3 scripts/check-pkg-provenance.py --no-hashes
+
+      - name: Generate and verify WASM package SHA-256 checksums
+        working-directory: catbird-mls-web
+        run: |
+          set -euo pipefail
+          mapfile -t pkg_files < <(python3 -c '
+          import json
+          manifest = json.load(open("tests/fixtures/chat-artifact-provenance.json", encoding="utf-8"))
+          for name in sorted(manifest["wasmPackage"]["files"]):
+              print(name)
+          ')
+          if [[ "${#pkg_files[@]}" -eq 0 ]]; then
+            echo "Error: no files listed in tests/fixtures/chat-artifact-provenance.json wasmPackage.files" >&2
+            exit 1
+          fi
+          (
+            cd pkg
+            sha256sum "${pkg_files[@]}" > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          {
+            echo "### catbird-mls-web WASM SHA-256 checksums"
+            echo ""
+            echo '```'
+            cat pkg/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload WASM package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catbird-mls-web-pkg
+          path: catbird-mls-web/pkg
+          retention-days: 14
+          if-no-files-found: error

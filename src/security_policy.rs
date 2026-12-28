@@ -1047,8 +1047,7 @@ pub fn validate_https_endpoint(raw: &str) -> Result<String, String> {
     if rest.contains('?') || rest.contains('#') || rest.contains('@') {
         return Err("endpoint must not contain query, fragment, or credentials".into());
     }
-    let parsed =
-        reqwest::Url::parse(trimmed).map_err(|e| format!("endpoint URL is invalid: {e}"))?;
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("endpoint URL is invalid: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("endpoint must use https scheme".into());
     }

@@ -9,25 +9,25 @@
 //! device, the fulfiller of a test-built group, a reset activator) sign with their own keys,
 //! registered on the fixture PDS.
 #![cfg(target_arch = "wasm32")]
-use std::rc::Rc;
+mod common;
 
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_mls::canonical_transport::{
     canonical_commit_aad_bytes, derive_key_id, CanonicalOperation,
 };
-use catbird_mls::chat_v2::transcript::{
-    decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
-};
-use catbird_mls::client::{chat_wire, REQUIRED_LABYRINTH_OAUTH_SCOPES};
+use catbird_mls::client::chat_wire;
 use catbird_mls::messaging::receive::PrivateMessagePlaintextEnvelope;
 use catbird_mls::metadata::{decrypt_metadata_snapshot_plaintext, derive_metadata_key_from_group};
-use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
+use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
 use catbird_mls::storage::{ConversationRow, MessageRow};
-use catbird_mls_web::{SqliteConn, WasmMlsClient};
-use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
+use catbird_mls_web::WasmMlsClient;
+use common::client::{
+    account_db, capabilities, credential, device_signer, did, enroll_client, open_client as open,
+    AccountDb as Db,
+};
+use common::fetch::RestoreFetch;
+use common::pds::pds_repo_op_closure;
+use common::receipt::{jwk_did_doc_for, receipt_for_closure};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -40,7 +40,6 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 let receiptFor;
 let pdsRepo;
 let ds;
@@ -238,34 +237,26 @@ function handleGet(nsid, params) {
   }
 }
 export function installDs(receipt, repoOp, didDoc) {
-  originalFetch = globalThis.fetch;
   receiptFor = receipt;
   pdsRepo = repoOp;
   ds = {records: {}, devices: {}, deviceViews: {}, kps: {}, seq: {}, entries: {}, convos: {}, recoveries: {}, welcomes: {},
     inbox: {}, until: {}, reads: {}, acked: {}, welcomeAcks: [], transitions: [], requests: [],
     creates: {}, createCalls: [], loseCreate: 0};
+  const { jsonReply, carReply, handlePlcDidDoc } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
     const url = new URL(request.url);
     const nsid = url.pathname.replace('/xrpc/', '');
     if (url.hostname === 'plc.directory') {
-      const did = decodeURIComponent(url.pathname.slice(1));
-      const r = new Response(pdsRepo('doc', did, 'https://pds.catbird.test', '', ''), {status: 200, headers: {'content-type': 'application/json'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
+      return handlePlcDidDoc(request, url, pdsRepo, 'https://pds.catbird.test');
     }
     if (nsid === 'com.atproto.sync.getRecord') {
       const did = url.searchParams.get('did'), col = url.searchParams.get('collection'), rkey = url.searchParams.get('rkey');
       const uri = `at://${did}/${col}/${rkey}`;
       if (!(uri in ds.records)) {
-        const r404 = new Response(JSON.stringify({error: 'RecordNotFound'}), {status: 404, headers: {'content-type': 'application/json'}});
-        Object.defineProperty(r404, 'url', {value: request.url});
-        return r404;
+        return jsonReply(request.url, {error: 'RecordNotFound'}, 404);
       }
       const b64 = pdsRepo('car', did, col, rkey, JSON.stringify(ds.records[uri]));
-      const car = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
-      const rc = new Response(car, {status: 200, headers: {'content-type': 'application/vnd.ipld.car'}});
-      Object.defineProperty(rc, 'url', {value: request.url});
-      return rc;
+      return carReply(request.url, b64);
     }
     const [status, body] = url.pathname === '/.well-known/did.json' ? [200, JSON.parse(didDoc)]
       : nsid === 'com.atproto.server.getServiceAuth' ? [200, {token: 'service-auth'}]
@@ -275,12 +266,9 @@ export function installDs(receipt, repoOp, didDoc) {
       ds.loseCreate--;
       throw new TypeError('createConversation response lost');
     }
-    const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
-    Object.defineProperty(r, 'url', {value: request.url});
-    return r;
+    return jsonReply(request.url, body, status);
   };
 }
-export function restoreFetch() { globalThis.fetch = originalFetch; }
 export function loseNextCreateResponse() { ds.loseCreate++; }
 export function createCallsJson() { return JSON.stringify(ds.createCalls); }
 export function conversationCount() { return Object.keys(ds.convos).length; }
@@ -344,7 +332,6 @@ export function reissueReceipt(cid, seq) {
 "#)]
 extern "C" {
     fn installDs(receipt: &js_sys::Function, repo_op: &js_sys::Function, did_doc: &str);
-    fn restoreFetch();
     fn post(nsid: &str, text: &str) -> String;
     fn loseNextCreateResponse();
     fn createCallsJson() -> String;
@@ -389,18 +376,8 @@ impl Drop for ShiftedClock {
     }
 }
 
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreFetch();
-    }
-}
-
-type Db = WasmAccountDb<Rc<SqliteConn>>;
-
-const SEQUENCER: &str = "did:web:ds.catbird.test";
-const RECEIPT_KID: &str = "did:web:ds.catbird.test#mls-receipt-1";
-const CIPHERSUITE: Ciphersuite = catbird_mls_web::CIPHERSUITE;
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
+const CIPHERSUITE: Ciphersuite = common::CIPHERSUITE;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const ALICE2_DEVICE: &str = "00000000-0000-4000-8000-00000000a002";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
@@ -408,156 +385,15 @@ const BOB2_DEVICE: &str = "00000000-0000-4000-8000-00000000b002";
 const CAROL_DEVICE: &str = "00000000-0000-4000-8000-00000000c001";
 const EVE_DEVICE: &str = "00000000-0000-4000-8000-00000000e001";
 
-fn did(name: &str) -> String {
-    format!("did:plc:{name:a<24}")
-}
-
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn sequencer_key() -> p256::ecdsa::SigningKey {
-    p256::ecdsa::SigningKey::from_slice(&[19; 32]).unwrap()
-}
-
-/// `I13` receipt for an application or control entry the fixture sequenced.
-fn receipt_for(request: String) -> String {
-    let request: Value = serde_json::from_str(&request).unwrap();
-    let body = &request["body"];
-    let control = request["control"].as_bool().unwrap_or(false);
-    let coordinate = if control {
-        body.get("next")
-            .or_else(|| body.get("successor"))
-            .or_else(|| body.get("prior"))
-            .unwrap()
-    } else {
-        &body["prior"]
-    };
-    let text = |v: &Value| v.as_str().unwrap().to_owned();
-    let (entry_id, archive_commitment) = if control {
-        let kind = body["$type"]
-            .as_str()
-            .and_then(SignedMutationKind::from_type_id)
-            .unwrap();
-        let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
-        let projected = project_signed_body(kind, &strict).unwrap();
-        (
-            text(&request["entryId"]),
-            *SigningTranscript::build_for(kind, &projected)
-                .unwrap()
-                .request_digest(),
-        )
-    } else {
-        (
-            text(&body["messageId"]),
-            chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-    };
-    let payload = SequencerReceiptPayload {
-        sequencer_did: SEQUENCER.into(),
-        conversation_id: text(&coordinate["conversationId"]),
-        group_id: chat_wire::json_bytes(&coordinate["groupId"]).unwrap(),
-        epoch: coordinate["epoch"].as_u64().unwrap(),
-        sender_device_did_url: format!(
-            "{}#{}",
-            text(&body["actorDid"]),
-            text(&body["actorDeviceId"])
-        ),
-        entry_id,
-        archive_commitment,
-        seq: request["seq"].as_u64().unwrap(),
-        issued_at_ms: js_sys::Date::now() as i64,
-    };
-    let signed = sign_sequencer_receipt(&sequencer_key(), RECEIPT_KID, &payload).unwrap();
-    json!({
-        "sequencerDid": SEQUENCER, "conversationId": payload.conversation_id,
-        "generation": coordinate["generation"], "groupId": STANDARD.encode(&payload.group_id),
-        "epoch": payload.epoch, "senderDid": body["actorDid"], "senderDeviceId": body["actorDeviceId"],
-        "entryId": payload.entry_id, "archiveCommitment": STANDARD.encode(payload.archive_commitment),
-        "seq": payload.seq, "issuedAtMs": payload.issued_at_ms, "kid": signed.key_id,
-        "signature": STANDARD.encode(signed.signature),
-    })
-    .to_string()
-}
-
-fn pds_repo_key(did: &str) -> atproto_spaces::kem::P256SecretKey {
-    let mut h = Sha256::new();
-    h.update(b"test-pds-repo-key:");
-    h.update(did.as_bytes());
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&h.finalize());
-    seed[0] = (seed[0] & 0x7f) | 1;
-    atproto_spaces::kem::P256SecretKey::from_slice(&seed).unwrap()
-}
-
-fn pds_tid(seq: u64) -> String {
-    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-    let v = (1u64 << 62) | seq;
-    (0..13)
-        .rev()
-        .map(|i| ALPHABET[((v >> (5 * i)) & 31) as usize] as char)
-        .collect()
-}
-
-fn pds_repo_op(op: String, a: String, b: String, c: String, d: String) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static REV_SEQ: AtomicU64 = AtomicU64::new(1);
-    use atproto_spaces::kem::encode_p256_did_key;
-    use atproto_spaces::tokens::SpaceSigningKey;
-    use catbird_mls::labyrinth::repo_proof::{
-        build_repo_proof_car_v1, encode_atproto_json_record_dagcbor,
-    };
-    match op.as_str() {
-        "doc" => {
-            let sign_mb = encode_p256_did_key(&pds_repo_key(&a).public_key());
-            json!({
-                "id": a,
-                "verificationMethod": [{
-                    "id": format!("{a}#atproto"),
-                    "controller": a,
-                    "type": "Multikey",
-                    "publicKeyMultibase": sign_mb.strip_prefix("did:key:").unwrap(),
-                }],
-                "service": [{
-                    "id": format!("{a}#atproto_pds"),
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": b,
-                }],
-            })
-            .to_string()
-        }
-        "cid" => {
-            let v: Value = serde_json::from_str(&a).unwrap();
-            let (cid, _) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            cid.to_string()
-        }
-        "car" => {
-            let v: Value = serde_json::from_str(&d).unwrap();
-            let (_, dagcbor) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            let sk = SpaceSigningKey::from_p256_secret(&pds_repo_key(&a), "#atproto");
-            let rev = pds_tid(REV_SEQ.fetch_add(1, Ordering::Relaxed));
-            let (_, car) =
-                build_repo_proof_car_v1(&a, &rev, &[(format!("{b}/{c}"), dagcbor)], &sk).unwrap();
-            STANDARD.encode(car)
-        }
-        other => panic!("unknown pds_repo_op: {other}"),
-    }
-}
-
 fn install_ds() -> RestoreFetch {
-    let point = sequencer_key().verifying_key().to_encoded_point(false);
-    let did_doc = json!({"id": SEQUENCER, "verificationMethod": [{
-        "id": RECEIPT_KID, "type": "JsonWebKey2020", "controller": SEQUENCER,
-        "publicKeyJwk": {"kty": "EC", "crv": "P-256",
-            "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
-            "y": URL_SAFE_NO_PAD.encode(point.y().unwrap())},
-    }]});
-    let receipt = Closure::<dyn Fn(String) -> String>::new(receipt_for);
-    let repo_op =
-        Closure::<dyn Fn(String, String, String, String, String) -> String>::new(pds_repo_op);
+    let guard = RestoreFetch::capture();
+    let did_doc = jwk_did_doc_for(SEQUENCER, 1..=1);
+    let receipt = receipt_for_closure();
+    let repo_op = pds_repo_op_closure();
     installDs(
         receipt.as_ref().unchecked_ref(),
         repo_op.as_ref().unchecked_ref(),
@@ -565,7 +401,7 @@ fn install_ds() -> RestoreFetch {
     );
     receipt.forget();
     repo_op.forget();
-    RestoreFetch
+    guard
 }
 
 /// The fixture's answer to the request `body` POSTed to `nsid`: `(status, body)`.
@@ -659,14 +495,6 @@ fn roster_of(rows: &[(&str, &str, &str)]) -> Value {
 
 fn canonical(coordinate: &Value, cid: &str) -> Value {
     chat_wire::canonicalize_wire_coordinate(coordinate, Some(cid)).unwrap()
-}
-
-fn account_db(did: &str) -> Db {
-    let path = format!(
-        "catbird-mls/{}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    );
-    WasmAccountDb::new(Rc::new(SqliteConn::open(&path, &"ab".repeat(32)).unwrap()))
 }
 
 /// `cid`'s verified roster as `db` holds it.
@@ -781,23 +609,6 @@ async fn rosters(member: &mut Member, cids: &[String]) -> Vec<Option<Value>> {
         .await
 }
 
-fn capabilities() -> Capabilities {
-    Capabilities::new(
-        Some(&[ProtocolVersion::Mls10]),
-        Some(&[CIPHERSUITE]),
-        Some(&[]),
-        Some(&[]),
-        Some(&[CredentialType::Basic]),
-    )
-}
-
-fn credential(did: &str, device: &str, signer: &SignatureKeyPair) -> CredentialWithKey {
-    CredentialWithKey {
-        credential: BasicCredential::new(format!("{did}#{device}").into_bytes()).into(),
-        signature_key: signer.public().into(),
-    }
-}
-
 /// The group configuration `createGroup` uses.
 fn create_config() -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
@@ -842,21 +653,6 @@ fn coordinate_of(
     })
 }
 
-async fn open(did: &str, device: &str) -> WasmMlsClient {
-    let client = WasmMlsClient::open_async(
-        did.into(),
-        device.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
-    )
-    .await
-    .unwrap();
-    client.set_auth_token(Some("session".into()));
-    client
-}
-
 /// An enrolled web device of `did`, with the signer its enrollment stored.
 struct Member {
     did: String,
@@ -868,19 +664,14 @@ struct Member {
 impl Member {
     async fn enrolled(did: &str, device: &'static str) -> Self {
         let client = open(did, device).await;
-        let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-        client.enroll_device(true, scopes).await.unwrap();
+        enroll_client(&client).await;
         drop(client);
-        let raw = account_db(did)
-            .backend()
-            .get_labyrinth_state("device_signer_json")
-            .unwrap()
-            .expect("enrolled signer");
+        let signer = device_signer(&account_db(did));
         Self {
             did: did.into(),
             device,
             client: open(did, device).await,
-            signer: serde_json::from_slice(&raw).unwrap(),
+            signer,
         }
     }
 
@@ -2709,4 +2500,588 @@ async fn peer_add_sequenced_after_the_key_package_expired_is_refused() {
     let after = bob.read(|db| leaves(db, cid)).await;
     assert_eq!(after, before);
     assert!(!identities(&after).contains(&added));
+}
+
+#[wasm_bindgen_test]
+async fn set_history_backup_enabled_gates_loosening_on_verified_active_admin() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b1";
+    let (mut alice, mut bob) = group_with(&did("poladminalice"), &did("poladminbob"), cid).await;
+
+    let before_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    // Non-admin member cannot loosen backup to ON.
+    assert!(
+        bob.client
+            .set_history_backup_enabled(cid.into(), true)
+            .await
+            .is_err(),
+        "non-admin must not be able to enable history backup"
+    );
+    let after_bob_on_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(
+        after_bob_on_entries.len(),
+        before_entries.len(),
+        "rejected non-admin setHistoryBackupEnabled(true) must send no MLS application frame"
+    );
+
+    // Non-admin active member CAN tighten backup to OFF, and later messages remain unarchived.
+    bob.client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("any active member can disable history backup");
+    alice.sync().await.expect("alice syncs member opt-out");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    let after_opt_out_id = new_id();
+    alice
+        .client
+        .send_message(
+            cid.into(),
+            after_opt_out_id.clone(),
+            "message after member opt-out".into(),
+        )
+        .await
+        .expect("alice sends message after member opt-out");
+    bob.sync()
+        .await
+        .expect("bob syncs message after member opt-out");
+    let alice_queued: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(Some(cid), 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    let bob_queued: Vec<String> = bob
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(Some(cid), 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        !alice_queued.contains(&after_opt_out_id) && !bob_queued.contains(&after_opt_out_id),
+        "messages sent after a member's opt-out must remain unarchived on both peers"
+    );
+
+    // Missing stored_roster fails closed on loosening (enabled == true) without sending a frame.
+    let saved_roster = alice
+        .read(|db| {
+            let key = chat_wire::conversation_roster_key(cid);
+            let raw = db.backend().get_account_meta(&key).unwrap().unwrap();
+            db.write_tx(|tx| tx.delete_account_meta(&key)).unwrap();
+            raw
+        })
+        .await;
+    let before_missing_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert!(
+        alice
+            .client
+            .set_history_backup_enabled(cid.into(), true)
+            .await
+            .is_err(),
+        "missing stored_roster must fail closed on setHistoryBackupEnabled(true)"
+    );
+    let after_missing_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(
+        after_missing_entries.len(),
+        before_missing_entries.len(),
+        "missing stored_roster must send no MLS application frame when loosening"
+    );
+
+    // Restoring verified active-admin roster allows Alice to re-enable history backup.
+    alice
+        .read(|db| {
+            db.write_tx(|tx| {
+                tx.put_account_meta(&chat_wire::conversation_roster_key(cid), &saved_roster, 1)
+            })
+            .unwrap();
+        })
+        .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("verified active admin can re-enable history backup");
+    let after_admin_entries: Vec<Value> = serde_json::from_str(&entriesJson(cid)).unwrap();
+    assert_eq!(after_admin_entries.len(), before_missing_entries.len() + 1);
+}
+
+#[wasm_bindgen_test]
+async fn non_admin_loosening_is_ignored_while_opt_out_is_preserved_on_sync_and_replay() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b2";
+    let (mut alice, mut bob) = group_with(&did("polsyncalice"), &did("polsyncbob"), cid).await;
+
+    // 1. Non-admin member disables history backup; both peers record the OFF flip on send/sync.
+    let seq_before_opt_out = alice
+        .read(|db| {
+            db.backend()
+                .get_conversation(cid)
+                .unwrap()
+                .unwrap()
+                .last_seq
+        })
+        .await;
+    bob.client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("non-admin active member disables history backup");
+    alice.sync().await.expect("alice syncs member OFF flip");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+
+    // Cached archive proof replay must also preserve the member's opt-out.
+    alice
+        .read(|db| {
+            db.write_tx(|tx| {
+                tx.delete_account_meta(&format!("archive.policy.flips:{cid}"))?;
+                let mut convo = tx.get_conversation(cid)?.unwrap();
+                convo.last_seq = seq_before_opt_out;
+                tx.delete_conversation(cid)?;
+                tx.upsert_conversation(&convo)
+            })
+            .unwrap();
+        })
+        .await;
+    let replayed_opt_out = alice
+        .sync()
+        .await
+        .expect("cached proof replay must re-apply member opt-out");
+    assert!(
+        replayed_opt_out > 0,
+        "rewound last_seq must replay the cached opt-out entry"
+    );
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "cached proof replay must preserve non-admin historyBackupChange: false"
+    );
+
+    // 2. Non-admin injects a crafted `historyBackupChange: true` frame via sendMessage.
+    let crafted_on = json!({
+        "version": 1,
+        "messageType": "system",
+        "text": "History backup turned on",
+        "historyBackupChange": true,
+        "backupPolicy": 1,
+        "noBackup": true,
+    })
+    .to_string();
+    let crafted_on_id = new_id();
+    bob.client
+        .send_message(cid.into(), crafted_on_id.clone(), crafted_on)
+        .await
+        .expect("non-admin sends crafted application frame");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "outbound reconciliation must ignore non-admin historyBackupChange: true"
+    );
+
+    let seq_before_crafted = alice
+        .read(|db| {
+            db.backend()
+                .get_conversation(cid)
+                .unwrap()
+                .unwrap()
+                .last_seq
+        })
+        .await;
+    alice
+        .sync()
+        .await
+        .expect("inbound sync must decrypt non-admin crafted frame cleanly");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "inbound sync must ignore non-admin historyBackupChange: true"
+    );
+
+    // 3. Cached archive proof replay must also ignore non-admin historyBackupChange: true.
+    alice
+        .read(|db| {
+            db.write_tx(|tx| {
+                let mut convo = tx.get_conversation(cid)?.unwrap();
+                convo.last_seq = seq_before_crafted;
+                tx.delete_conversation(cid)?;
+                tx.upsert_conversation(&convo)
+            })
+            .unwrap();
+        })
+        .await;
+    let replayed_crafted = alice
+        .sync()
+        .await
+        .expect("cached proof replay must succeed without applying non-admin flip");
+    assert!(
+        replayed_crafted > 0,
+        "rewound last_seq must replay the cached crafted opt-in entry"
+    );
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "cached proof replay must ignore non-admin historyBackupChange: true"
+    );
+
+    // Later messages after the rejected non-admin opt-in must still remain unarchived.
+    let unarchived_id = new_id();
+    bob.client
+        .send_message(cid.into(), unarchived_id.clone(), "still unarchived".into())
+        .await
+        .expect("bob sends message while backup is off");
+    alice.sync().await.expect("alice syncs unarchived message");
+    let alice_queued: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(Some(cid), 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        !alice_queued.contains(&unarchived_id),
+        "later messages must remain unarchived after non-admin opt-out and rejected opt-in"
+    );
+
+    // 4. Missing or malformed stored_roster on a peer fails closed on loosening (`true`)
+    //    while still honoring opt-out (`false`) without breaking sync.
+    let bob_saved_roster = bob
+        .read(|db| {
+            let key = chat_wire::conversation_roster_key(cid);
+            let raw = db.backend().get_account_meta(&key).unwrap().unwrap();
+            db.write_tx(|tx| tx.delete_account_meta(&key)).unwrap();
+            raw
+        })
+        .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("admin re-enables history backup while bob has no roster");
+    bob.sync()
+        .await
+        .expect("bob without stored_roster still decrypts cleanly");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "missing stored_roster must fail closed and ignore admin historyBackupChange: true"
+    );
+
+    bob.read(|db| {
+        db.write_tx(|tx| tx.put_account_meta(&chat_wire::conversation_roster_key(cid), "[]", 1))
+            .unwrap();
+    })
+    .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("admin re-enables history backup while bob has malformed roster");
+    bob.sync()
+        .await
+        .expect("bob with malformed stored_roster still decrypts cleanly");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "malformed stored_roster must fail closed on loosening without blocking sync"
+    );
+
+    // 5. Restoring Bob's verified roster lets him accept Alice's admin ON flip and archive later
+    //    messages, and removing Bob's roster again still lets him honor an OFF opt-out.
+    bob.read(|db| {
+        db.write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &bob_saved_roster,
+                1,
+            )
+        })
+        .unwrap();
+    })
+    .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), true)
+        .await
+        .expect("admin re-enables history backup with verified roster on both peers");
+    bob.sync().await.expect("bob syncs admin ON flip");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(true)
+    );
+
+    bob.read(|db| {
+        db.write_tx(|tx| tx.delete_account_meta(&chat_wire::conversation_roster_key(cid)))
+            .unwrap();
+    })
+    .await;
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("alice disables history backup while bob has no roster");
+    bob.sync()
+        .await
+        .expect("bob without stored_roster still honors opt-out");
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "missing stored_roster must still honor historyBackupChange: false opt-out"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn direct_conversation_recipient_peer_can_opt_out_and_later_messages_remain_unarchived() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b4";
+    let (mut alice, mut bob) =
+        group_with(&did("poldirectalicea"), &did("poldirectboba"), cid).await;
+    let direct_roster = roster_of(&[
+        (&alice.did, "member", "active"),
+        (&bob.did, "member", "active"),
+    ]);
+    for peer in [&mut alice, &mut bob] {
+        peer.read(|db| {
+            db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls_web::security_policy::conversation_kind_key(cid),
+                    "direct",
+                    1,
+                )?;
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &direct_roster.to_string(),
+                    1,
+                )
+            })
+            .unwrap();
+        })
+        .await;
+    }
+
+    bob.client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("second peer in a direct conversation can tighten backup to off");
+    alice
+        .sync()
+        .await
+        .expect("first peer syncs direct conversation opt-out");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+
+    let msg_from_alice = new_id();
+    alice
+        .client
+        .send_message(
+            cid.into(),
+            msg_from_alice.clone(),
+            "after direct opt-out from alice".into(),
+        )
+        .await
+        .expect("alice sends message after direct opt-out");
+    bob.sync().await.expect("bob syncs alice message");
+    let msg_from_bob = new_id();
+    bob.client
+        .send_message(
+            cid.into(),
+            msg_from_bob.clone(),
+            "after direct opt-out from bob".into(),
+        )
+        .await
+        .expect("bob sends message after direct opt-out");
+    alice.sync().await.expect("alice syncs bob message");
+
+    for peer in [&mut alice, &mut bob] {
+        let queued: Vec<String> = peer
+            .read(|db| {
+                db.backend()
+                    .list_labyrinth_queue(Some(cid), 50)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.item_id)
+                    .collect()
+            })
+            .await;
+        assert!(
+            !queued.contains(&msg_from_alice) && !queued.contains(&msg_from_bob),
+            "later messages in direct conversation must remain unarchived after peer opt-out"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+async fn direct_conversation_initiator_peer_can_opt_out_and_later_messages_remain_unarchived() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b5";
+    let (mut alice, mut bob) =
+        group_with(&did("poldirectaliceb"), &did("poldirectbobb"), cid).await;
+    let direct_roster = roster_of(&[
+        (&alice.did, "member", "active"),
+        (&bob.did, "member", "active"),
+    ]);
+    for peer in [&mut alice, &mut bob] {
+        peer.read(|db| {
+            db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls_web::security_policy::conversation_kind_key(cid),
+                    "direct",
+                    1,
+                )?;
+                tx.put_account_meta(
+                    &chat_wire::conversation_roster_key(cid),
+                    &direct_roster.to_string(),
+                    1,
+                )
+            })
+            .unwrap();
+        })
+        .await;
+    }
+
+    alice
+        .client
+        .set_history_backup_enabled(cid.into(), false)
+        .await
+        .expect("first peer in a direct conversation can tighten backup to off");
+    bob.sync()
+        .await
+        .expect("second peer syncs direct conversation opt-out");
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+    assert_eq!(
+        bob.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false)
+    );
+
+    let later_msg = new_id();
+    bob.client
+        .send_message(
+            cid.into(),
+            later_msg.clone(),
+            "after first peer direct opt-out".into(),
+        )
+        .await
+        .expect("bob sends message after first peer direct opt-out");
+    alice.sync().await.expect("alice syncs later message");
+
+    for peer in [&mut alice, &mut bob] {
+        let queued: Vec<String> = peer
+            .read(|db| {
+                db.backend()
+                    .list_labyrinth_queue(Some(cid), 50)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.item_id)
+                    .collect()
+            })
+            .await;
+        assert!(
+            !queued.contains(&later_msg),
+            "later messages in direct conversation must remain unarchived after first peer opt-out"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+async fn non_system_no_backup_frame_tightens_policy_matching_core() {
+    let _restore = install_ds();
+    let cid = "00000000-0000-4000-8000-00000000f0b3";
+    let (mut alice, bob) = group_with(&did("polnobackupalice"), &did("polnobackupbob"), cid).await;
+
+    let ephemeral_id = new_id();
+    let ephemeral_frame = json!({
+        "version": 1,
+        "messageType": "text",
+        "text": "ephemeral",
+        "backupPolicy": 1,
+        "noBackup": true,
+    })
+    .to_string();
+    bob.client
+        .send_message(cid.into(), ephemeral_id.clone(), ephemeral_frame)
+        .await
+        .expect("non-admin sends non-system noBackup frame");
+    alice
+        .sync()
+        .await
+        .expect("alice syncs non-system noBackup frame");
+
+    assert_eq!(
+        alice.read(|db| latest_archive_policy(db, cid)).await,
+        Some(false),
+        "authenticated noBackup: true frame must tighten group policy matching pinned core"
+    );
+    let queued_ids: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(Some(cid), 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        !queued_ids.contains(&ephemeral_id),
+        "non-system noBackup: true frame itself must be excluded from labyrinth_queue"
+    );
+
+    let normal_id = new_id();
+    bob.client
+        .send_message(
+            cid.into(),
+            normal_id.clone(),
+            "normal after noBackup frame".into(),
+        )
+        .await
+        .expect("non-admin sends follow-up normal message");
+    alice.sync().await.expect("alice syncs follow-up message");
+    let queued_ids_after: Vec<String> = alice
+        .read(|db| {
+            db.backend()
+                .list_labyrinth_queue(Some(cid), 50)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item_id)
+                .collect()
+        })
+        .await;
+    assert!(
+        !queued_ids_after.contains(&normal_id),
+        "follow-up normal message must remain unarchived after authenticated noBackup opt-out"
+    );
 }

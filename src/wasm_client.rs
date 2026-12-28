@@ -2028,7 +2028,7 @@ pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue>
     }
 
     let wire_frames_val = env.wire_frames;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_value(wire_frames_val.clone())
+    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(wire_frames_raw)
         .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
     let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
         .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;

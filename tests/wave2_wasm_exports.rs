@@ -4118,4 +4118,32 @@ fn wave2_serde_json_raw_value_regressions() {
     assert_eq!(report["index"], 1);
     assert_eq!(report["wireFrameCount"], 1);
     assert_eq!(report["wireDigestBlake3"], wire_digest);
+
+    // 3. Duplicate fields inside a `wire_frames` entry (e.g. two `seq` entries) must still be
+    //    rejected by the typed `GoldenWireFrameView` decoder rather than silently deduplicated
+    //    through `serde_json::Value`.
+    let dup_wire_frames_raw = concat!(
+        r#"[{"seq":1,"seq":2,"url":"https://ds.example/xrpc/test","status":200,"#,
+        r#""response_body_blake3":"0000000000000000000000000000000000000000000000000000000000000000","#,
+        r#""request_body_blake3":"1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""method":"POST","device_id":"dev-1"}]"#,
+    );
+    let dup_wire_digest = blake3::hash(dup_wire_frames_raw.as_bytes())
+        .to_hex()
+        .to_string();
+    let dup_synthetic = format!(
+        concat!(
+            r#"{{"schema_version":"catbird.golden-transcript.v1","index":1,"slug":"dup-frame-field","#,
+            r#""category":"direct1_to1","seed":7,"wire_frames":{},"wire_digest_blake3":"{}","#,
+            r#""conversations":[],"devices":[],"assertions":{{}},"post_state_blake3":"{}"}}"#,
+        ),
+        dup_wire_frames_raw, dup_wire_digest, post_state_digest
+    );
+    let dup_err = verify_golden_transcript_json(&dup_synthetic)
+        .expect_err("duplicate frame field in wire_frames must fail closed");
+    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    assert!(
+        dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
+        "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
 }

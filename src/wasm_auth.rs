@@ -75,12 +75,17 @@ pub(crate) struct WebSignedIn {
     pub granted_scopes: Vec<String>,
 }
 
+fn serialize_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WebPdsExchangeResponse {
     pub status: u16,
     pub content_type: Option<String>,
     pub headers: Vec<(String, String)>,
+    #[serde(serialize_with = "serialize_bytes")]
     pub body: Vec<u8>,
 }
 
@@ -595,6 +600,8 @@ impl WasmAuthClient {
             return serde_wasm_bindgen::to_value(&Vec::<crate::OptInStatusResult>::new())
                 .map_err(|e| JsValue::from_str(&e.to_string()));
         }
+        let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
+            .map_err(|e| JsValue::from_str(&e))?;
         let bare_ds = home_ds_did
             .trim()
             .split('#')
@@ -605,8 +612,6 @@ impl WasmAuthClient {
             .inner
             .service_token(&did, &audience, "blue.catbird.chat.getDevices")
             .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        let url = crate::build_get_devices_url(&home_ds_endpoint, &did_list)
             .map_err(|e| JsValue::from_str(&e))?;
         let client = reqwest::Client::new();
         let out = crate::wasm_client_sync::send_bounded_http(
@@ -657,5 +662,36 @@ mod tests {
         assert!(parts.contains("repo:app.bsky.graph.block?action=create"));
         assert!(parts.contains("repo:app.bsky.graph.block?action=delete"));
         assert!(parts.contains("rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls"));
+    }
+
+    #[wasm_bindgen_test]
+    fn pds_exchange_response_serializes_body_as_uint8_array() {
+        let expected_bytes = vec![0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff];
+        let response = WebPdsExchangeResponse {
+            status: 200,
+            content_type: Some("application/octet-stream".into()),
+            headers: vec![("content-type".into(), "application/octet-stream".into())],
+            body: expected_bytes.clone(),
+        };
+
+        let js_val = serde_wasm_bindgen::to_value(&response)
+            .expect("WebPdsExchangeResponse should serialize");
+        let status = Reflect::get(&js_val, &JsValue::from_str("status"))
+            .expect("status property")
+            .as_f64();
+        assert_eq!(status, Some(200.0));
+
+        let content_type = Reflect::get(&js_val, &JsValue::from_str("contentType"))
+            .expect("contentType property")
+            .as_string();
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+
+        let body_val = Reflect::get(&js_val, &JsValue::from_str("body")).expect("body property");
+        assert!(
+            body_val.is_instance_of::<Uint8Array>(),
+            "expected body to serialize as Uint8Array, got {body_val:?}"
+        );
+        let body_array: Uint8Array = body_val.unchecked_into();
+        assert_eq!(body_array.to_vec(), expected_bytes);
     }
 }

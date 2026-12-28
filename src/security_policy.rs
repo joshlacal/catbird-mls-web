@@ -785,6 +785,52 @@ pub fn is_record_already_exists_response(status: u16, body: &[u8]) -> bool {
         == Some("RecordAlreadyExists")
 }
 
+/// Parse persisted `authorized_device_keys:{did}` JSON rows from `account_meta` into a
+/// `device_id -> 32-byte Ed25519 signature public key` map for witness cross-checks.
+///
+/// Accepts both the camelCase WASM persistence format (`deviceId` + base64 `signaturePublicKey`)
+/// and the snake_case desktop format (`device_id` + byte-array / base64 / `$bytes` `signature_public_key`).
+pub fn parse_authorized_device_keys_json(raw: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(entries) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return out;
+    };
+    for entry in entries {
+        let Some(dev_id) = entry
+            .get("deviceId")
+            .or_else(|| entry.get("device_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(pk_val) = entry
+            .get("signaturePublicKey")
+            .or_else(|| entry.get("signature_public_key"))
+        else {
+            continue;
+        };
+        let bytes = if let Some(arr) = pk_val.as_array() {
+            let collected: Vec<u8> = arr
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            if collected.len() == arr.len() && collected.len() == 32 {
+                Some(collected)
+            } else {
+                None
+            }
+        } else {
+            decode_wire_bytes(pk_val).ok().filter(|b| b.len() == 32)
+        };
+        if let Some(pk) = bytes {
+            out.insert(dev_id.to_owned(), pk);
+        }
+    }
+    out
+}
+
 /// View of a local `requests` row for `directRequestAcceptanceEntry` verification (`acf_bfa03f0f`).
 #[derive(Debug, Clone, Copy)]
 pub struct DirectRequestAcceptanceRecordView<'a> {
@@ -926,6 +972,230 @@ pub fn validate_optional_raster_image_mime(
     }
 }
 
+/// Audio MIME types permitted for voice message attachments.
+/// Active or scriptable formats such as `text/html` and `image/svg+xml` are explicitly excluded.
+pub const ALLOWED_AUDIO_MIMES: &[&str] = &[
+    "audio/webm",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/wav",
+    "audio/flac",
+];
+
+const AUDIO_CONTAINER_MIMES: &[&str] = &["audio/webm", "audio/ogg", "audio/mp4"];
+const ALLOWED_AUDIO_CODECS: &[&str] = &[
+    "opus",
+    "vorbis",
+    "flac",
+    "aac",
+    "mp4a.40.2",
+    "mp4a.40.5",
+    "mp4a.40.29",
+    "pcm",
+];
+const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/webm;codecs=opus";
+const DEFAULT_SAFE_IMAGE_MIME: &str = "image/jpeg";
+
+/// Validate and canonicalize an audio MIME type against [`ALLOWED_AUDIO_MIMES`].
+///
+/// Rejects control characters (including CR/LF/NUL/tabs), empty values, active or non-allowlisted
+/// media types, and arbitrary parameters. Container formats (`audio/webm`, `audio/ogg`,
+/// `audio/mp4`) may optionally carry a single safe `codecs=...` parameter.
+pub fn validate_audio_mime(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("audio content type contains control characters".into());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err("audio content type is empty".into());
+    }
+    let mut parts = trimmed.split(';');
+    let base_raw = parts.next().unwrap_or("").trim_matches(' ');
+    let base = base_raw.to_ascii_lowercase();
+    let Some(&canonical_base) = ALLOWED_AUDIO_MIMES.iter().find(|&&m| m == base) else {
+        return Err(format!("disallowed audio content type: {trimmed}"));
+    };
+
+    let Some(param_part) = parts.next() else {
+        return Ok(canonical_base.to_string());
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "audio content type has unsupported parameters: {trimmed}"
+        ));
+    }
+    if !AUDIO_CONTAINER_MIMES.contains(&canonical_base) {
+        return Err(format!(
+            "audio content type must not include parameters: {trimmed}"
+        ));
+    }
+    let param = param_part.trim_matches(' ');
+    let Some((name, value)) = param.split_once('=') else {
+        return Err(format!(
+            "audio content type has malformed parameter: {trimmed}"
+        ));
+    };
+    if !name.trim_matches(' ').eq_ignore_ascii_case("codecs") {
+        return Err(format!(
+            "audio content type only permits codecs parameter: {trimmed}"
+        ));
+    }
+    let mut codec_str = value.trim_matches(' ');
+    if codec_str.len() >= 2 && codec_str.starts_with('"') && codec_str.ends_with('"') {
+        codec_str = codec_str[1..codec_str.len() - 1].trim_matches(' ');
+    }
+    if codec_str.is_empty() {
+        return Err(format!("audio content type has empty codecs: {trimmed}"));
+    }
+    let mut canonical_codecs = Vec::new();
+    for raw_codec in codec_str.split(',') {
+        let codec = raw_codec.trim_matches(' ').to_ascii_lowercase();
+        if !ALLOWED_AUDIO_CODECS.contains(&codec.as_str()) {
+            return Err(format!("disallowed audio codec in content type: {trimmed}"));
+        }
+        canonical_codecs.push(codec);
+    }
+    Ok(format!(
+        "{canonical_base};codecs={}",
+        canonical_codecs.join(",")
+    ))
+}
+
+/// Validate a media attachment upload MIME type against either [`ALLOWED_RASTER_IMAGE_MIMES`] or
+/// [`ALLOWED_AUDIO_MIMES`], returning the canonical lowercase MIME string.
+pub fn validate_media_attachment_mime(raw: &str) -> Result<String, String> {
+    if let Ok(img) = validate_raster_image_mime(raw) {
+        return Ok(img.to_string());
+    }
+    if let Ok(audio) = validate_audio_mime(raw) {
+        return Ok(audio);
+    }
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("attachment content type contains control characters".into());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err("attachment content type is empty".into());
+    }
+    Err(format!("disallowed attachment content type: {trimmed}"))
+}
+
+/// Returns `true` when `raw` is a safe wire attachment locator (`at:...`, `demo:...`, or an opaque
+/// identifier without a URI scheme) and rejects browser-resolvable URI schemes such as `data:`,
+/// `blob:`, `http:`, `https:`, `javascript:`, `vbscript:`, `file:`, or protocol-relative `//`.
+pub fn is_safe_attachment_blob_id(raw: &str) -> bool {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return false;
+    }
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        let mut chars = prefix.chars();
+        let is_uri_scheme = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_uri_scheme {
+            return prefix.eq_ignore_ascii_case("at") || prefix.eq_ignore_ascii_case("demo");
+        }
+    }
+    true
+}
+
+fn sanitize_embed_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    is_audio: bool,
+) -> bool {
+    let mut changed = false;
+    for key in ["blob_id", "blobId"] {
+        if let Some(val) = obj.get_mut(key) {
+            let safe = val
+                .as_str()
+                .map(is_safe_attachment_blob_id)
+                .unwrap_or(false);
+            if !safe && val.as_str() != Some("") {
+                *val = serde_json::Value::String(String::new());
+                changed = true;
+            }
+        }
+    }
+    for key in ["content_type", "contentType"] {
+        if let Some(val) = obj.get_mut(key) {
+            let valid = if is_audio {
+                val.as_str()
+                    .and_then(|s| validate_audio_mime(s).ok())
+                    .is_some()
+            } else {
+                val.as_str()
+                    .and_then(|s| validate_raster_image_mime(s).ok())
+                    .is_some()
+            };
+            if !valid {
+                let fallback = if is_audio {
+                    DEFAULT_SAFE_AUDIO_MIME
+                } else {
+                    DEFAULT_SAFE_IMAGE_MIME
+                };
+                *val = serde_json::Value::String(fallback.to_string());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Validate inbound decrypted MLS `plaintext_json` and neutralize any image/audio embed containing
+/// disallowed `blob_id` URI schemes (such as `data:`, `blob:`, `http:`, `https:`, `javascript:`)
+/// or non-allowlisted MIME types before consumers read it from SQLite.
+///
+/// Valid messages (including non-media messages and compliant image/audio embeds) are returned
+/// untouched via `Cow::Borrowed` so archive frame equality is preserved.
+pub fn sanitize_inbound_media_embed_json(plaintext_json: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(plaintext_json) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let Some(embed) = parsed.get_mut("embed").and_then(|v| v.as_object_mut()) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let Some(embed_type) = embed.get("type").and_then(|v| v.as_str()) else {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    };
+    let is_audio = match embed_type {
+        "image" => false,
+        "audio" => true,
+        _ => return std::borrow::Cow::Borrowed(plaintext_json),
+    };
+    let mut changed = false;
+    if let Some(data_obj) = embed.get_mut("data").and_then(|v| v.as_object_mut()) {
+        changed |= sanitize_embed_fields(data_obj, is_audio);
+    } else {
+        changed |= sanitize_embed_fields(embed, is_audio);
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(plaintext_json);
+    }
+    match serde_json::to_string(&parsed) {
+        Ok(sanitized) => std::borrow::Cow::Owned(sanitized),
+        Err(_) => std::borrow::Cow::Borrowed(plaintext_json),
+    }
+}
+
+/// Returns `true` only when `roster` is a verified stored roster object in which `actor_did` is
+/// marked with `status == "active"` and `role == "admin"`. Fails closed (`false`) when `roster`
+/// is `None`, not a JSON object, or does not list `actor_did` as an active admin.
+pub fn is_verified_active_admin(roster: Option<&serde_json::Value>, actor_did: &str) -> bool {
+    let Some(entry) = roster
+        .and_then(serde_json::Value::as_object)
+        .and_then(|map| map.get(actor_did))
+    else {
+        return false;
+    };
+    entry["status"].as_str() == Some("active") && entry["role"].as_str() == Some("admin")
+}
+
 /// Returns `true` only when `roster` is a verified stored roster in which `actor_did` is an
 /// active admin. Used to gate `MetadataTransition` loosening of `historyBackup` from `false` to
 /// `true` (`17596a00` / SOL `a070d8e3`): both non-admin members and devices with an unverified
@@ -934,11 +1204,498 @@ pub fn metadata_transition_may_loosen_history_backup(
     roster: Option<&serde_json::Value>,
     actor_did: &str,
 ) -> bool {
-    let Some(roster) = roster else {
-        return false;
+    is_verified_active_admin(roster, actor_did)
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Result<usize, String> {
+    if bytes.get(start) != Some(&b'"') {
+        return Err("expected JSON string".into());
+    }
+    let mut i = start + 1;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err("unterminated JSON string".into())
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Result<usize, String> {
+    let Some(&first) = bytes.get(start) else {
+        return Err("unexpected end of JSON value".into());
     };
-    roster[actor_did]["status"].as_str() == Some("active")
-        && roster[actor_did]["role"].as_str() == Some("admin")
+    match first {
+        b'"' => scan_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut i = start;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth
+                                .checked_sub(1)
+                                .ok_or_else(|| "unbalanced JSON container".to_string())?;
+                            if depth == 0 {
+                                return Ok(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            Err("unterminated JSON container".into())
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            if i == start {
+                return Err("empty JSON value".into());
+            }
+            Ok(i)
+        }
+    }
+}
+
+/// Extract the raw JSON value slice for a top-level field `target_key` from a
+/// validated JSON object string without re-serializing or re-ordering keys.
+///
+/// Used by `verify_golden_transcript_json` to compute `wire_digest_blake3` over
+/// the exact original `wire_frames` key order and by `wasm_archive` to batch
+/// `applyWrites` entries without enabling `serde_json`'s `raw_value` feature.
+pub fn extract_top_level_json_field_raw<'a>(
+    raw_json: &'a str,
+    target_key: &str,
+) -> Result<&'a str, String> {
+    let bytes = raw_json.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("expected top-level JSON object".into());
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return Err(format!("missing top-level JSON field `{target_key}`"));
+    }
+    loop {
+        let key_start = i;
+        let key_end = scan_json_string(bytes, key_start)?;
+        let decoded_key: String = serde_json::from_str(&raw_json[key_start..key_end])
+            .map_err(|e| format!("invalid JSON object key: {e}"))?;
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return Err("expected ':' after JSON object key".into());
+        }
+        let val_start = skip_json_ws(bytes, i + 1);
+        let val_end = scan_json_value(bytes, val_start)?;
+        if decoded_key == target_key {
+            return Ok(&raw_json[val_start..val_end]);
+        }
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(&b'}') => {
+                return Err(format!("missing top-level JSON field `{target_key}`"));
+            }
+            _ => return Err("expected ',' or '}' in top-level JSON object".into()),
+        }
+    }
+}
+
+/// Extract the raw JSON value slice of the first element of a JSON array string
+/// without deserializing its contents into a `serde_json::Value` tree.
+pub fn extract_first_json_array_element_raw(raw_array: &str) -> Result<&str, String> {
+    let bytes = raw_array.as_bytes();
+    let i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return Err("expected JSON array".into());
+    }
+    let elem_start = skip_json_ws(bytes, i + 1);
+    if bytes.get(elem_start) == Some(&b']') {
+        return Err("empty JSON array".into());
+    }
+    let elem_end = scan_json_value(bytes, elem_start)?;
+    let next = skip_json_ws(bytes, elem_end);
+    if !matches!(bytes.get(next), Some(&b',') | Some(&b']')) {
+        return Err("expected ',' or ']' after JSON array element".into());
+    }
+    Ok(&raw_array[elem_start..elem_end])
+}
+
+fn is_safe_public_ipv4(octets: [u8; 4]) -> bool {
+    !(octets[0] == 0
+        || octets[0] == 10
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || octets[0] == 127
+        || (octets[0] == 169 && octets[1] == 254)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] >= 224 && octets[0] <= 239)
+        || octets[0] >= 240)
+}
+
+/// Returns `true` when `raw_host` is a publicly routable hostname or IP address, rejecting
+/// `localhost`, `.localhost`, `.local`, `.internal`, `.onion`, loopback, private, link-local,
+/// CGNAT, multicast, reserved, and documentation IP ranges (including IPv4-mapped IPv6).
+pub fn is_safe_public_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let host = unbracketed.to_ascii_lowercase();
+    let host_no_trailing_dot = host.trim_end_matches('.');
+    if host_no_trailing_dot.is_empty() {
+        return false;
+    }
+    if host_no_trailing_dot == "localhost"
+        || host_no_trailing_dot.ends_with(".localhost")
+        || host_no_trailing_dot.ends_with(".local")
+        || host_no_trailing_dot.ends_with(".internal")
+        || host_no_trailing_dot.ends_with(".onion")
+    {
+        return false;
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_safe_public_ipv4(v4.octets()),
+            std::net::IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                if octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                    || octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    || octets[0] == 0xff
+                    || (octets[0] & 0xfe) == 0xfc
+                    || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+                {
+                    return false;
+                }
+                if octets[0..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
+                    let v4_octets = [octets[12], octets[13], octets[14], octets[15]];
+                    return is_safe_public_ipv4(v4_octets);
+                }
+                true
+            }
+        };
+    }
+    // Non-IP hostname: reject delimiters or brackets that should never appear in a DNS host.
+    if host_no_trailing_dot.contains(['/', '\\', '?', '#', '@', ':', '%', '[', ']']) {
+        return false;
+    }
+    true
+}
+
+/// Normalize an endpoint URL by stripping the default HTTPS `:443` port from the authority so
+/// equivalent URLs (`https://example.com:443/xrpc/...` and `https://example.com/xrpc/...`) match.
+pub fn normalize_endpoint(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_port = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        if let Some(host) = host_port.strip_suffix(":443") {
+            return format!("https://{host}{suffix}");
+        }
+    }
+    url.to_string()
+}
+
+/// Compare two endpoint URLs after normalizing the default HTTPS `:443` port.
+pub fn endpoints_match(actual: &str, expected: &str) -> bool {
+    normalize_endpoint(actual) == normalize_endpoint(expected)
+}
+
+/// Validate that `raw` is a safe public `https://` endpoint URL with no embedded credentials,
+/// query string, fragment, control characters, backslashes, or port `0`, returning the normalized
+/// endpoint without trailing slashes.
+pub fn validate_https_endpoint(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) || raw.contains('\\') {
+        return Err("endpoint must not contain control characters or backslashes".into());
+    }
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "endpoint must use https scheme".to_string())?;
+    if rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("endpoint URL is invalid: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("endpoint must use https scheme".into());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("invalid port 0 in endpoint".into());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "endpoint host is missing".to_string())?;
+    if !is_safe_public_host(host) {
+        return Err("endpoint host is unsafe or private".into());
+    }
+    Ok(normalize_endpoint(parsed.as_str().trim_end_matches('/')))
+}
+
+/// Action chosen for `leave_conversation_impl` purely from verified local state
+/// (`conversation_closed:{cid}`, `conversation_kind:{cid}`, `stored_roster`, local MLS group
+/// leaves, and `conversation_coords:{cid}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalLeaveAction {
+    /// Conversation is already closed or retired in verified local state.
+    AlreadyClosed,
+    /// Conversation is a `direct` chat or a 1-member solo-admin `group` and should be closed via
+    /// `close_conversation_live`.
+    CloseConversation { conversation_kind: String },
+    /// Active multi-member group participant with zero local MLS leaves -> `#zeroLeafLeaveBody`.
+    ZeroLeafLeave,
+    /// Active multi-member group participant with at least one local MLS leaf -> `#leaveRequestBody`.
+    DurableLeaveRequest,
+}
+
+/// Failure category returned by [`decide_local_leave_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalLeaveDecisionError {
+    /// Required verified local state (`conversation_kind`, `stored_roster`, or
+    /// `conversation_coords`) is missing. Callers should run verified entry sync first and fail
+    /// closed if verified state remains unavailable.
+    MissingVerifiedState(&'static str),
+    /// Sole active admin in a multi-member group cannot leave without closing or promoting another
+    /// admin.
+    LastAdminCannotLeave,
+    /// Verified local roster does not list `own_did` as an active or pending participant.
+    NotActiveParticipant,
+    /// Local `conversation_kind:{cid}` is neither `"direct"` nor `"group"`.
+    UnsupportedConversationKind(String),
+}
+
+/// Decide how `leave_conversation_impl` should proceed using ONLY verified local state.
+///
+/// Unsigned fields from `getConversationState` (`lifecycle`, `conversationKind`, `participants`,
+/// `leaves`, `coordinates`) must never be passed into this function.
+pub fn decide_local_leave_action(
+    is_locally_closed: bool,
+    local_conversation_kind: Option<&str>,
+    local_coords: Option<&Value>,
+    stored_roster: Option<&Value>,
+    own_did: &str,
+    own_leaf_count: u64,
+) -> Result<LocalLeaveAction, LocalLeaveDecisionError> {
+    if is_locally_closed {
+        return Ok(LocalLeaveAction::AlreadyClosed);
+    }
+    if let Some(coords) = local_coords {
+        if coords["lifecycle"].as_str() != Some("active") {
+            return Ok(LocalLeaveAction::AlreadyClosed);
+        }
+    }
+    let kind = local_conversation_kind.ok_or(LocalLeaveDecisionError::MissingVerifiedState(
+        "verified local conversation_kind missing",
+    ))?;
+    if !matches!(kind, "direct" | "group") {
+        return Err(LocalLeaveDecisionError::UnsupportedConversationKind(
+            kind.to_owned(),
+        ));
+    }
+    if local_coords.is_none() {
+        return Err(LocalLeaveDecisionError::MissingVerifiedState(
+            "verified local conversation_coords missing",
+        ));
+    }
+    let roster = stored_roster.and_then(Value::as_object).ok_or(
+        LocalLeaveDecisionError::MissingVerifiedState("verified local roster missing"),
+    )?;
+    let Some(own) = roster.get(own_did) else {
+        return Err(LocalLeaveDecisionError::NotActiveParticipant);
+    };
+    let own_status = own["status"].as_str();
+    if !matches!(own_status, Some("active" | "pending")) {
+        return Err(LocalLeaveDecisionError::NotActiveParticipant);
+    }
+    let active_admin = own_status == Some("active") && own["role"].as_str() == Some("admin");
+    let active_participant_count = roster
+        .values()
+        .filter(|row| matches!(row["status"].as_str(), Some("active" | "pending")))
+        .count();
+    let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
+    if kind == "group" && !close && active_admin {
+        let another_active_admin = roster.iter().any(|(did, row)| {
+            did != own_did
+                && row["status"].as_str() == Some("active")
+                && row["role"].as_str() == Some("admin")
+        });
+        if !another_active_admin {
+            return Err(LocalLeaveDecisionError::LastAdminCannotLeave);
+        }
+    }
+    if close {
+        Ok(LocalLeaveAction::CloseConversation {
+            conversation_kind: kind.to_owned(),
+        })
+    } else if own_leaf_count == 0 {
+        Ok(LocalLeaveAction::ZeroLeafLeave)
+    } else {
+        Ok(LocalLeaveAction::DurableLeaveRequest)
+    }
+}
+
+/// Returns `true` only when `record` is an uncancelled verified `LeaveRequest` record for
+/// `(cid, leave_request_id, own_did)` whose canonical `prior` coordinate equals
+/// `canonical_local_coords`.
+pub fn matches_verified_own_pending_leave(
+    record: &VerifiedLeaveRequestRecord,
+    cid: &str,
+    leave_request_id: &str,
+    own_did: &str,
+    canonical_record_prior: &Value,
+    canonical_local_coords: &Value,
+) -> bool {
+    !record.cancelled
+        && record.seq > 0
+        && record.conversation_id == cid
+        && record.leave_request_id == leave_request_id
+        && record.requester_did == own_did
+        && canonical_record_prior == canonical_local_coords
+}
+
+/// Validate that a pending group leave request hint may be fulfilled by signing a
+/// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
+/// verified `VerifiedLeaveRequestRecord`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_outbound_leave_fulfillment(
+    cid: &str,
+    local_conversation_kind: Option<&str>,
+    local_coords: Option<&Value>,
+    stored_roster: Option<&Value>,
+    own_did: &str,
+    requester_did: &str,
+    leave_request_id: &str,
+    verified_record: Option<&VerifiedLeaveRequestRecord>,
+    canonical_record_prior: Option<&Value>,
+) -> Result<(), CommitAuthError> {
+    if local_conversation_kind != Some("group") {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment requires verified local group conversation_kind".into(),
+        ));
+    }
+    let coords = local_coords.ok_or_else(|| {
+        CommitAuthError::Rejected(
+            "outbound leave fulfillment requires verified local conversation_coords".into(),
+        )
+    })?;
+    if coords["lifecycle"].as_str() != Some("active") {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment requires active local conversation_coords".into(),
+        ));
+    }
+    if requester_did.is_empty() || requester_did == own_did {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment cannot target self or empty requester".into(),
+        ));
+    }
+    if leave_request_id.is_empty() {
+        return Err(CommitAuthError::Rejected(
+            "outbound leave fulfillment missing leaveRequestId".into(),
+        ));
+    }
+    let roster = stored_roster.and_then(Value::as_object).ok_or_else(|| {
+        CommitAuthError::RosterUnverified {
+            conversation_id: cid.to_owned(),
+        }
+    })?;
+    let Some(req_row) = roster.get(requester_did) else {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "requester is not in verified local roster".into(),
+        ));
+    };
+    if req_row["status"].as_str() != Some("active") {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "requester is not an active participant in verified local roster".into(),
+        ));
+    }
+    if req_row["role"].as_str() == Some("admin") {
+        let other_active_admin = roster.iter().any(|(did, row)| {
+            did != requester_did
+                && row["status"].as_str() == Some("active")
+                && row["role"].as_str() == Some("admin")
+        });
+        if !other_active_admin {
+            return Err(CommitAuthError::InsufficientPermissions(
+                "outbound leave fulfillment cannot remove the sole active admin".into(),
+            ));
+        }
+    }
+    let record = verified_record.ok_or_else(|| {
+        CommitAuthError::InsufficientPermissions(format!(
+            "outbound leave fulfillment `{leave_request_id}` has no verified LeaveRequest record"
+        ))
+    })?;
+    if record.cancelled
+        || record.seq <= 0
+        || record.conversation_id != cid
+        || record.leave_request_id != leave_request_id
+        || record.requester_did != requester_did
+    {
+        return Err(CommitAuthError::InsufficientPermissions(
+            "outbound leave fulfillment does not match an active verified LeaveRequest record"
+                .into(),
+        ));
+    }
+    if canonical_record_prior != Some(coords) {
+        return Err(CommitAuthError::Rejected(
+            "verified LeaveRequest prior coordinate does not match local conversation_coords"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1604,5 +2361,753 @@ mod tests {
             !metadata_transition_may_loosen_history_backup(None, "did:plc:admin"),
             "missing stored roster must fail closed even for an admin actor"
         );
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("not-a-roster"),
+            serde_json::json!({ "did:plc:admin": "not-an-entry" }),
+            serde_json::json!({ "did:plc:admin": { "status": "active" } }),
+            serde_json::json!({ "did:plc:admin": { "role": "admin" } }),
+        ] {
+            assert!(
+                !is_verified_active_admin(Some(&malformed), "did:plc:admin"),
+                "malformed roster {malformed} must fail closed"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn allows_and_canonicalizes_audio_mimes_with_safe_codecs() {
+        assert_eq!(validate_audio_mime("audio/webm").unwrap(), "audio/webm");
+        assert_eq!(
+            validate_audio_mime("AUDIO/WEBM; codecs=opus").unwrap(),
+            "audio/webm;codecs=opus"
+        );
+        assert_eq!(
+            validate_audio_mime("  audio/ogg; codecs=\"opus\"  ").unwrap(),
+            "audio/ogg;codecs=opus"
+        );
+        assert_eq!(validate_audio_mime("audio/mpeg").unwrap(), "audio/mpeg");
+        assert_eq!(validate_audio_mime("audio/mp4").unwrap(), "audio/mp4");
+        assert_eq!(
+            validate_audio_mime("audio/mp4; codecs=mp4a.40.2").unwrap(),
+            "audio/mp4;codecs=mp4a.40.2"
+        );
+        assert_eq!(validate_audio_mime("audio/aac").unwrap(), "audio/aac");
+        assert_eq!(validate_audio_mime("audio/wav").unwrap(), "audio/wav");
+        assert_eq!(validate_audio_mime("audio/flac").unwrap(), "audio/flac");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn rejects_disallowed_and_control_char_audio_mimes() {
+        for bad in [
+            "",
+            "   ",
+            "text/html",
+            "image/svg+xml",
+            "image/png",
+            "application/javascript",
+            "application/octet-stream",
+            "audio/x-evil",
+            "audio/webm\r\n",
+            "audio/webm\0",
+            "\taudio/webm",
+            "audio/webm; charset=utf-8",
+            "audio/webm; codecs=evil",
+            "audio/webm; codecs=opus; extra=1",
+            "audio/wav; codecs=opus",
+            "audio/mpeg; codecs=opus",
+        ] {
+            assert!(
+                validate_audio_mime(bad).is_err(),
+                "expected audio MIME `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_media_attachment_mime_accepts_images_and_audio_only() {
+        assert_eq!(
+            validate_media_attachment_mime("image/png").unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            validate_media_attachment_mime("audio/webm; codecs=opus").unwrap(),
+            "audio/webm;codecs=opus"
+        );
+        for bad in [
+            "",
+            "text/html",
+            "image/svg+xml",
+            "application/javascript",
+            "application/octet-stream",
+            "audio/webm\r\n",
+        ] {
+            assert!(
+                validate_media_attachment_mime(bad).is_err(),
+                "expected attachment MIME `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn sanitize_inbound_media_embed_neutralizes_unsafe_uris_and_mimes() {
+        // Valid Space locator and allowlisted MIME stays untouched (Borrowed)
+        let valid_img = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "image",
+                "data": {
+                    "blob_id": "at://did:web:chat.catbird.blue/space/blue.catbird.partridge.conversation/r1|did:plc:alice|bafy1",
+                    "content_type": "image/png"
+                }
+            }
+        })
+        .to_string();
+        let out_valid = sanitize_inbound_media_embed_json(&valid_img);
+        assert!(matches!(out_valid, std::borrow::Cow::Borrowed(_)));
+
+        // Malicious data: blob_id and text/html MIME in audio embed are neutralized
+        let crafted_audio = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "audio",
+                "data": {
+                    "blob_id": "data:text/html,<script>alert(1)</script>",
+                    "content_type": "text/html"
+                }
+            }
+        })
+        .to_string();
+        let out_audio = sanitize_inbound_media_embed_json(&crafted_audio);
+        let parsed_audio: serde_json::Value = serde_json::from_str(&out_audio).unwrap();
+        assert_eq!(parsed_audio["embed"]["data"]["blob_id"], "");
+        assert_eq!(
+            parsed_audio["embed"]["data"]["content_type"],
+            "audio/webm;codecs=opus"
+        );
+
+        // Malicious blob: blob_id and image/svg+xml MIME in image embed are neutralized
+        let crafted_img = serde_json::json!({
+            "version": 1,
+            "messageType": "text",
+            "embed": {
+                "type": "image",
+                "data": {
+                    "blob_id": "blob:https://catmos.catbird.blue/evil",
+                    "content_type": "image/svg+xml"
+                }
+            }
+        })
+        .to_string();
+        let out_img = sanitize_inbound_media_embed_json(&crafted_img);
+        let parsed_img: serde_json::Value = serde_json::from_str(&out_img).unwrap();
+        assert_eq!(parsed_img["embed"]["data"]["blob_id"], "");
+        assert_eq!(parsed_img["embed"]["data"]["content_type"], "image/jpeg");
+
+        // Safe locators vs unsafe schemes
+        assert!(is_safe_attachment_blob_id(
+            "at:space/did:web:chat.catbird.blue/blue.catbird.partridge.conversation/r1|did:plc:a|bafy1"
+        ));
+        assert!(is_safe_attachment_blob_id("demo:voice-blob-1"));
+        assert!(is_safe_attachment_blob_id("bafyreiabc123"));
+        for bad in [
+            "",
+            "data:text/html,hi",
+            "DATA:image/png;base64,AA==",
+            "blob:https://example.com/1",
+            "http://evil.example/a.png",
+            "https://evil.example/a.png",
+            "javascript:alert(1)",
+            "//evil.example/a.png",
+            "at://bad\r\nline",
+        ] {
+            assert!(
+                !is_safe_attachment_blob_id(bad),
+                "expected blob_id `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn extract_top_level_json_field_raw_preserves_key_order_and_handles_escapes() {
+        let raw = r#"{
+            "nested": { "wire_frames": "shadowed" },
+            "wire_frames": [
+                { "z_last": "a\"b\\c]}", "a_first": 1, "m_mid": [true, null, {"k": "v"}] }
+            ],
+            "other": 42
+        }"#;
+        let slice = extract_top_level_json_field_raw(raw, "wire_frames").unwrap();
+        assert!(slice.starts_with('['));
+        assert!(slice.ends_with(']'));
+        // Exact raw key ordering must be preserved (z_last before a_first).
+        assert!(slice.find("\"z_last\"").unwrap() < slice.find("\"a_first\"").unwrap());
+
+        // Unicode-escaped top-level key matches decoded field name.
+        let escaped = r#"{"wire\u005fframes": [{"b": 2, "a": 1}]}"#;
+        assert_eq!(
+            extract_top_level_json_field_raw(escaped, "wire_frames").unwrap(),
+            r#"[{"b": 2, "a": 1}]"#
+        );
+
+        assert!(extract_top_level_json_field_raw(raw, "missing").is_err());
+        assert!(extract_top_level_json_field_raw("[]", "wire_frames").is_err());
+        assert!(extract_top_level_json_field_raw("{}", "wire_frames").is_err());
+
+        assert_eq!(
+            extract_first_json_array_element_raw(r#"[{"rkey":"k1","v":[1,2]},{"rkey":"k2"}]"#)
+                .unwrap(),
+            r#"{"rkey":"k1","v":[1,2]}"#
+        );
+        assert!(extract_first_json_array_element_raw("[]").is_err());
+        assert!(extract_first_json_array_element_raw("{}").is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn parse_authorized_device_keys_json_handles_wasm_and_desktop_shapes() {
+        let key_a = vec![0x11u8; 32];
+        let key_b = vec![0x22u8; 32];
+        let key_c = vec![0x33u8; 32];
+        let raw = serde_json::json!([
+            {
+                "did": "did:plc:alice",
+                "deviceId": "dev-wasm-b64",
+                "signaturePublicKey": STANDARD.encode(&key_a),
+            },
+            {
+                "device_id": "dev-desktop-arr",
+                "signature_public_key": key_b,
+            },
+            {
+                "deviceId": "dev-bytes-obj",
+                "signaturePublicKey": { "$bytes": STANDARD.encode(&key_c) },
+            },
+            {
+                "deviceId": "dev-short-key",
+                "signaturePublicKey": STANDARD.encode([0x44u8; 16]),
+            },
+            {
+                "deviceId": "",
+                "signaturePublicKey": STANDARD.encode([0x55u8; 32]),
+            },
+        ])
+        .to_string();
+
+        let parsed = parse_authorized_device_keys_json(&raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("dev-wasm-b64"), Some(&key_a));
+        assert_eq!(parsed.get("dev-desktop-arr"), Some(&key_b));
+        assert_eq!(parsed.get("dev-bytes-obj"), Some(&key_c));
+        assert!(parse_authorized_device_keys_json("not-json").is_empty());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn host_filtering_allows_public_and_rejects_local_or_private_hosts() {
+        for good in [
+            "chat.catbird.blue",
+            "bsky.social",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "[2001:4860:4860::8888]",
+        ] {
+            assert!(
+                is_safe_public_host(good),
+                "expected public host `{good}` to be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "api.localhost",
+            "printer.local",
+            "ds.internal",
+            "hidden.onion",
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "[::1]",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "bad host",
+            "evil.com/path",
+        ] {
+            assert!(
+                !is_safe_public_host(bad),
+                "expected unsafe host `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn endpoint_normalization_and_matching_handles_default_https_port() {
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443"),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443/xrpc/blue.catbird.chat.getDevices"),
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.getDevices"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443?a=1"),
+            "https://chat.catbird.blue?a=1"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:8443/xrpc/test"),
+            "https://chat.catbird.blue:8443/xrpc/test"
+        );
+        assert!(endpoints_match(
+            "https://chat.catbird.blue:443/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice"
+        ));
+        assert!(!endpoints_match(
+            "https://evil.example/xrpc/com.atproto.sync.getRecord",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord"
+        ));
+        assert!(!endpoints_match(
+            "https://chat.catbird.blue:8443/xrpc/test",
+            "https://chat.catbird.blue/xrpc/test"
+        ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_https_endpoint_enforces_scheme_host_and_syntax() {
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue/").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("  https://chat.catbird.blue:443/  ").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue:8443/sub/").unwrap(),
+            "https://chat.catbird.blue:8443/sub"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "http://chat.catbird.blue",
+            "ftp://chat.catbird.blue",
+            "javascript:alert(1)",
+            "https://localhost",
+            "https://sub.localhost/xrpc",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://2130706433",
+            "https://user:pass@chat.catbird.blue",
+            "https://user@chat.catbird.blue",
+            "https://chat.catbird.blue?foo=bar",
+            "https://chat.catbird.blue#frag",
+            "https://chat.catbird.blue:0",
+            "https://chat.catbird.blue\\evil",
+            "https://chat.catbird.blue\r\n",
+        ] {
+            assert!(
+                validate_https_endpoint(bad).is_err(),
+                "expected invalid endpoint `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn decide_local_leave_action_gates_close_and_leave_on_verified_local_state() {
+        let active_coords = json!({
+            "conversationId": "00000000-0000-4000-8000-000000000101",
+            "generation": 1,
+            "stateVersion": 2,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let superseded_coords = json!({
+            "conversationId": "00000000-0000-4000-8000-000000000101",
+            "generation": 1,
+            "stateVersion": 3,
+            "epoch": 1,
+            "lifecycle": "superseded",
+        });
+        let multi_member_sole_admin = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+        let multi_member_two_admins = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+        });
+        let solo_admin_group = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "removed", "role": "member" },
+        });
+        let direct_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "member" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+
+        // Locally closed or locally superseded -> AlreadyClosed
+        assert_eq!(
+            decide_local_leave_action(true, None, None, None, "did:plc:alice", 1),
+            Ok(LocalLeaveAction::AlreadyClosed)
+        );
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&superseded_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::AlreadyClosed)
+        );
+
+        // Missing verified local state -> MissingVerifiedState (never closes)
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                None,
+                Some(&active_coords),
+                Some(&direct_roster),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                None,
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+        assert!(matches!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                None,
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::MissingVerifiedState(_))
+        ));
+
+        // Multi-member group sole admin -> LastAdminCannotLeave
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_sole_admin),
+                "did:plc:alice",
+                1
+            ),
+            Err(LocalLeaveDecisionError::LastAdminCannotLeave)
+        );
+
+        // Multi-member group with another admin & 1 leaf -> DurableLeaveRequest
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::DurableLeaveRequest)
+        );
+
+        // Multi-member group with 0 own leaves -> ZeroLeafLeave
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&multi_member_two_admins),
+                "did:plc:alice",
+                0
+            ),
+            Ok(LocalLeaveAction::ZeroLeafLeave)
+        );
+
+        // Solo admin in 1-active-member group -> CloseConversation
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&solo_admin_group),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::CloseConversation {
+                conversation_kind: "group".into()
+            })
+        );
+
+        // Direct conversation -> CloseConversation
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("direct"),
+                Some(&active_coords),
+                Some(&direct_roster),
+                "did:plc:alice",
+                1
+            ),
+            Ok(LocalLeaveAction::CloseConversation {
+                conversation_kind: "direct".into()
+            })
+        );
+
+        // Not active in verified roster -> NotActiveParticipant (never closes)
+        assert_eq!(
+            decide_local_leave_action(
+                false,
+                Some("group"),
+                Some(&active_coords),
+                Some(&solo_admin_group),
+                "did:plc:bob",
+                0
+            ),
+            Err(LocalLeaveDecisionError::NotActiveParticipant)
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn nested_serde_json_raw_value_payload_fails_gracefully_without_stack_overflow() {
+        // RUSTSEC-2026-0650 / RUSTSEC-2026-0649 regression: deeply nested
+        // `$serde_json::private::RawValue` objects must hit recursion limit and return Err
+        // cleanly instead of overflowing the stack.
+        let depth = 512;
+        let mut payload = String::with_capacity(depth * 40);
+        for _ in 0..depth {
+            payload.push_str(r#"{"$serde_json::private::RawValue":"#);
+        }
+        payload.push_str("null");
+        for _ in 0..depth {
+            payload.push('}');
+        }
+
+        assert!(
+            serde_json::from_slice::<Value>(payload.as_bytes()).is_err(),
+            "deeply nested $serde_json::private::RawValue must be rejected by recursion limit"
+        );
+        // Service-auth response parser (within 16 KiB) and policy classifier both fail closed.
+        let bounded_depth = 300;
+        let mut bounded = String::with_capacity(bounded_depth * 40);
+        for _ in 0..bounded_depth {
+            bounded.push_str(r#"{"$serde_json::private::RawValue":"#);
+        }
+        bounded.push_str("null");
+        for _ in 0..bounded_depth {
+            bounded.push('}');
+        }
+        assert!(bounded.len() <= MAX_SERVICE_AUTH_RESPONSE_BYTES);
+        assert!(parse_service_auth_response(200, bounded.as_bytes(), "sess").is_err());
+        assert!(frame_tightens_policy(&bounded));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_outbound_leave_fulfillment_requires_verified_uncancelled_record_and_local_state() {
+        let cid = "00000000-0000-4000-8000-000000000202";
+        let req_id = "00000000-0000-4000-8000-000000000909";
+        let coords = json!({
+            "conversationId": cid,
+            "generation": 1,
+            "stateVersion": 2,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let stale_coords = json!({
+            "conversationId": cid,
+            "generation": 1,
+            "stateVersion": 1,
+            "epoch": 1,
+            "lifecycle": "active",
+        });
+        let roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+        });
+        let valid_record = VerifiedLeaveRequestRecord {
+            conversation_id: cid.into(),
+            leave_request_id: req_id.into(),
+            requester_did: "did:plc:bob".into(),
+            prior: coords.clone(),
+            seq: 5,
+            cancelled: false,
+        };
+
+        // Valid verified uncancelled record in a group passes.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_ok());
+
+        // Missing verified record rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Cancelled record rejects.
+        let mut cancelled = valid_record.clone();
+        cancelled.cancelled = true;
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&cancelled),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Mismatched coordinate rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&stale_coords),
+        )
+        .is_err());
+
+        // Non-group conversation kind rejects.
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("direct"),
+            Some(&coords),
+            Some(&roster),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Sole active admin requester rejects.
+        let bob_sole_admin = json!({
+            "did:plc:alice": { "status": "active", "role": "member" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+        });
+        assert!(validate_outbound_leave_fulfillment(
+            cid,
+            Some("group"),
+            Some(&coords),
+            Some(&bob_sole_admin),
+            "did:plc:alice",
+            "did:plc:bob",
+            req_id,
+            Some(&valid_record),
+            Some(&coords),
+        )
+        .is_err());
+
+        // Pending leave match helper rejects cancelled or wrong requester/coordinate.
+        assert!(matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &cancelled,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:alice",
+            &coords,
+            &coords,
+        ));
+        assert!(!matches_verified_own_pending_leave(
+            &valid_record,
+            cid,
+            req_id,
+            "did:plc:bob",
+            &stale_coords,
+            &coords,
+        ));
     }
 }

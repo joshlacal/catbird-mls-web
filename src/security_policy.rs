@@ -1362,6 +1362,136 @@ pub fn extract_first_json_array_element_raw(raw_array: &str) -> Result<&str, Str
     Ok(&raw_array[elem_start..elem_end])
 }
 
+fn is_safe_public_ipv4(octets: [u8; 4]) -> bool {
+    !(octets[0] == 0
+        || octets[0] == 10
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || octets[0] == 127
+        || (octets[0] == 169 && octets[1] == 254)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] >= 224 && octets[0] <= 239)
+        || octets[0] >= 240)
+}
+
+/// Returns `true` when `raw_host` is a publicly routable hostname or IP address, rejecting
+/// `localhost`, `.localhost`, `.local`, `.internal`, `.onion`, loopback, private, link-local,
+/// CGNAT, multicast, reserved, and documentation IP ranges (including IPv4-mapped IPv6).
+pub fn is_safe_public_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let host = unbracketed.to_ascii_lowercase();
+    let host_no_trailing_dot = host.trim_end_matches('.');
+    if host_no_trailing_dot.is_empty() {
+        return false;
+    }
+    if host_no_trailing_dot == "localhost"
+        || host_no_trailing_dot.ends_with(".localhost")
+        || host_no_trailing_dot.ends_with(".local")
+        || host_no_trailing_dot.ends_with(".internal")
+        || host_no_trailing_dot.ends_with(".onion")
+    {
+        return false;
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_safe_public_ipv4(v4.octets()),
+            std::net::IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                if octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                    || octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    || octets[0] == 0xff
+                    || (octets[0] & 0xfe) == 0xfc
+                    || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+                {
+                    return false;
+                }
+                if octets[0..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
+                    let v4_octets = [octets[12], octets[13], octets[14], octets[15]];
+                    return is_safe_public_ipv4(v4_octets);
+                }
+                true
+            }
+        };
+    }
+    // Non-IP hostname: reject delimiters or brackets that should never appear in a DNS host.
+    if host_no_trailing_dot.contains(['/', '\\', '?', '#', '@', ':', '%', '[', ']']) {
+        return false;
+    }
+    true
+}
+
+/// Normalize an endpoint URL by stripping the default HTTPS `:443` port from the authority so
+/// equivalent URLs (`https://example.com:443/xrpc/...` and `https://example.com/xrpc/...`) match.
+pub fn normalize_endpoint(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_port = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        if let Some(host) = host_port.strip_suffix(":443") {
+            return format!("https://{host}{suffix}");
+        }
+    }
+    url.to_string()
+}
+
+/// Compare two endpoint URLs after normalizing the default HTTPS `:443` port.
+pub fn endpoints_match(actual: &str, expected: &str) -> bool {
+    normalize_endpoint(actual) == normalize_endpoint(expected)
+}
+
+/// Validate that `raw` is a safe public `https://` endpoint URL with no embedded credentials,
+/// query string, fragment, control characters, backslashes, or port `0`, returning the normalized
+/// endpoint without trailing slashes.
+pub fn validate_https_endpoint(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) || raw.contains('\\') {
+        return Err("endpoint must not contain control characters or backslashes".into());
+    }
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "endpoint must use https scheme".to_string())?;
+    if rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("endpoint URL is invalid: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("endpoint must use https scheme".into());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("invalid port 0 in endpoint".into());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "endpoint host is missing".to_string())?;
+    if !is_safe_public_host(host) {
+        return Err("endpoint host is unsafe or private".into());
+    }
+    Ok(normalize_endpoint(parsed.as_str().trim_end_matches('/')))
+}
+
 /// Action chosen for `leave_conversation_impl` purely from verified local state
 /// (`conversation_closed:{cid}`, `conversation_kind:{cid}`, `stored_roster`, local MLS group
 /// leaves, and `conversation_coords:{cid}`).
@@ -2485,6 +2615,146 @@ mod tests {
         assert_eq!(parsed.get("dev-desktop-arr"), Some(&key_b));
         assert_eq!(parsed.get("dev-bytes-obj"), Some(&key_c));
         assert!(parse_authorized_device_keys_json("not-json").is_empty());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn host_filtering_allows_public_and_rejects_local_or_private_hosts() {
+        for good in [
+            "chat.catbird.blue",
+            "bsky.social",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "[2001:4860:4860::8888]",
+        ] {
+            assert!(
+                is_safe_public_host(good),
+                "expected public host `{good}` to be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "api.localhost",
+            "printer.local",
+            "ds.internal",
+            "hidden.onion",
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "[::1]",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "bad host",
+            "evil.com/path",
+        ] {
+            assert!(
+                !is_safe_public_host(bad),
+                "expected unsafe host `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn endpoint_normalization_and_matching_handles_default_https_port() {
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443"),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443/xrpc/blue.catbird.chat.getDevices"),
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.getDevices"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443?a=1"),
+            "https://chat.catbird.blue?a=1"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:8443/xrpc/test"),
+            "https://chat.catbird.blue:8443/xrpc/test"
+        );
+        assert!(endpoints_match(
+            "https://chat.catbird.blue:443/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice"
+        ));
+        assert!(!endpoints_match(
+            "https://evil.example/xrpc/com.atproto.sync.getRecord",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord"
+        ));
+        assert!(!endpoints_match(
+            "https://chat.catbird.blue:8443/xrpc/test",
+            "https://chat.catbird.blue/xrpc/test"
+        ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_https_endpoint_enforces_scheme_host_and_syntax() {
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue/").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("  https://chat.catbird.blue:443/  ").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue:8443/sub/").unwrap(),
+            "https://chat.catbird.blue:8443/sub"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "http://chat.catbird.blue",
+            "ftp://chat.catbird.blue",
+            "javascript:alert(1)",
+            "https://localhost",
+            "https://sub.localhost/xrpc",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://2130706433",
+            "https://user:pass@chat.catbird.blue",
+            "https://user@chat.catbird.blue",
+            "https://chat.catbird.blue?foo=bar",
+            "https://chat.catbird.blue#frag",
+            "https://chat.catbird.blue:0",
+            "https://chat.catbird.blue\\evil",
+            "https://chat.catbird.blue\r\n",
+        ] {
+            assert!(
+                validate_https_endpoint(bad).is_err(),
+                "expected invalid endpoint `{bad}` to be rejected"
+            );
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

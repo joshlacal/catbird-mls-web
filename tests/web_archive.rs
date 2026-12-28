@@ -6,24 +6,25 @@
 //! `applyWrites`. The queued row is Alice's own send with a real frame nonce, `I13` receipt and
 //! original sender attestation, stored as `finish_application_send` stores it.
 #![cfg(target_arch = "wasm32")]
+mod common;
+
 use atproto_spaces::{
     kem::{encode_p256_did_key, P256SecretKey},
     lthash::compute_dagcbor_cid,
     tokens::SpaceSigningKey,
 };
-use std::rc::Rc;
-
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use catbird_mls::client::{
-    chat_wire, QueuedLabyrinthArchivePayload, REQUIRED_LABYRINTH_OAUTH_SCOPES,
-};
+use catbird_mls::client::{chat_wire, QueuedLabyrinthArchivePayload};
 use catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1;
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessageAadEnvelope,
 };
-use catbird_mls::storage::driver_wasm::{WasmAccountDb, WasmSqlBackend as _};
+use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
 use catbird_mls::storage::LabyrinthQueueRow;
-use catbird_mls_web::{SqliteConn, WasmMlsClient};
+use common::client::{account_db, device_signer, did, enroll_client, open_client as open};
+use common::fetch::RestoreFetch;
+use common::pds::{derived_p256_key, multikey_did_doc};
+use common::receipt::sequencer_key as common_sequencer_key;
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::{Batch, EpochPublicDef, MailboxKeysRecord, MekDistribution};
 use labyrinth_protocol::receipt::{
@@ -32,31 +33,18 @@ use labyrinth_protocol::receipt::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
-let originalFetch;
 let fx;
 export function installArchiveFixture() {
-  originalFetch = globalThis.fetch;
   fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}};
+  const { jsonReply, carReply } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
-    const reply = (body, status = 200) => {
-      const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
-    const replyBytes = (base64, status = 200) => {
-      const raw = atob(base64);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const r = new Response(bytes, {status, headers: {'content-type': 'application/vnd.ipld.car'}});
-      Object.defineProperty(r, 'url', {value: request.url});
-      return r;
-    };
+    const reply = (body, status = 200) => jsonReply(request.url, body, status);
+    const replyBytes = (base64, status = 200) => carReply(request.url, base64, status);
     const url = new URL(request.url);
     if (url.hostname === 'plc.directory') {
       const did = decodeURIComponent(url.pathname.slice(1));
@@ -144,7 +132,6 @@ export function publishEpochHead(did, epoch) { fx.heads[did] = JSON.parse(epoch)
 export function lastKey() { return fx.lastKey; }
 export function spaceWrites() { return JSON.stringify(fx.writes); }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
-export function restoreFetch() { globalThis.fetch = originalFetch; }
 "#)]
 extern "C" {
     fn installArchiveFixture();
@@ -157,58 +144,23 @@ extern "C" {
     fn publishEpochHead(did: &str, epoch: &str);
     fn spaceWrites() -> String;
     fn callCount(nsid: &str) -> u32;
-    fn restoreFetch();
-}
-struct RestoreFetch;
-impl Drop for RestoreFetch {
-    fn drop(&mut self) {
-        restoreFetch();
-    }
 }
 
-const SEQUENCER: &str = "did:web:ds.catbird.test";
+const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
 const ALICE_DEVICE: &str = "00000000-0000-4000-8000-00000000a001";
 const BOB_DEVICE: &str = "00000000-0000-4000-8000-00000000b001";
 const TEXT: &str = r#"{"text":"archived from the web"}"#;
 
-fn did(name: &str) -> String {
-    format!("did:plc:{name:a<24}")
-}
 fn p256_key(did: &str, purpose: &[u8]) -> P256SecretKey {
-    for attempt in 0u32..128 {
-        let mut hash = Sha256::new();
-        hash.update(b"catbird-web-archive-fixture\0");
-        hash.update(purpose);
-        hash.update(did.as_bytes());
-        hash.update(attempt.to_be_bytes());
-        if let Ok(secret) = P256SecretKey::from_slice(&hash.finalize()) {
-            return secret;
-        }
-    }
-    panic!("fixture P-256 key derivation exhausted");
+    derived_p256_key(b"catbird-web-archive-fixture\0", did, purpose)
 }
 
 fn publish_did_document(did: &str) {
-    let sign_multibase = encode_p256_did_key(&p256_key(did, b"sign").public_key());
-    let kem_multibase = encode_p256_did_key(&p256_key(did, b"kem").public_key());
-    let mut methods = vec![
-        json!({
-            "id": format!("{did}#atproto"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": sign_multibase.strip_prefix("did:key:").unwrap(),
-        }),
-        json!({
-            "id": format!("{did}#atproto_kem"),
-            "controller": did,
-            "type": "Multikey",
-            "publicKeyMultibase": kem_multibase.strip_prefix("did:key:").unwrap(),
-        }),
-    ];
+    let mut extra = Vec::new();
     if did == SEQUENCER {
         let receipt =
             encode_p256_did_key(&P256SecretKey::from_slice(&[19; 32]).unwrap().public_key());
-        methods.push(json!({
+        extra.push(json!({
             "id": format!("{did}#mls-receipt-1"),
             "controller": did,
             "type": "Multikey",
@@ -216,19 +168,17 @@ fn publish_did_document(did: &str) {
         }));
     }
     let service_endpoint = if did == SEQUENCER {
-        "https://ds.catbird.test"
+        common::DEFAULT_DS_URL
     } else {
-        "https://pds.catbird.test"
+        common::DEFAULT_PDS_URL
     };
-    let doc = json!({
-        "id": did,
-        "verificationMethod": methods,
-        "service": [{
-            "id": format!("{did}#atproto_pds"),
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": service_endpoint,
-        }],
-    });
+    let doc = multikey_did_doc(
+        did,
+        service_endpoint,
+        &p256_key(did, b"sign"),
+        Some(&p256_key(did, b"kem")),
+        extra,
+    );
     publishDidDoc(did, &serde_json::to_string(&doc).unwrap());
 }
 
@@ -250,32 +200,9 @@ fn publish_record_proof(did: &str, collection: &str, rkey: &str, value: &Value) 
 }
 
 fn install() -> RestoreFetch {
+    let guard = RestoreFetch::capture();
     installArchiveFixture();
-    RestoreFetch
-}
-
-async fn open(did: &str, device_id: &str) -> WasmMlsClient {
-    let client = WasmMlsClient::open_async(
-        did.into(),
-        device_id.into(),
-        SEQUENCER.into(),
-        "https://ds.catbird.test".into(),
-        "https://pds.catbird.test".into(),
-        "ab".repeat(32),
-    )
-    .await
-    .unwrap();
-    client.set_auth_token(Some("session".into()));
-    client
-}
-
-/// The account database a closed client left behind.
-fn account_db(did: &str) -> WasmAccountDb<Rc<SqliteConn>> {
-    let path = format!(
-        "catbird-mls/{}.db",
-        hex::encode(Sha256::digest(did.as_bytes()))
-    );
-    WasmAccountDb::new(Rc::new(SqliteConn::open(&path, &"ab".repeat(32)).unwrap()))
+    guard
 }
 
 /// Enroll both chat devices (their PDS device records land in the fixture) and return their
@@ -285,8 +212,7 @@ async fn enroll(alice: &str, bob: &str) -> (SignatureKeyPair, SignatureKeyPair) 
     for (did, device_id) in [(alice, ALICE_DEVICE), (bob, BOB_DEVICE)] {
         publish_did_document(did);
         let client = open(did, device_id).await;
-        let scopes = serde_wasm_bindgen::to_value(&REQUIRED_LABYRINTH_OAUTH_SCOPES).unwrap();
-        client.enroll_device(true, scopes).await.unwrap();
+        enroll_client(&client).await;
         for (collection, rkey) in [
             ("blue.catbird.chat.device", device_id),
             ("blue.catbird.chat.declaration", "self"),
@@ -296,14 +222,10 @@ async fn enroll(alice: &str, bob: &str) -> (SignatureKeyPair, SignatureKeyPair) 
             publish_record_proof(did, collection, rkey, &value);
         }
     }
-    let signer = |did: &str| {
-        let raw = account_db(did)
-            .backend()
-            .get_labyrinth_state("device_signer_json")
-            .unwrap();
-        serde_json::from_slice::<SignatureKeyPair>(&raw.expect("enrolled signer")).unwrap()
-    };
-    (signer(alice), signer(bob))
+    (
+        device_signer(&account_db(alice)),
+        device_signer(&account_db(bob)),
+    )
 }
 
 /// The account's MLS device key as its Labyrinth transport key ([CB-3]).
@@ -340,7 +262,7 @@ fn publish_epoch(
 }
 
 fn sequencer_key() -> p256::ecdsa::SigningKey {
-    p256::ecdsa::SigningKey::from_slice(&[19; 32]).unwrap()
+    common_sequencer_key(1)
 }
 
 /// Queue Alice's own sequenced send at seq 2 in her account database.

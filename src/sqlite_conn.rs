@@ -1,7 +1,13 @@
 //! Shared SQLite connection wrapper for WASM (OPFS SAH VFS + sqlite3mc ChaCha20).
 //!
 //! Provides `SqliteConn` — a thin safe wrapper around the raw `sqlite3*` handle
-//! from `sqlite-wasm-rs` implementing `catbird_mls`'s `WasmSqlBackend`.
+//! from `sqlite-wasm-rs`. Used by:
+//!   - `mls_storage.rs` — OpenMLS KV storage
+//!   - `storage.rs` — conversation/message/sync storage
+//!   - `credentials.rs` — credential storage
+//!
+//! All three share the same encrypted database file when the connection is
+//! created once in `catbird_mls_init()` and passed via `Rc`.
 
 use sqlite_wasm_rs::*;
 use std::ffi::CString;
@@ -1284,11 +1290,6 @@ impl SqliteConn {
             return Err(self.last_error(ret));
         }
         Ok(())
-    }
-
-    /// Initialize the unified 15-table `catbird_mls` schema on this connection.
-    pub fn ensure_schema(&self) -> Result<(), WasmSqliteError> {
-        self.exec_raw(catbird_mls::storage::UNIFIED_SCHEMA_DDL)
     }
 
     /// Read a value by key from `openmls_kv` (default scope `""`, version `1`).

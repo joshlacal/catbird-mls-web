@@ -6,7 +6,7 @@ use catbird_mls::{
     storage::driver_wasm::{WasmAccountDb, WasmSqlBackend},
     MLSError,
 };
-use catbird_mls_web::{SqliteConn, WasmSqliteError};
+use catbird_mls_web::{SqliteConn, WasmSqliteError, WasmSqliteStorage};
 use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
@@ -24,7 +24,7 @@ async fn encrypted_transaction_reopens_and_rollback_preserves_previous_state() {
     let key = "ab".repeat(32);
     {
         let conn = SqliteConn::open(&path, &key).unwrap();
-        conn.ensure_schema().unwrap();
+        WasmSqliteStorage::ensure_schema(&conn).unwrap();
         assert_eq!(
             conn.query_text("PRAGMA journal_mode;", &[], 1).unwrap(),
             vec![vec![Some("delete".into())]]

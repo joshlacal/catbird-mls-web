@@ -30,6 +30,8 @@ mod browser_exports;
 #[cfg(target_arch = "wasm32")]
 mod browser_session;
 #[cfg(target_arch = "wasm32")]
+pub mod mls_storage;
+#[cfg(target_arch = "wasm32")]
 pub mod sqlite_conn;
 #[cfg(target_arch = "wasm32")]
 mod wasm_archive;
@@ -70,6 +72,8 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 // Re-exports
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "wasm32")]
+pub use mls_storage::WasmSqliteStorage;
 #[cfg(target_arch = "wasm32")]
 pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]

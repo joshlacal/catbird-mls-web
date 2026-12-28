@@ -785,6 +785,52 @@ pub fn is_record_already_exists_response(status: u16, body: &[u8]) -> bool {
         == Some("RecordAlreadyExists")
 }
 
+/// Parse persisted `authorized_device_keys:{did}` JSON rows from `account_meta` into a
+/// `device_id -> 32-byte Ed25519 signature public key` map for witness cross-checks.
+///
+/// Accepts both the camelCase WASM persistence format (`deviceId` + base64 `signaturePublicKey`)
+/// and the snake_case desktop format (`device_id` + byte-array / base64 / `$bytes` `signature_public_key`).
+pub fn parse_authorized_device_keys_json(raw: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(entries) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return out;
+    };
+    for entry in entries {
+        let Some(dev_id) = entry
+            .get("deviceId")
+            .or_else(|| entry.get("device_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(pk_val) = entry
+            .get("signaturePublicKey")
+            .or_else(|| entry.get("signature_public_key"))
+        else {
+            continue;
+        };
+        let bytes = if let Some(arr) = pk_val.as_array() {
+            let collected: Vec<u8> = arr
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            if collected.len() == arr.len() && collected.len() == 32 {
+                Some(collected)
+            } else {
+                None
+            }
+        } else {
+            decode_wire_bytes(pk_val).ok().filter(|b| b.len() == 32)
+        };
+        if let Some(pk) = bytes {
+            out.insert(dev_id.to_owned(), pk);
+        }
+    }
+    out
+}
+
 /// View of a local `requests` row for `directRequestAcceptanceEntry` verification (`acf_bfa03f0f`).
 #[derive(Debug, Clone, Copy)]
 pub struct DirectRequestAcceptanceRecordView<'a> {
@@ -1604,5 +1650,44 @@ mod tests {
             !metadata_transition_may_loosen_history_backup(None, "did:plc:admin"),
             "missing stored roster must fail closed even for an admin actor"
         );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn parse_authorized_device_keys_json_handles_wasm_and_desktop_shapes() {
+        let key_a = vec![0x11u8; 32];
+        let key_b = vec![0x22u8; 32];
+        let key_c = vec![0x33u8; 32];
+        let raw = serde_json::json!([
+            {
+                "did": "did:plc:alice",
+                "deviceId": "dev-wasm-b64",
+                "signaturePublicKey": STANDARD.encode(&key_a),
+            },
+            {
+                "device_id": "dev-desktop-arr",
+                "signature_public_key": key_b,
+            },
+            {
+                "deviceId": "dev-bytes-obj",
+                "signaturePublicKey": { "$bytes": STANDARD.encode(&key_c) },
+            },
+            {
+                "deviceId": "dev-short-key",
+                "signaturePublicKey": STANDARD.encode([0x44u8; 16]),
+            },
+            {
+                "deviceId": "",
+                "signaturePublicKey": STANDARD.encode([0x55u8; 32]),
+            },
+        ])
+        .to_string();
+
+        let parsed = parse_authorized_device_keys_json(&raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("dev-wasm-b64"), Some(&key_a));
+        assert_eq!(parsed.get("dev-desktop-arr"), Some(&key_b));
+        assert_eq!(parsed.get("dev-bytes-obj"), Some(&key_c));
+        assert!(parse_authorized_device_keys_json("not-json").is_empty());
     }
 }

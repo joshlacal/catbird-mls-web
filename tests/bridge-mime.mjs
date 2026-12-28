@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
 	avatarBytesToObjectUrl,
+	MAX_PUBLIC_API_RESPONSE_BYTES,
 	ping,
 	setWasmLoaderForTests,
 	submitPreparedCleanChatRequest
@@ -106,11 +107,11 @@ describe('getWasm lazy loader recovery', () => {
 		}
 	});
 
-	it('normalizes trailing baseUrl slashes and rejects non-origin-relative prepared paths', async () => {
+	it('normalizes trailing baseUrl slashes and rejects unsafe baseUrls and prepared paths', async () => {
 		const origFetch = globalThis.fetch;
-		const seenUrls = [];
-		globalThis.fetch = async (url) => {
-			seenUrls.push(String(url));
+		const seenCalls = [];
+		globalThis.fetch = async (url, init) => {
+			seenCalls.push({ url: String(url), init });
 			return new Response('{}', {
 				status: 200,
 				headers: { 'content-type': 'application/json' }
@@ -124,16 +125,34 @@ describe('getWasm lazy loader recovery', () => {
 				'https://api.catbird.blue///'
 			);
 			assert.equal(res.status, 200);
-			assert.deepEqual(seenUrls, ['https://api.catbird.blue/xrpc/blue.catbird.chat.getConversations']);
+			assert.equal(seenCalls[0].url, 'https://api.catbird.blue/xrpc/blue.catbird.chat.getConversations');
+			assert.equal(seenCalls[0].init.redirect, 'error');
+			assert.equal(seenCalls[0].init.credentials, 'omit');
 
-			const sameOrigin = await submitPreparedCleanChatRequest(
-				{ operation: 'getConversations', method: 'GET', path: '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb' },
-				'tok-test',
-				undefined,
-				''
-			);
-			assert.equal(sameOrigin.status, 200);
-			assert.equal(seenUrls[1], '/xrpc/blue.catbird.chat.getConversations?cursor=a%2Fb');
+			for (const badBaseUrl of [
+				'',
+				'   ',
+				'http://api.catbird.blue',
+				'ftp://api.catbird.blue',
+				'javascript:alert(1)',
+				'https://user:pass@api.catbird.blue',
+				'https://@api.catbird.blue',
+				'https://api.catbird.blue?q=1',
+				'https://api.catbird.blue#frag',
+				'https://api.catbird.blue\\evil',
+				'https://api.catbird.blue\r\n'
+			]) {
+				await assert.rejects(
+					() =>
+						submitPreparedCleanChatRequest(
+							{ operation: 'getConversations', method: 'GET', path: '/xrpc/blue.catbird.chat.getConversations' },
+							'tok-test',
+							undefined,
+							badBaseUrl
+						),
+					/baseUrl/
+				);
+			}
 
 			for (const badPath of [
 				'https://evil.example/xrpc/test',
@@ -141,26 +160,98 @@ describe('getWasm lazy loader recovery', () => {
 				'/\\evil.example/xrpc/test',
 				'/\\\\evil.example/xrpc/test',
 				'xrpc/missing-leading-slash',
+				'/api/not-xrpc',
+				'/xrpc/../secret',
 				'/xrpc/\tinvalid',
 				'/xrpc/invalid\r\n',
 				'/xrpc/invalid\0',
 				'/xrpc/invalid\\path',
 				undefined
 			]) {
-				for (const baseUrl of [undefined, '']) {
-					await assert.rejects(
-						() =>
-							submitPreparedCleanChatRequest(
-								{ operation: 'bad', method: 'GET', path: badPath },
-								'tok-test',
-								undefined,
-								baseUrl
-							),
-						/origin-relative path/
-					);
-				}
+				await assert.rejects(
+					() =>
+						submitPreparedCleanChatRequest(
+							{ operation: 'bad', method: 'GET', path: badPath },
+							'tok-test'
+						),
+					/origin-relative path/
+				);
 			}
-			assert.equal(seenUrls.length, 2, 'invalid paths must not reach fetch');
+			assert.equal(seenCalls.length, 1, 'invalid baseUrls and paths must not reach fetch');
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it('rejects redirected responses and responses exceeding MAX_PUBLIC_API_RESPONSE_BYTES', async () => {
+		const origFetch = globalThis.fetch;
+		try {
+			// 1. Redirected response (resp.redirected === true)
+			globalThis.fetch = async () => {
+				const r = new Response('{}', { status: 200 });
+				Object.defineProperty(r, 'redirected', { value: true });
+				return r;
+			};
+			await assert.rejects(
+				() =>
+					submitPreparedCleanChatRequest(
+						{ operation: 'getDevices', method: 'GET', path: '/xrpc/blue.catbird.chat.getDevices' },
+						'tok-test'
+					),
+				/redirected/
+			);
+
+			// 2. Oversized Content-Length header
+			globalThis.fetch = async () =>
+				new Response('ok', {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						'content-length': String(MAX_PUBLIC_API_RESPONSE_BYTES + 1)
+					}
+				});
+			await assert.rejects(
+				() =>
+					submitPreparedCleanChatRequest(
+						{ operation: 'getDevices', method: 'GET', path: '/xrpc/blue.catbird.chat.getDevices' },
+						'tok-test'
+					),
+				/exceeded/
+			);
+
+			// 3. Oversized chunked stream with no Content-Length header
+			let canceled = false;
+			globalThis.fetch = async () => {
+				const chunk = new Uint8Array(64 * 1024);
+				chunk.fill(0x61); // 'a'
+				let sent = 0;
+				const stream = new ReadableStream({
+					pull(controller) {
+						if (sent >= MAX_PUBLIC_API_RESPONSE_BYTES * 2) {
+							controller.close();
+							return;
+						}
+						sent += chunk.byteLength;
+						controller.enqueue(chunk);
+					},
+					cancel() {
+						canceled = true;
+					}
+				});
+				return new Response(stream, {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			};
+			await assert.rejects(
+				() =>
+					submitPreparedCleanChatRequest(
+						{ operation: 'getDevices', method: 'GET', path: '/xrpc/blue.catbird.chat.getDevices' },
+						'tok-test'
+					),
+				/streaming ceiling/
+			);
+			assert.equal(canceled, true, 'oversized stream reader should be canceled');
 		} finally {
 			globalThis.fetch = origFetch;
 		}

@@ -847,6 +847,129 @@ export function assertSignerKeyCustody(key: CryptoKey): void {
 }
 
 /**
+ * Maximum response body size accepted by browser bridge clean-chat requests (2 MiB),
+ * matching `security_policy::MAX_PUBLIC_API_RESPONSE_BYTES` in Rust.
+ */
+export const MAX_PUBLIC_API_RESPONSE_BYTES = 2 * 1024 * 1024
+
+function validateCleanChatTransportUrl(baseUrl: string, path: string): string {
+  // Keep the request origin-relative and confined to `/xrpc/`. Browsers strip
+  // tabs and line breaks and can interpret backslashes as authority separators.
+  if (
+    typeof path !== 'string' ||
+    !path.startsWith('/xrpc/') ||
+    path.startsWith('//') ||
+    /[\\\x00-\x1f\x7f]/.test(path)
+  ) {
+    throw new Error(
+      'Prepared clean-chat request must use an origin-relative path starting with /xrpc/',
+    )
+  }
+
+  if (typeof baseUrl !== 'string' || baseUrl.trim().length === 0) {
+    throw new Error('Clean-chat baseUrl must be a valid https: URL')
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(baseUrl)) {
+    throw new Error('Clean-chat baseUrl contains invalid characters')
+  }
+  const trimmedBase = baseUrl.trim()
+  let parsedBase: URL
+  try {
+    parsedBase = new URL(trimmedBase)
+  } catch {
+    throw new Error('Clean-chat baseUrl must be a valid https: URL')
+  }
+  if (parsedBase.protocol !== 'https:') {
+    throw new Error('Clean-chat baseUrl must use the https: scheme')
+  }
+  if (parsedBase.username !== '' || parsedBase.password !== '') {
+    throw new Error('Clean-chat baseUrl must not contain embedded credentials')
+  }
+  if (
+    parsedBase.search !== '' ||
+    parsedBase.hash !== '' ||
+    trimmedBase.includes('?') ||
+    trimmedBase.includes('#')
+  ) {
+    throw new Error(
+      'Clean-chat baseUrl must not contain query strings or fragments',
+    )
+  }
+  const withoutScheme = trimmedBase.slice('https://'.length)
+  const authorityEnd = withoutScheme.indexOf('/')
+  const rawAuthority =
+    authorityEnd === -1 ? withoutScheme : withoutScheme.slice(0, authorityEnd)
+  if (rawAuthority.includes('@')) {
+    throw new Error('Clean-chat baseUrl must not contain embedded credentials')
+  }
+
+  const normalizedBasePath = parsedBase.pathname.replace(/\/+$/, '')
+  const url = `${parsedBase.origin}${normalizedBasePath}${path}`
+  const resolved = new URL(url)
+  if (
+    resolved.origin !== parsedBase.origin ||
+    !resolved.pathname.startsWith(`${normalizedBasePath}/xrpc/`)
+  ) {
+    throw new Error(
+      'Prepared clean-chat request must use an origin-relative path starting with /xrpc/',
+    )
+  }
+  return url
+}
+
+async function readBoundedResponseText(
+  resp: Response,
+  maxBytes: number,
+): Promise<string> {
+  const contentLengthHeader = resp.headers.get('content-length')
+  if (contentLengthHeader !== null) {
+    const trimmed = contentLengthHeader.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const declaredLength = Number(trimmed)
+      if (declaredLength > maxBytes) {
+        await resp.body?.cancel().catch(() => {})
+        throw new Error(
+          `Clean-chat response exceeded ${maxBytes}-byte ceiling (Content-Length: ${declaredLength})`,
+        )
+      }
+    }
+  }
+
+  if (!resp.body) {
+    const text = await resp.text()
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(`Clean-chat response exceeded ${maxBytes}-byte ceiling`)
+    }
+    return text
+  }
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let totalBytes = 0
+  let result = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(
+            `Clean-chat response exceeded ${maxBytes}-byte streaming ceiling`,
+          )
+        }
+        result += decoder.decode(value, { stream: true })
+      }
+    }
+    result += decoder.decode()
+    return result
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+/**
  * Submit an exact prepared clean-chat request over the opaque session transport.
  */
 export async function submitPreparedCleanChatRequest(
@@ -855,21 +978,7 @@ export async function submitPreparedCleanChatRequest(
   proxyDid: string = DEFAULT_PROXY_DID,
   baseUrl: string = 'https://api.catbird.blue',
 ): Promise<GatewayResponse> {
-  // Keep the request origin-relative even with an empty base URL. Browsers
-  // strip tabs and line breaks and can interpret backslashes as separators.
-  const path = prepared.path
-  if (
-    typeof path !== 'string' ||
-    !path.startsWith('/') ||
-    path.startsWith('//') ||
-    /[\\\x00-\x1f\x7f]/.test(path)
-  ) {
-    throw new Error(
-      'Prepared clean-chat request must use an origin-relative path',
-    )
-  }
-  const normalizedBase = baseUrl.replace(/\/+$/, '')
-  const url = `${normalizedBase}${path}`
+  const url = validateCleanChatTransportUrl(baseUrl, prepared.path)
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     'atproto-proxy': proxyDid,
@@ -881,8 +990,14 @@ export async function submitPreparedCleanChatRequest(
     method: prepared.method,
     headers,
     body: prepared.body,
+    redirect: 'error',
+    credentials: 'omit',
   })
-  const body = await resp.text()
+  if (resp.redirected || (resp.status >= 300 && resp.status < 400)) {
+    await resp.body?.cancel().catch(() => {})
+    throw new Error('Clean-chat request was redirected; redirects are refused')
+  }
+  const body = await readBoundedResponseText(resp, MAX_PUBLIC_API_RESPONSE_BYTES)
   const contentType = resp.headers.get('content-type')
   return {
     status: resp.status,

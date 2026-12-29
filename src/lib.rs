@@ -18,6 +18,8 @@
 // behind `#[cfg(target_arch = "wasm32")]`.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod interaction_wire;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod message_search;
 pub mod protocol;
 pub mod security_policy;
 

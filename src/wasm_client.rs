@@ -1105,6 +1105,130 @@ impl WasmMlsClient {
         to_js_val(&rows)
     }
 
+    /// Search decrypted message history stored in local OPFS SQLite across up to 200
+    /// conversations and 500 messages per room, filtering out non-displayable control payloads,
+    /// matching case-insensitively, and retaining at most the 100 newest hits while scanning.
+    #[wasm_bindgen(js_name = searchMessages)]
+    pub fn search_messages(&self, query: String) -> Result<JsValue, JsValue> {
+        use crate::message_search::{
+            extract_searchable_message_text, RankedSearchHit, TopSearchHits,
+        };
+
+        const SEARCH_CONVERSATIONS_LIMIT: usize = 200;
+        const SEARCH_MESSAGES_PER_CONVO_LIMIT: usize = 500;
+        const SEARCH_MAX_HITS: usize = 100;
+
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchMessageHitView {
+            message_id: String,
+            conversation_id: String,
+            conversation_name: String,
+            sender_did: String,
+            content: String,
+            created_at_ms: f64,
+        }
+
+        if query.trim().is_empty() {
+            return to_js_val(&Vec::<SearchMessageHitView>::new());
+        }
+
+        let db = self.require_db()?;
+        let backend = db.backend();
+        let lower_query = query.to_lowercase();
+        let rows = backend
+            .list_conversations(None, SEARCH_CONVERSATIONS_LIMIT)
+            .map_err(mls_to_js_err)?;
+
+        let mut top_hits = TopSearchHits::new(SEARCH_MAX_HITS);
+        for row in rows {
+            let msgs = match backend.list_messages(
+                &row.conversation_id,
+                None,
+                SEARCH_MESSAGES_PER_CONVO_LIMIT,
+            ) {
+                Ok(msgs) if !msgs.is_empty() => msgs,
+                _ => continue,
+            };
+
+            let mut convo_name: Option<String> = None;
+            let resolve_convo_name = |cached: &mut Option<String>| -> String {
+                if let Some(name) = cached.as_ref() {
+                    return name.clone();
+                }
+                let meta_title = backend
+                    .get_group_metadata(&row.conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.title)
+                    .filter(|t| !t.trim().is_empty());
+                let resolved = meta_title
+                    .or_else(|| row.title.clone().filter(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| {
+                        let mut members = self
+                            .cached_epoch_roster(&row.group_id, row.epoch)
+                            .map(|r| r.member_dids)
+                            .unwrap_or_default();
+                        if members.is_empty() {
+                            let mut seen = BTreeSet::new();
+                            for m in &msgs {
+                                let sender = m.sender_did.trim();
+                                if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                                    members.push(sender.to_owned());
+                                }
+                            }
+                            if !self.account_did.is_empty() && seen.insert(self.account_did.clone())
+                            {
+                                members.push(self.account_did.clone());
+                            }
+                        }
+                        if members.is_empty() {
+                            row.conversation_id.clone()
+                        } else {
+                            members.join(", ")
+                        }
+                    });
+                *cached = Some(resolved.clone());
+                resolved
+            };
+
+            for msg in &msgs {
+                if !top_hits.would_retain(msg.created_at_ms, msg.seq, &msg.message_id) {
+                    continue;
+                }
+                let Some(content) = extract_searchable_message_text(&msg.plaintext_json) else {
+                    continue;
+                };
+                if content.to_lowercase().contains(&lower_query) {
+                    let conversation_name = resolve_convo_name(&mut convo_name);
+                    top_hits.push(RankedSearchHit {
+                        created_at_ms: msg.created_at_ms,
+                        seq: msg.seq,
+                        message_id: msg.message_id.clone(),
+                        conversation_id: msg.conversation_id.clone(),
+                        conversation_name,
+                        sender_did: msg.sender_did.clone(),
+                        content,
+                    });
+                }
+            }
+        }
+
+        let hits: Vec<SearchMessageHitView> = top_hits
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| SearchMessageHitView {
+                message_id: hit.message_id,
+                conversation_id: hit.conversation_id,
+                conversation_name: hit.conversation_name,
+                sender_did: hit.sender_did,
+                content: hit.content,
+                created_at_ms: hit.created_at_ms as f64,
+            })
+            .collect();
+        to_js_val(&hits)
+    }
+
     #[wasm_bindgen(js_name = listRequests)]
     pub fn list_requests(&self, consent_filter: Option<String>) -> Result<JsValue, JsValue> {
         let rows = self

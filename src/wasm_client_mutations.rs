@@ -2089,6 +2089,57 @@ impl WasmMlsClient {
             .await
     }
 
+    pub(crate) async fn send_edit_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+        replacement_text: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (display_json, frame_json) =
+            canonical_edit_frame(target_message_id, target_seq, replacement_text)?;
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    pub(crate) async fn send_tombstone_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (display_json, frame_json) = canonical_tombstone_frame(target_message_id, target_seq)?;
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    pub(crate) fn delete_local_message_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<(), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let trimmed_mid = message_id.trim();
+        if trimmed_mid.is_empty() {
+            return Err(MLSError::invalid_input("messageId must not be empty"));
+        }
+        let db = self.require_db_mls()?;
+        let marker_key = crate::interaction_wire::local_deleted_message_key(&cid, trimmed_mid);
+        let ts = now_ms();
+        db.write_tx(|tx| {
+            tx.delete_message(&cid, trimmed_mid)?;
+            tx.put_account_meta(&marker_key, "1", ts)?;
+            Ok(())
+        })
+    }
+
     /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`,
     /// `signedClearEphemeral1` profile). Never writes to the message timeline or Labyrinth
     /// history backup queue, and performs all network I/O outside any SQLite transaction.
@@ -4825,6 +4876,34 @@ pub(crate) fn canonical_reaction_frame(
     let payload = MLSMessagePayload::reaction(trimmed_target, trimmed_emoji, reaction_action);
     let display_json = serde_json::to_string(&payload)
         .map_err(|e| MLSError::Internal(format!("serialize reaction payload: {e}")))?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed edit payload.
+pub(crate) fn canonical_edit_frame(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+    replacement_text: &str,
+) -> Result<(String, String), MLSError> {
+    let display_json = crate::interaction_wire::canonical_edit_frame_json(
+        target_message_id,
+        target_seq,
+        replacement_text,
+    )
+    .map_err(MLSError::invalid_input)?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed tombstone payload.
+pub(crate) fn canonical_tombstone_frame(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+) -> Result<(String, String), MLSError> {
+    let display_json =
+        crate::interaction_wire::canonical_tombstone_frame_json(target_message_id, target_seq)
+            .map_err(MLSError::invalid_input)?;
     let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
     Ok((display_json, frame_json))
 }

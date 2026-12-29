@@ -1213,6 +1213,58 @@ impl WasmMlsClient {
         to_js_val(&row)
     }
 
+    #[wasm_bindgen(js_name = sendEdit)]
+    pub async fn send_edit(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        replacement_text: String,
+        target_seq: Option<u64>,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_edit_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                target_seq,
+                &replacement_text,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = sendTombstone)]
+    pub async fn send_tombstone(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        target_seq: Option<u64>,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_tombstone_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                target_seq,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = deleteLocalMessage)]
+    pub fn delete_local_message(
+        &self,
+        conversation_id: String,
+        message_id: String,
+    ) -> Result<(), JsValue> {
+        self.delete_local_message_impl(&conversation_id, &message_id)
+            .map_err(mls_to_js_err)
+    }
+
     #[wasm_bindgen(js_name = sendTyping)]
     pub async fn send_typing(
         &self,

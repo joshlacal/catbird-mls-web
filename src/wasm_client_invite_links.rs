@@ -135,7 +135,7 @@ fn verified_active_link_for_view<'a>(
     (view_pk.as_slice() == verified.invite_public_key).then_some(verified)
 }
 
-fn parse_and_verify_redeem_join_request_view(
+pub(crate) fn parse_and_verify_redeem_join_request_view(
     cid: &str,
     join_request_view: &Value,
     verified_body: &Value,
@@ -1294,11 +1294,12 @@ impl WasmMlsClient {
         Ok(out)
     }
 
-    pub(crate) async fn redeem_channel_invite_secret_impl(
+    pub(crate) async fn redeem_channel_invite_secret_with_space_impl(
         &self,
         invite_link_id: &str,
         invite_secret_b64: &str,
         sequencer_did: &str,
+        channel_space: Option<(&str, &str)>,
     ) -> Result<RedeemInviteLinkResult, MLSError> {
         self.require_personal_session_for_mls_ops()?;
         let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1310,12 +1311,22 @@ impl WasmMlsClient {
             .map_err(|_| MLSError::invalid_input("channel inviteSecret must decode to 32 bytes"))?;
         let bare_seq = chat_wire::bare_sequencer_did(sequencer_did);
         let url = invite_link::encode_invite_link_url(invite_link_id.trim(), &secret, bare_seq)?;
-        self.redeem_invite_link_impl(&url).await
+        self.redeem_invite_link_with_channel_space_impl(&url, channel_space)
+            .await
     }
 
     pub(crate) async fn redeem_invite_link_impl(
         &self,
         raw_url_or_fragment: &str,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.redeem_invite_link_with_channel_space_impl(raw_url_or_fragment, None)
+            .await
+    }
+
+    pub(crate) async fn redeem_invite_link_with_channel_space_impl(
+        &self,
+        raw_url_or_fragment: &str,
+        channel_space: Option<(&str, &str)>,
     ) -> Result<RedeemInviteLinkResult, MLSError> {
         let (session_token, canonical_dev_id, signer, auth_gen) =
             self.require_active_enrolled_session()?;
@@ -1428,12 +1439,31 @@ impl WasmMlsClient {
         let wire_body = serde_json::to_vec(&submitted)
             .map_err(|e| MLSError::Internal(format!("serialize redeemInviteLink body: {e}")))?;
 
-        // D1: ALWAYS submit to caller's home DS.
+        // D1: ALWAYS submit to caller's home DS. When redeeming a workspace channel invite link
+        // during OD-1C transition, attach a fresh single-use delegationToken proactively (and
+        // reactively retry once on `ChannelAuthorizationRequired`).
+        let od1c_binding_owned = channel_space.map(|(g_did, sp_uri)| {
+            (
+                catbird_mls::metadata::WorkspaceBinding {
+                    group_did: g_did.to_owned(),
+                    channel_space_uri: sp_uri.to_owned(),
+                    channel_rkey: "redeem".to_owned(),
+                    channel_mode: "mls".to_owned(),
+                    history_policy: catbird_mls::metadata::ChannelHistoryPolicy::Shared,
+                    post_policy: catbird_mls::metadata::ChannelPostPolicy::AllMembers,
+                    predecessor_conversation_id: None,
+                },
+                self.is_od1c_enforcement_enabled_impl().unwrap_or(false)
+                    || self.is_channel_od1c_enabled_impl(&cid).unwrap_or(false),
+            )
+        });
         let resp_bytes = self
-            .ds_post_json(
+            .ds_post_json_with_od1c(
                 &session_token,
                 "blue.catbird.chat.redeemInviteLink",
                 wire_body,
+                od1c_binding_owned.as_ref().map(|(b, e)| (b, *e)),
+                true,
             )
             .await?;
         let answer: Value = serde_json::from_slice(&resp_bytes)

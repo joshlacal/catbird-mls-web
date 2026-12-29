@@ -2097,17 +2097,46 @@ impl WasmMlsClient {
                 let history_backup_enabled =
                     crate::wasm_archive_policy::current_enabled(backend, cid)?;
                 let has_adds = !add_kps.is_empty();
+                let has_join_add = batch
+                    .recoveries
+                    .iter()
+                    .any(|r| r.recovery_kind == BatchRecoveryKind::JoinAdd);
+                let has_sibling_add_or_replace = batch.recoveries.iter().any(|r| {
+                    matches!(
+                        r.recovery_kind,
+                        BatchRecoveryKind::Add | BatchRecoveryKind::Replace
+                    )
+                });
+                let (ff01_era, ff03_bytes) = if has_adds {
+                    crate::wasm_channel_archive::build_channel_welcome_extensions_backend(
+                        backend,
+                        cid,
+                        prior_gen.max(0) as u64,
+                        prior_epoch.saturating_add(1),
+                        has_join_add,
+                        has_sibling_add_or_replace,
+                        now_ms().max(0) as u64,
+                    )?
+                } else {
+                    (None, None)
+                };
+                let channel_era_json = ff01_era
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| MLSError::Internal(format!("serialize 0xFF01 channelEra: {e}")))?;
                 let attestation = if let Some(ref verified_roster) = post_roster {
                     let roster_hash =
                         channel_scaling::compute_canonical_roster_hash_from_roster_value(
                             verified_roster,
                         )?;
-                    chat_wire::recovery_attestation_extension_compact(
+                    chat_wire::recovery_attestation_extension_compact_with_channel_era(
                         cid,
                         prior_gen,
                         &roster_hash,
                         history_backup_enabled,
                         Some(&active_invite_links),
+                        channel_era_json,
                     )?
                 } else {
                     chat_wire::recovery_attestation_extension_with_invite_links(
@@ -2118,6 +2147,10 @@ impl WasmMlsClient {
                         Some(&active_invite_links),
                     )?
                 };
+                let mut welcome_exts = vec![attestation];
+                if let Some(raw_ff03) = ff03_bytes {
+                    welcome_exts.push(chat_wire::history_keyring_transfer_extension(raw_ff03));
+                }
 
                 let stage_ctx = CommitStageContext {
                     conversation_id: cid,
@@ -2147,7 +2180,7 @@ impl WasmMlsClient {
                             .use_ratchet_tree_extension(false);
                         if has_adds {
                             builder = builder
-                                .create_group_info_with_extensions([attestation])
+                                .create_group_info_with_extensions(welcome_exts)
                                 .map_err(|e| {
                                     MLSError::Cryptography(format!("batch attestation: {e:?}"))
                                 })?;
@@ -2300,7 +2333,31 @@ impl WasmMlsClient {
             .await
         {
             Ok(_) => {
-                let _ = db.write_tx(|tx| tx.delete_account_meta(&ready_key));
+                let ts_after = now_ms();
+                let factors = catbird_mls::client::channel_archive::extract_commit_era_factors(
+                    SignedMutationKind::BatchMembershipFulfillment,
+                    &body,
+                    false,
+                );
+                let _ = db.write_tx(|tx| {
+                    let _ = tx.delete_account_meta(&ready_key);
+                    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                    if let Ok(Some(group)) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                    {
+                        let _ = crate::wasm_channel_archive::apply_channel_commit_era_tx(
+                            tx,
+                            &group,
+                            &provider,
+                            cid,
+                            convo.generation.max(0) as u64,
+                            &factors,
+                            &self.account_did,
+                            ts_after,
+                        );
+                    }
+                    Ok(())
+                });
                 Ok((total_items, None))
             }
             Err(err) if is_stale_coordinates_error(&err) => Ok((0, None)),

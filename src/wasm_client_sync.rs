@@ -260,27 +260,39 @@ fn state_view_sequencer_did(state: &Value) -> Option<&str> {
 /// OpenMLS verifies `tree_hash(ratchet_tree) == GroupContext.tree_hash` fail-closed (`O8`) and
 /// verifies the GroupInfo signature over the recovery state attestation (`0xFF01`) under the
 /// Welcome sender's leaf (`StagedWelcome::welcome_sender`).
-fn stage_welcome_with_tree<P: OpenMlsProvider>(
+fn stage_welcome_with_tree_and_ff03<P: OpenMlsProvider>(
     provider: &P,
     welcome: &[u8],
     oob_ratchet_tree: Option<openmls::treesync::RatchetTreeIn>,
     operation_secs: u64,
-) -> Result<(StagedWelcome, Option<Vec<u8>>), MLSError> {
+) -> Result<(StagedWelcome, Option<Vec<u8>>, Option<Vec<u8>>), MLSError> {
     let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact(welcome)
         .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?
         .extract()
     else {
         return Err(MLSError::Cryptography("not a Welcome".into()));
     };
-    catbird_mls::sim_hooks::build_staged_welcome_with_extension_at(
+    catbird_mls::sim_hooks::build_staged_welcome_with_extensions_at(
         provider,
         &build_join_config(),
         welcome,
         oob_ratchet_tree,
         operation_secs,
         Some(chat_wire::ROSTER_ATTESTATION_EXTENSION_TYPE),
+        Some(chat_wire::HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE),
     )
     .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))
+}
+
+fn stage_welcome_with_tree<P: OpenMlsProvider>(
+    provider: &P,
+    welcome: &[u8],
+    oob_ratchet_tree: Option<openmls::treesync::RatchetTreeIn>,
+    operation_secs: u64,
+) -> Result<(StagedWelcome, Option<Vec<u8>>), MLSError> {
+    let (staged, first, _) =
+        stage_welcome_with_tree_and_ff03(provider, welcome, oob_ratchet_tree, operation_secs)?;
+    Ok((staged, first))
 }
 
 /// Convenience wrapper for inline-tree Welcomes.
@@ -1051,10 +1063,11 @@ pub(crate) struct BoundedHttpOutput {
     pub(crate) body: Vec<u8>,
 }
 
-/// A `mls-ds` answer of any status, for `c33_refused` and `ds_post_json` to inspect.
+/// A `mls-ds` answer of any status, for `c33_refused`, `ds_post_json`, and OD-1C to inspect.
 pub(crate) struct DsResponse {
     pub(crate) status: u16,
     pub(crate) retry_after: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -1555,7 +1568,25 @@ fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBackend>(
         // Witness copy: pre-removal history must not depend on its sender flushing.
         // An own-account message stays the sending device's archive duty.
         if sender_did != lookup.account_did {
-            wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
+            let is_channel = tx
+                .get_account_meta(&crate::security_policy::conversation_kind_key(lookup.cid))?
+                .is_some_and(|k| k == "channel");
+            let should_witness = if is_channel {
+                crate::wasm_channel_archive::record_channel_witness_observation_and_select_tx(
+                    tx,
+                    lookup.cid,
+                    convo.generation.max(0) as u64,
+                    entry.entry_seq.max(0) as u64,
+                    &sender_did,
+                    lookup.account_did,
+                    entry.ts,
+                )?
+            } else {
+                true
+            };
+            if should_witness {
+                wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
+            }
         } else {
             // A sibling's own message is its sending device's archive duty, but its
             // authenticated policy frame still applies to this device.
@@ -1819,6 +1850,7 @@ impl WasmMlsClient {
         Ok(DsResponse {
             status: out.status,
             retry_after,
+            headers: out.headers,
             body: out.body,
         })
     }
@@ -1917,7 +1949,42 @@ impl WasmMlsClient {
         )
         .then(|| serde_json::from_slice::<Value>(&request))
         .transpose()?;
-        let bytes = self.ds_post_json(session_token, nsid, request).await?;
+        let od1c_ctx = if matches!(
+            operation,
+            CanonicalOperation::SendMessage
+                | CanonicalOperation::SubmitTransition
+                | CanonicalOperation::RequestLeafRecovery
+                | CanonicalOperation::PublishTyping
+        ) {
+            let cid_opt = serde_json::from_slice::<Value>(&request)
+                .ok()
+                .and_then(|v| {
+                    let body = v.pointer("/signedRequest/body").unwrap_or(&v);
+                    body.get("prior")
+                        .or_else(|| body.get("boundCoordinate"))
+                        .or_else(|| body.get("next"))
+                        .and_then(|c| c.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .or_else(|| body.get("conversationId").and_then(Value::as_str))
+                        .map(str::to_owned)
+                });
+            match cid_opt {
+                Some(cid) => self.load_channel_od1c_binding_context(&cid)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let force_mint_when_enabled = matches!(operation, CanonicalOperation::RequestLeafRecovery);
+        let bytes = self
+            .ds_post_json_with_od1c(
+                session_token,
+                nsid,
+                request,
+                od1c_ctx.as_ref().map(|(b, e)| (b, *e)),
+                force_mint_when_enabled,
+            )
+            .await?;
         if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
                 "POST {nsid} returned empty response body"
@@ -2158,6 +2225,64 @@ impl WasmMlsClient {
     ) -> Result<(u16, Option<String>, Vec<u8>), MLSError> {
         self.pds_request(session_token, http::Method::GET, path, None)
             .await
+    }
+
+    pub(crate) async fn pds_get_with_headers(
+        &self,
+        session_token: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), MLSError> {
+        let petrel_auth = self.petrel_auth.borrow().clone();
+        if let Some(auth) = petrel_auth {
+            let (nsid, params) =
+                crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
+            let mut hmap = http::HeaderMap::new();
+            for (k, v) in extra_headers {
+                if let (Ok(name), Ok(val)) = (
+                    http::header::HeaderName::from_bytes(k.as_bytes()),
+                    http::header::HeaderValue::from_str(v),
+                ) {
+                    hmap.insert(name, val);
+                }
+            }
+            let resp = auth
+                .pds_exchange(
+                    &self.account_did,
+                    http::Method::GET,
+                    &nsid,
+                    params,
+                    hmap,
+                    None,
+                )
+                .await
+                .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                })
+                .collect();
+            return Ok((status, headers, resp.into_body().to_vec()));
+        }
+        let url = format!("{}{path}", self.pds_base());
+        let mut req = self.http.get(&url).bearer_auth(session_token);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        let out = send_bounded_http(
+            req,
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+        Ok((out.status, out.headers, out.body))
     }
 
     pub(crate) async fn resolve_did_document(
@@ -5725,7 +5850,14 @@ impl WasmMlsClient {
         }
         // Staged over `KvWriteOverlay`: OpenMLS's one-time KeyPackageBundle deletion never
         // reaches `openmls_kv` before the fulfillment verifies.
-        let (fulfiller_key, attestation, leaf_dids, leaf_count_in_tree, recipient_ref_bytes) = {
+        let (
+            fulfiller_key,
+            attestation,
+            ff03_transfer_bytes,
+            leaf_dids,
+            leaf_count_in_tree,
+            recipient_ref_bytes,
+        ) = {
             let overlay = KvWriteOverlay::new(db.backend());
             let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
             if let Some(old_row) = retired {
@@ -5751,7 +5883,7 @@ impl WasmMlsClient {
                 ));
             };
             let recipient_ref_bytes = welcome_recipient.new_member().as_slice().to_vec();
-            let (staged, attestation) = stage_welcome_with_tree(
+            let (staged, attestation, ff03_ext) = stage_welcome_with_tree_and_ff03(
                 &provider,
                 welcome_bytes,
                 oob_ratchet_tree.clone(),
@@ -5782,6 +5914,7 @@ impl WasmMlsClient {
             (
                 fulfiller_key,
                 attestation.filter(|_| from_fulfiller),
+                ff03_ext.filter(|_| from_fulfiller),
                 leaf_dids,
                 leaf_count_in_tree,
                 recipient_ref_bytes,
@@ -6132,7 +6265,7 @@ impl WasmMlsClient {
             }
             tx.upsert_conversation(&ConversationRow {
                 conversation_id: cid.to_string(),
-                group_id,
+                group_id: group_id.clone(),
                 generation,
                 epoch: group_epoch,
                 last_seq: transition_seq,
@@ -6161,6 +6294,44 @@ impl WasmMlsClient {
                     "channel",
                     ts,
                 )?;
+                let ff01_era = attestation.as_deref().and_then(|att| {
+                    chat_wire::attested_channel_era(att, cid, generation)
+                        .ok()
+                        .flatten()
+                });
+                let has_sibling_add_or_replace = body
+                    .pointer("/manifest/leafChanges")
+                    .and_then(Value::as_array)
+                    .is_some_and(|changes| {
+                        changes.iter().any(|ch| {
+                            ch.get("$type").and_then(Value::as_str)
+                                == Some("blue.catbird.chat.defs#removeLeaf")
+                        })
+                    });
+                let has_join_add = !has_sibling_add_or_replace
+                    && (ff03_transfer_bytes.is_some()
+                        || fulfillment_kind == SignedMutationKind::BatchMembershipFulfillment
+                        || body.get("recoveryRequestId").is_some());
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                if let Ok(Some(joined_group)) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+                {
+                    crate::wasm_channel_archive::ingest_channel_welcome_archive_state_tx(
+                        tx,
+                        &joined_group,
+                        &provider,
+                        cid,
+                        generation.max(0) as u64,
+                        transition_seq,
+                        decrypted_binding.as_ref().map(|b| b.history_policy),
+                        has_join_add,
+                        has_sibling_add_or_replace,
+                        ff01_era.as_ref(),
+                        ff03_transfer_bytes.as_deref(),
+                        &self.account_did,
+                        ts,
+                    )?;
+                }
                 if let Some(ref roster) = roster {
                     record_roster_roles_in_timeline(tx, cid, transition_seq, roster, ts)?;
                 }
@@ -8679,7 +8850,10 @@ impl WasmMlsClient {
         );
         let mut invitation_seq = None;
         let (body, request_digest) = match kind {
-            K::PolicyTransition | K::MetadataTransition | K::LeaveRequest => {
+            K::PolicyTransition
+            | K::MetadataTransition
+            | K::SetWorkspaceBinding
+            | K::LeaveRequest => {
                 chat_wire::verify_signed_mutation_body_and_digest(signed, kind, &leaf_key?)?
             }
             K::ConversationClose if leaf_key.is_ok() => {
@@ -8767,6 +8941,7 @@ impl WasmMlsClient {
             )?),
             K::PolicyTransition
             | K::MetadataTransition
+            | K::SetWorkspaceBinding
             | K::ParticipantAcceptance
             | K::ZeroLeafLeave => Some(chat_wire::verify_state_version_step(&body, cid)?),
             _ if binds_only(&body, cid) => None,
@@ -9224,6 +9399,26 @@ impl WasmMlsClient {
             }
             if let Some(prior) = body["prior"]["epoch"].as_u64() {
                 advance_wasm_counter_epoch(tx, cid, c.generation, prior, &group, ts)?;
+            }
+            if !kicked
+                && tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                    .is_some_and(|k| k == "channel")
+            {
+                let factors =
+                    catbird_mls::client::channel_archive::extract_commit_era_factors(
+                        kind, &body, false,
+                    );
+                let _ = crate::wasm_channel_archive::apply_channel_commit_era_tx(
+                    tx,
+                    &group,
+                    &provider,
+                    cid,
+                    c.generation.max(0) as u64,
+                    &factors,
+                    &self.account_did,
+                    ts,
+                );
             }
             c.epoch = group.epoch().as_u64() as i64;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next.to_string(), ts)?;
@@ -11629,7 +11824,10 @@ impl WasmMlsClient {
                 )?,
                 None => false,
             };
-            if kind == SignedMutationKind::PolicyTransition && steps {
+            if (kind == SignedMutationKind::PolicyTransition
+                || kind == SignedMutationKind::SetWorkspaceBinding)
+                && steps
+            {
                 let roster = stored_roster(db.backend(), cid)?;
                 chat_wire::require_active_admin(roster.as_ref(), actor, cid)?;
             }
@@ -11718,6 +11916,48 @@ impl WasmMlsClient {
                         record.cancelled = true;
                         tx.put_account_meta(key, &serde_json::to_string(&record)?, ts)?;
                     }
+                }
+                if kind == SignedMutationKind::SetWorkspaceBinding && steps {
+                    let wb: catbird_mls::metadata::WorkspaceBinding = serde_json::from_value(
+                        verified["workspaceBinding"].clone(),
+                    )
+                    .map_err(|e| {
+                        MLSError::Cryptography(format!(
+                            "setWorkspaceBindingEntry invalid workspaceBinding: {e}"
+                        ))
+                    })?;
+                    let prior_binding = tx
+                        .get_account_meta(
+                            &catbird_mls::workspaces::channel_workspace_binding_meta_key(cid),
+                        )?
+                        .and_then(|raw| {
+                            serde_json::from_str::<catbird_mls::metadata::WorkspaceBinding>(&raw)
+                                .ok()
+                        })
+                        .or_else(|| {
+                            tx.get_group_metadata(cid)
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                .map(chat_wire::group_metadata_v1_from_row)
+                                .and_then(|m| m.workspace_binding)
+                        });
+                    catbird_mls::metadata::validate_workspace_binding_transition(
+                        prior_binding.as_ref(),
+                        Some(&wb),
+                        "admin",
+                    )?;
+                    tx.put_account_meta(
+                        &catbird_mls::workspaces::channel_workspace_binding_meta_key(cid),
+                        &serde_json::to_string(&wb)?,
+                        ts,
+                    )?;
+                    tx.put_account_meta(
+                        &catbird_mls::workspaces::channel_od1c_enabled_meta_key(cid),
+                        "true",
+                        ts,
+                    )?;
+                    record_post_policy_in_timeline(tx, cid, entry_seq, wb.post_policy, ts)?;
                 }
                 if kind == SignedMutationKind::MetadataTransition && steps {
                     let snapshot = &verified["metadataSnapshot"];
@@ -12353,6 +12593,7 @@ mod tests {
                 DsResponse {
                     status,
                     retry_after: None,
+                    headers: Vec::new(),
                     body: body.clone(),
                 },
             )
@@ -12366,6 +12607,7 @@ mod tests {
                 DsResponse {
                     status,
                     retry_after: Some("5".into()),
+                    headers: Vec::new(),
                     body: b"refused".to_vec(),
                 },
             )

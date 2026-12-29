@@ -43,6 +43,8 @@ mod wasm_archive_space;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_auth;
 #[cfg(target_arch = "wasm32")]
+mod wasm_channel_archive;
+#[cfg(target_arch = "wasm32")]
 mod wasm_channel_scaling;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_client;
@@ -56,6 +58,8 @@ mod wasm_client_invite_links;
 mod wasm_client_mutations;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_sync;
+#[cfg(target_arch = "wasm32")]
+mod wasm_od1c;
 #[cfg(target_arch = "wasm32")]
 mod wasm_util;
 #[cfg(target_arch = "wasm32")]
@@ -88,6 +92,10 @@ pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
 #[cfg(target_arch = "wasm32")]
+pub use wasm_channel_archive::{
+    should_clear_shard_records_on_voluntary_leave_js, verify_partridge_v2_golden_vectors_js,
+};
+#[cfg(target_arch = "wasm32")]
 pub use wasm_channel_scaling::{
     compute_canonical_roster_hash_js, compute_committer_jitter_delay_ms_js,
     default_channel_notification_mode_js, should_run_channel_pcs_self_update_js,
@@ -97,6 +105,12 @@ pub use wasm_channel_scaling::{
 pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client_invite_links::parse_invite_link_url_js;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_od1c::{
+    channel_space_group_did_js, compute_channel_auth_outage_state_js, delegation_token_audience_js,
+    evaluate_delegation_refresh_slot_js, is_legacy_pds_spaces_unsupported_js,
+    strip_static_invite_secret_from_channel_record_json_js,
+};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_workspaces::{
     channels_space_uri_js, require_personal_mls_identity_js, resolve_mls_actor_identity_js,

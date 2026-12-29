@@ -1571,7 +1571,7 @@ impl WasmMlsClient {
         Ok(())
     }
 
-    fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
+    pub(crate) fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
         self.wasm_archive_deps_with_gateway().map(|(deps, _)| deps)
     }
 
@@ -5403,12 +5403,45 @@ impl WasmMlsClient {
         };
         // Page `labyrinth_queue` per conversation (`LIMIT 100` in `seq ASC` order) instead of
         // loading `usize::MAX` rows into WASM memory at once (`acf_a07ca74f`, `acf_bb2c3500`).
-        let queued_convos = match conversation_id {
+        let raw_queued_convos = match conversation_id {
             Some(cid) => vec![cid.to_owned()],
             None => db.backend().list_labyrinth_queue_conversations()?,
         };
-        if queued_convos.is_empty() {
+        if raw_queued_convos.is_empty() {
             return first_error.map_or(Ok(0), Err);
+        }
+        // Wave 3 Partridge v2: route `channel` conversations exclusively through
+        // `flush_channel_archive_v2_impl` (per-era owner shards + Archive Indexer, ZERO MEKs!).
+        let mut channel_flushed_total = 0u32;
+        let mut queued_convos = Vec::with_capacity(raw_queued_convos.len());
+        for cid in raw_queued_convos {
+            let is_channel = db
+                .backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(&cid))?
+                .is_some_and(|k| k == "channel");
+            if is_channel {
+                match self.flush_channel_archive_v2_impl(&cid).await {
+                    Ok(report) => {
+                        channel_flushed_total =
+                            channel_flushed_total.saturating_add(report.items_archived);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            } else {
+                queued_convos.push(cid);
+            }
+        }
+        if queued_convos.is_empty() {
+            if let Some(err) = first_error {
+                if channel_flushed_total == 0 {
+                    return Err(err);
+                }
+            }
+            return Ok(channel_flushed_total);
         }
         let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
         let public: [u8; 32] = keys

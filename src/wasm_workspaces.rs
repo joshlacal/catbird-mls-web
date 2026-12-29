@@ -502,7 +502,7 @@ impl WasmMlsClient {
         Ok(output.did.as_str().to_owned())
     }
 
-    async fn ws_get_group_auth(
+    pub(crate) async fn ws_get_group_auth(
         &self,
         host_origin: &str,
         host_did: &str,
@@ -667,7 +667,7 @@ impl WasmMlsClient {
             .to_owned())
     }
 
-    async fn ws_put_space_record_as_group(
+    pub(crate) async fn ws_put_space_record_as_group(
         &self,
         grant: &GroupAuthGrant,
         space_uri: &str,
@@ -1063,7 +1063,7 @@ impl WasmMlsClient {
         Ok(out)
     }
 
-    async fn ws_read_channels_in_space(
+    pub(crate) async fn ws_read_channels_in_space(
         &self,
         host_origin: &str,
         host_did: &str,
@@ -1159,8 +1159,17 @@ impl WasmMlsClient {
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
         let binding = backend
-            .get_group_metadata(conversation_id)?
-            .and_then(|row| chat_wire::group_metadata_v1_from_row(&row).workspace_binding);
+            .get_account_meta(
+                &catbird_mls::workspaces::channel_workspace_binding_meta_key(conversation_id),
+            )?
+            .and_then(|raw| serde_json::from_str::<WorkspaceBinding>(&raw).ok())
+            .or_else(|| {
+                backend
+                    .get_group_metadata(conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| chat_wire::group_metadata_v1_from_row(&row).workspace_binding)
+            });
         let role_at_origin = backend
             .get_account_meta(&format!("metadata_snapshot_json:{conversation_id}"))?
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1323,7 +1332,7 @@ impl WasmMlsClient {
         Ok(uri_matches || type_matches)
     }
 
-    fn record_expected_channel_binding(
+    pub(crate) fn record_expected_channel_binding(
         &self,
         conversation_id: &str,
         group_did: &str,
@@ -1442,14 +1451,20 @@ impl WasmMlsClient {
             )
             .await?;
 
-        let join_access =
+        let od1c_enabled = self.is_od1c_enforcement_enabled_impl().unwrap_or(false);
+        let join_access = if od1c_enabled && input.invite_link_id.is_none() {
+            Some(catbird_mls::workspaces::build_channel_join_access_for_od1c(
+                false,
+            ))
+        } else {
             input
                 .invite_link_id
                 .map(|invite_link_id| ChannelJoinAccessRecord::InviteLinkAccess {
                     invite_link_id,
                     invite_secret: input.invite_secret,
                     mode: input.invite_mode,
-                });
+                })
+        };
         let general_channel = ChannelRecord {
             record_type: CHANNEL_COLLECTION.to_owned(),
             channel_mode: "mls".to_owned(),
@@ -1853,6 +1868,33 @@ impl WasmMlsClient {
                 ))
             })?;
 
+        let od1c_channel = self.is_od1c_enforcement_enabled_impl().unwrap_or(false)
+            || self
+                .is_channel_od1c_enabled_impl(conversation_id)
+                .unwrap_or(false);
+        if od1c_channel {
+            let mut updated = existing;
+            let changed = catbird_mls::workspaces::strip_static_invite_secret_from_channel_record(
+                &mut updated,
+                true,
+            );
+            if changed {
+                let grant = self
+                    .ws_get_group_auth(host_origin, host_did, group_did, channel_space_uri)
+                    .await?;
+                let _ = self
+                    .ws_put_space_record_as_group(
+                        &grant,
+                        channel_space_uri,
+                        CHANNEL_COLLECTION,
+                        channel_rkey,
+                        &json!(updated),
+                    )
+                    .await?;
+            }
+            return Ok((String::new(), changed));
+        }
+
         let (replace_id, mode_dto, mode_str) = match existing.join_access.as_ref() {
             Some(ChannelJoinAccessRecord::InviteLinkAccess {
                 invite_link_id,
@@ -2228,30 +2270,65 @@ impl WasmMlsClient {
             post_policy: ChannelPostPolicy::AllMembers,
             predecessor_conversation_id: None,
         };
-        let _ = self
-            .create_channel_conversation_impl(
-                general_convo_id.clone(),
-                input.default_sequencer_did.clone(),
-                Vec::new(),
-                Some("general".to_owned()),
-                Some("General workspace chat".to_owned()),
-                binding,
-            )
-            .await
+        let od1c_enabled = self
+            .is_od1c_enforcement_enabled_impl()
             .map_err(mls_to_js_err)?;
-        let (link_info, raw_secret_b64) = self
-            .create_channel_invite_link_raw_impl(
-                &general_convo_id,
-                InviteLinkModeDto::Open,
-                None,
-                Some("general".to_owned()),
-                Some("General workspace chat".to_owned()),
-            )
-            .await
-            .map_err(mls_to_js_err)?;
+        let init_out = if od1c_enabled {
+            // Wave 4 OD-1C: Create `workspace/self` + `channels/default` (`publicRead: false`)
+            // BEFORE `createConversation` so `mls-ds`'s pre-tx probe sees the live private Space,
+            // and NEVER populate static `inviteSecret`.
+            let spaces_out = self
+                .ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
+                    host_origin: input.host_origin.clone(),
+                    host_did: input.host_did.clone(),
+                    group_did: created_did.clone(),
+                    default_sequencer_did: input.default_sequencer_did.clone(),
+                    archive_indexer_did: input.archive_indexer_did,
+                    default_history_visibility: history_policy,
+                    default_channel_rkey: general_rkey,
+                    default_channel_conversation_id: general_convo_id.clone(),
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                })
+                .await
+                .map_err(mls_to_js_err)?;
+            let _ = self
+                .create_channel_conversation_impl(
+                    general_convo_id,
+                    input.default_sequencer_did,
+                    Vec::new(),
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                    binding,
+                )
+                .await
+                .map_err(mls_to_js_err)?;
+            spaces_out
+        } else {
+            let _ = self
+                .create_channel_conversation_impl(
+                    general_convo_id.clone(),
+                    input.default_sequencer_did.clone(),
+                    Vec::new(),
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                    binding,
+                )
+                .await
+                .map_err(mls_to_js_err)?;
+            let (link_info, raw_secret_b64) = self
+                .create_channel_invite_link_raw_impl(
+                    &general_convo_id,
+                    InviteLinkModeDto::Open,
+                    None,
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                )
+                .await
+                .map_err(mls_to_js_err)?;
 
-        let init_out = self
-            .ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
+            self.ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
                 host_origin: input.host_origin.clone(),
                 host_did: input.host_did.clone(),
                 group_did: created_did.clone(),
@@ -2265,7 +2342,8 @@ impl WasmMlsClient {
                 invite_mode: Some("open".to_owned()),
             })
             .await
-            .map_err(mls_to_js_err)?;
+            .map_err(mls_to_js_err)?
+        };
 
         let summary = WorkspaceSummary {
             group_did: created_did,
@@ -2328,30 +2406,62 @@ impl WasmMlsClient {
             post_policy: ChannelPostPolicy::AllMembers,
             predecessor_conversation_id: None,
         };
-        let _ = self
-            .create_channel_conversation_impl(
-                general_convo_id.clone(),
-                input.default_sequencer_did.clone(),
-                Vec::new(),
-                Some("general".to_owned()),
-                Some("General workspace chat".to_owned()),
-                binding,
-            )
-            .await
+        let od1c_enabled = self
+            .is_od1c_enforcement_enabled_impl()
             .map_err(mls_to_js_err)?;
-        let (link_info, raw_secret_b64) = self
-            .create_channel_invite_link_raw_impl(
-                &general_convo_id,
-                InviteLinkModeDto::Open,
-                None,
-                Some("general".to_owned()),
-                Some("General workspace chat".to_owned()),
-            )
-            .await
-            .map_err(mls_to_js_err)?;
+        let init_out = if od1c_enabled {
+            let spaces_out = self
+                .ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
+                    host_origin: input.host_origin.clone(),
+                    host_did: input.host_did.clone(),
+                    group_did: input.group_did.clone(),
+                    default_sequencer_did: input.default_sequencer_did.clone(),
+                    archive_indexer_did: input.archive_indexer_did,
+                    default_history_visibility: history_policy,
+                    default_channel_rkey: general_rkey,
+                    default_channel_conversation_id: general_convo_id.clone(),
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                })
+                .await
+                .map_err(mls_to_js_err)?;
+            let _ = self
+                .create_channel_conversation_impl(
+                    general_convo_id,
+                    input.default_sequencer_did,
+                    Vec::new(),
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                    binding,
+                )
+                .await
+                .map_err(mls_to_js_err)?;
+            spaces_out
+        } else {
+            let _ = self
+                .create_channel_conversation_impl(
+                    general_convo_id.clone(),
+                    input.default_sequencer_did.clone(),
+                    Vec::new(),
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                    binding,
+                )
+                .await
+                .map_err(mls_to_js_err)?;
+            let (link_info, raw_secret_b64) = self
+                .create_channel_invite_link_raw_impl(
+                    &general_convo_id,
+                    InviteLinkModeDto::Open,
+                    None,
+                    Some("general".to_owned()),
+                    Some("General workspace chat".to_owned()),
+                )
+                .await
+                .map_err(mls_to_js_err)?;
 
-        let init_out = self
-            .ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
+            self.ws_initialize_workspace_spaces(InitializeWorkspaceSpacesInput {
                 host_origin: input.host_origin.clone(),
                 host_did: input.host_did.clone(),
                 group_did: input.group_did.clone(),
@@ -2365,7 +2475,8 @@ impl WasmMlsClient {
                 invite_mode: Some("open".to_owned()),
             })
             .await
-            .map_err(mls_to_js_err)?;
+            .map_err(mls_to_js_err)?
+        };
 
         let summary = WorkspaceSummary {
             group_did: input.group_did,
@@ -2497,22 +2608,58 @@ impl WasmMlsClient {
             .await
             .map_err(mls_to_js_err)?;
 
-        let approval_required = input.approval_required.unwrap_or(is_private_tier);
-        let link_mode = if approval_required {
-            InviteLinkModeDto::ApprovalRequired
-        } else {
-            InviteLinkModeDto::Open
-        };
-        let (link_info, raw_secret_b64) = self
-            .create_channel_invite_link_raw_impl(
-                &conversation_id,
-                link_mode,
-                None,
-                Some(input.name.clone()),
-                input.topic.clone(),
-            )
+        let vis_dto = catbird_mls::client::ChannelHistoryVisibilityDto::from_history_policy(
+            input.history_policy,
+            input.rolling_days,
+        );
+        let _ = self.set_channel_history_visibility_impl(&conversation_id, vis_dto);
+        if let Ok(Some(ws_cfg)) = self
+            .ws_read_workspace_config(&input.host_origin, &input.host_did, &input.group_did)
             .await
+        {
+            if ws_cfg.archive_indexer_did.is_some() {
+                let _ = self.set_channel_archive_indexer_config_impl(
+                    &conversation_id,
+                    ws_cfg.archive_indexer_did,
+                    None,
+                );
+            }
+        }
+
+        let approval_required = input.approval_required.unwrap_or(is_private_tier);
+        let od1c_enabled = self
+            .is_od1c_enforcement_enabled_impl()
             .map_err(mls_to_js_err)?;
+        let join_access = if od1c_enabled {
+            Some(catbird_mls::workspaces::build_channel_join_access_for_od1c(
+                approval_required,
+            ))
+        } else {
+            let link_mode = if approval_required {
+                InviteLinkModeDto::ApprovalRequired
+            } else {
+                InviteLinkModeDto::Open
+            };
+            let (link_info, raw_secret_b64) = self
+                .create_channel_invite_link_raw_impl(
+                    &conversation_id,
+                    link_mode,
+                    None,
+                    Some(input.name.clone()),
+                    input.topic.clone(),
+                )
+                .await
+                .map_err(mls_to_js_err)?;
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id: link_info.invite_link_id,
+                invite_secret: Some(raw_secret_b64),
+                mode: Some(if approval_required {
+                    "approvalRequired".to_owned()
+                } else {
+                    "open".to_owned()
+                }),
+            })
+        };
 
         let created_at = now_rfc3339_millis();
         let rec = ChannelRecord {
@@ -2529,15 +2676,7 @@ impl WasmMlsClient {
                 input.rolling_days,
             ),
             post_policy: input.post_policy,
-            join_access: Some(ChannelJoinAccessRecord::InviteLinkAccess {
-                invite_link_id: link_info.invite_link_id,
-                invite_secret: Some(raw_secret_b64),
-                mode: Some(if approval_required {
-                    "approvalRequired".to_owned()
-                } else {
-                    "open".to_owned()
-                }),
-            }),
+            join_access,
             archived: Some(false),
             created_at,
         };
@@ -2574,6 +2713,45 @@ impl WasmMlsClient {
     pub async fn join_channel(&self, input_js: JsValue) -> Result<JsValue, JsValue> {
         let input: JoinChannelInput = serde_wasm_bindgen::from_value(input_js)
             .map_err(|e| JsValue::from_str(&format!("invalid JoinChannelInput: {e}")))?;
+        if input.invite_link_id.trim().is_empty() && input.invite_secret.trim().is_empty() {
+            let approval_required = self
+                .ws_read_channels_in_space(
+                    &input.host_origin,
+                    &input.host_did,
+                    &input.group_did,
+                    &input.channel_space_uri,
+                )
+                .await
+                .ok()
+                .and_then(|recs| {
+                    recs.into_iter()
+                        .find(|(rk, _)| rk == &input.channel_rkey)
+                        .and_then(|(_, rec)| match rec.join_access {
+                            Some(ChannelJoinAccessRecord::DelegationAccess {
+                                approval_required,
+                            }) => approval_required,
+                            Some(ChannelJoinAccessRecord::InviteLinkAccess { mode, .. }) => {
+                                Some(mode.as_deref() == Some("approvalRequired"))
+                            }
+                            None => None,
+                        })
+                })
+                .unwrap_or(false);
+            let res = self
+                .join_channel_with_delegation_impl(catbird_mls::workspaces::JoinChannelOd1cInput {
+                    group_did: input.group_did,
+                    host_origin: input.host_origin,
+                    host_did: input.host_did,
+                    channel_space_uri: input.channel_space_uri,
+                    channel_rkey: input.channel_rkey,
+                    conversation_id: input.conversation_id,
+                    sequencer_did: input.sequencer_did,
+                    approval_required,
+                })
+                .await
+                .map_err(mls_to_js_err)?;
+            return to_js_val(&res);
+        }
         self.require_personal_session_for_mls_ops()
             .map_err(mls_to_js_err)?;
         self.record_expected_channel_binding(
@@ -2585,10 +2763,11 @@ impl WasmMlsClient {
         )
         .map_err(mls_to_js_err)?;
         let res: RedeemInviteLinkResult = self
-            .redeem_channel_invite_secret_impl(
+            .redeem_channel_invite_secret_with_space_impl(
                 &input.invite_link_id,
                 &input.invite_secret,
                 &input.sequencer_did,
+                Some((&input.group_did, &input.channel_space_uri)),
             )
             .await
             .map_err(mls_to_js_err)?;
@@ -2623,6 +2802,14 @@ impl WasmMlsClient {
         if let Some(order) = input.order {
             updated.order = order;
         }
+        let strip_od1c = self.is_od1c_enforcement_enabled_impl().unwrap_or(false)
+            || self
+                .is_channel_od1c_enabled_impl(&updated.conversation_id)
+                .unwrap_or(false);
+        let _ = catbird_mls::workspaces::strip_static_invite_secret_from_channel_record(
+            &mut updated,
+            strip_od1c,
+        );
         let grant = self
             .ws_get_group_auth(
                 &input.host_origin,

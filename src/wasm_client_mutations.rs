@@ -1742,7 +1742,7 @@ impl WasmMlsClient {
             "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
             "lifecycle": "active",
         });
-        let create_body = json!({
+        let mut create_body = json!({
             "$type": "blue.catbird.chat.defs#creationBody",
             "signatureDomain": "CATBIRD-CHAT-CREATE\0",
             "conversationId": canonical_convo_id,
@@ -1772,6 +1772,14 @@ impl WasmMlsClient {
             "metadataSnapshot": meta_snap_json,
             "signedAt": chat_wire::now_rfc3339_millis(),
         });
+        if conversation_kind == "channel" {
+            if let Some(ref wb) = workspace_binding {
+                if self.is_od1c_enforcement_enabled_impl()? {
+                    create_body["workspaceBinding"] =
+                        catbird_mls::workspaces::workspace_binding_to_wire_json(wb)?;
+                }
+            }
+        }
         let prepared = chat_wire::sign_clean_chat_mutation(
             &self.account_did,
             canonical_dev_id,
@@ -2023,6 +2031,46 @@ impl WasmMlsClient {
                     binding.post_policy,
                     ts,
                 )?;
+                if verified_body.get("workspaceBinding").is_some() {
+                    if let Ok(binding_str) = serde_json::to_string(binding) {
+                        tx.put_account_meta(
+                            &catbird_mls::workspaces::channel_workspace_binding_meta_key(
+                                conversation_id,
+                            ),
+                            &binding_str,
+                            ts,
+                        )?;
+                        tx.put_account_meta(
+                            &catbird_mls::workspaces::channel_od1c_enabled_meta_key(
+                                conversation_id,
+                            ),
+                            "true",
+                            ts,
+                        )?;
+                    }
+                }
+            }
+            if created_kind == "channel" {
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                if let Ok(Some(group)) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&pending.group_id))
+                {
+                    let history_policy = pending
+                        .workspace_binding
+                        .as_ref()
+                        .map(|b| b.history_policy)
+                        .unwrap_or(catbird_mls::metadata::ChannelHistoryPolicy::Shared);
+                    let _ = crate::wasm_channel_archive::init_channel_genesis_era_tx(
+                        tx,
+                        &group,
+                        &provider,
+                        conversation_id,
+                        generation.max(0) as u64,
+                        history_policy,
+                        &self.account_did,
+                        ts,
+                    );
+                }
             }
             store_roster(tx, conversation_id, &roster, ts)?;
             remove_group_creation_operation(tx, &journal_id)?;

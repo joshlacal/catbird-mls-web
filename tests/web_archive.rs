@@ -8,10 +8,24 @@
 #![cfg(target_arch = "wasm32")]
 mod common;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
 use atproto_spaces::{
-    kem::{encode_p256_did_key, P256SecretKey},
+    http_signature::verify_credential_request,
+    kem::{decapsulate_p256, decode_p256_did_key, encode_p256_did_key, P256SecretKey},
     lthash::compute_dagcbor_cid,
-    tokens::SpaceSigningKey,
+    mac::{
+        parse_accept_signature, sign_record_mac, MacProfile, ACCEPT_SIGNATURE_HEADER,
+        SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
+    },
+    tokens::{
+        mint_space_token, verify_space_token, SpaceKeyResolver, SpaceSigningKey, SpaceTokenClaims,
+        SpaceTokenKind, SpaceVerifyingKey,
+    },
+    SpaceUri,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_mls::client::{chat_wire, QueuedLabyrinthArchivePayload};
@@ -39,8 +53,8 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 #[wasm_bindgen(inline_js = r#"
 let fx;
-export function installArchiveFixture() {
-  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
+export function installArchiveFixture(spaceHandler) {
+  fx = {records: {}, cids: {}, docs: {}, proofs: {}, ownPds: {}, relay: {}, heads: {}, writes: [], calls: {}, failHead: false, alreadyExistsOnBatch: false, alreadyExistsOnSingleIndex: -1, singleBatchAttempt: 0};
   const { jsonReply, carReply } = globalThis.__catbirdTestFetch;
   globalThis.fetch = async (request) => {
     const reply = (body, status = 200) => jsonReply(request.url, body, status);
@@ -101,8 +115,23 @@ export function installArchiveFixture() {
         return ds ? mailboxKeys(fx.relay, q('did'), q('rkey')) : denied();
       case 'blue.catbird.partridge.getEpochHead': {
         if (!ds) return denied();
+        if (fx.failHead) return reply({error: 'InternalServerError', message: 'transient outage'}, 503);
         const epoch = fx.heads[q('did')];
         return epoch ? reply({epoch}) : reply({error: 'EpochNotFound', message: q('did')}, 404);
+      }
+      case 'com.atproto.space.getDelegationToken':
+      case 'com.atproto.space.authorizeSpaceSync':
+      case 'com.atproto.space.listRecords':
+      case 'com.atproto.space.getRecord': {
+        const queryObj = Object.fromEntries(url.searchParams.entries());
+        const headerObj = {};
+        for (const [k, v] of request.headers.entries()) headerObj[k.toLowerCase()] = v;
+        const res = JSON.parse(spaceHandler(nsid, JSON.stringify(queryObj), JSON.stringify(headerObj), text));
+        const respHeaders = new Headers({ 'content-type': 'application/json' });
+        for (const [k, v] of res.headers || []) respHeaders.append(k, v);
+        const r = new Response(JSON.stringify(res.body), { status: res.status, headers: respHeaders });
+        Object.defineProperty(r, 'url', { value: request.url });
+        return r;
       }
       case 'com.atproto.space.applyWrites': {
         if (!ownPds) return denied();
@@ -160,14 +189,16 @@ export function failBatchApplyWritesAlreadyExists(singleIndex) {
   fx.singleBatchAttempt = 0;
 }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
+export function setFailHead(fail) { fx.failHead = Boolean(fail); }
 "#)]
 extern "C" {
-    fn installArchiveFixture();
+    fn installArchiveFixture(space_handler: &js_sys::Function);
     fn lastKey() -> String;
     fn publishDidDoc(did: &str, doc: &str);
     fn faultDidDoc(did: &str, fault: &str);
     fn publishRepoProof(uri: &str, cid: &str, proof: &str);
     fn deleteRecord(uri: &str);
+    fn setFailHead(fail: bool);
     fn recordJson(uri: &str) -> String;
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
     fn publishEpochHead(did: &str, epoch: &str);
@@ -230,9 +261,294 @@ fn publish_record_proof(did: &str, collection: &str, rkey: &str, value: &Value) 
     cid
 }
 
+#[derive(Default)]
+struct SpaceFixtureState {
+    seq: u64,
+    records: BTreeMap<(String, String, String, String), (String, Value)>,
+    space_not_found_on: Option<String>,
+}
+
+type SpaceHandlerClosure = Closure<dyn FnMut(String, String, String, String) -> String>;
+
+thread_local! {
+    static SPACE_STATE: RefCell<SpaceFixtureState> = RefCell::new(SpaceFixtureState::default());
+    static SPACE_HANDLER: RefCell<Option<SpaceHandlerClosure>> = const { RefCell::new(None) };
+}
+
+struct SpaceFixtureKeys;
+
+#[async_trait::async_trait(?Send)]
+impl SpaceKeyResolver for SpaceFixtureKeys {
+    async fn resolve_atproto_key(
+        &self,
+        issuer: &str,
+        _: bool,
+    ) -> atproto_spaces::Result<SpaceVerifyingKey> {
+        let did = issuer.split('#').next().unwrap_or(issuer);
+        Ok(SpaceSigningKey::from_p256_secret(&p256_key(did, b"sign"), "#atproto").verifying_key())
+    }
+}
+
+fn complete_sync<F: Future>(future: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(future);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("sync fixture future unexpectedly yielded Pending"),
+    }
+}
+
+fn set_space_not_found_on(nsid: Option<&str>) {
+    SPACE_STATE.with(|s| {
+        s.borrow_mut().space_not_found_on = nsid.map(str::to_owned);
+    });
+}
+
+fn publish_space_record(space: &str, repo: &str, collection: &str, rkey: &str, value: Value) {
+    let typed: petrel_core::Value = serde_json::from_value(value.clone()).unwrap();
+    let dagcbor = petrel_core::to_dag_cbor(&typed).unwrap();
+    let cid = compute_dagcbor_cid(&dagcbor).to_string();
+    let space_raw = SpaceUri::parse_hedged(space).unwrap().raw;
+    SPACE_STATE.with(|s| {
+        s.borrow_mut().records.insert(
+            (
+                space_raw,
+                repo.to_owned(),
+                collection.to_owned(),
+                rkey.to_owned(),
+            ),
+            (cid, value),
+        );
+    });
+}
+
+fn space_reply(status: u16, headers: Vec<(String, String)>, body: Value) -> String {
+    serde_json::to_string(&json!({
+        "status": status,
+        "headers": headers,
+        "body": body,
+    }))
+    .unwrap()
+}
+
+fn verify_space_read_headers(
+    headers: &BTreeMap<String, String>,
+    space: &SpaceUri,
+    writer: &str,
+    now_secs: u64,
+) {
+    let auth = headers
+        .get("authorization")
+        .expect("space read authorization header");
+    let jwt = auth
+        .strip_prefix("Atproto-Space-Credential ")
+        .expect("Atproto-Space-Credential prefix");
+    let claims = complete_sync(verify_space_token(
+        SpaceTokenKind::Credential,
+        jwt,
+        &SpaceFixtureKeys,
+        now_secs,
+    ))
+    .expect("verify Space credential");
+    assert_eq!(claims.iss, space.authority);
+    assert_eq!(SpaceUri::parse_hedged(&claims.sub).unwrap().raw, space.raw);
+    let mut header_map = http::HeaderMap::new();
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            http::header::HeaderName::from_bytes(k.as_bytes()),
+            http::header::HeaderValue::from_str(v),
+        ) {
+            header_map.insert(name, val);
+        }
+    }
+    let proof =
+        verify_credential_request(&header_map, claims.cnf_kid.as_deref().unwrap(), now_secs)
+            .expect("verify Space RFC 9421 PoP");
+    assert_eq!(proof.credential_jwt, jwt);
+    assert_eq!(proof.audience_did, writer);
+}
+
+fn handle_space_request(
+    nsid: &str,
+    query_json: &str,
+    headers_json: &str,
+    body_text: &str,
+) -> String {
+    let not_found = SPACE_STATE.with(|s| s.borrow().space_not_found_on.as_deref() == Some(nsid));
+    if not_found {
+        return space_reply(
+            404,
+            vec![],
+            json!({ "error": "SpaceNotFound", "message": "space does not exist" }),
+        );
+    }
+    let query: BTreeMap<String, String> = serde_json::from_str(query_json).unwrap();
+    let headers: BTreeMap<String, String> = serde_json::from_str(headers_json).unwrap();
+    let now_secs = (js_sys::Date::now() / 1000.0) as u64;
+    let next_seq = || {
+        SPACE_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.seq += 1;
+            st.seq
+        })
+    };
+
+    match nsid {
+        "com.atproto.space.getDelegationToken" => {
+            if headers.get("authorization").map(String::as_str) != Some("Bearer session") {
+                return space_reply(401, vec![], json!({ "error": "AuthRequired" }));
+            }
+            let space = SpaceUri::parse_hedged(query.get("space").unwrap()).unwrap();
+            let seq = next_seq();
+            let claims = SpaceTokenClaims {
+                iss: space.authority.clone(),
+                sub: space.raw,
+                aud: Some(format!("{}#atproto_pds", space.authority)),
+                iat: now_secs,
+                exp: now_secs + 60,
+                jti: format!("del-{seq}"),
+                cnf_kid: None,
+            };
+            let token = mint_space_token(
+                SpaceTokenKind::Delegation,
+                &SpaceSigningKey::from_p256_secret(
+                    &p256_key(&space.authority, b"sign"),
+                    "#atproto",
+                ),
+                &claims,
+            )
+            .unwrap();
+            space_reply(200, vec![], json!({ "token": token }))
+        }
+        "com.atproto.space.authorizeSpaceSync" => {
+            if headers.get("authorization").map(String::as_str) != Some("Bearer session") {
+                return space_reply(401, vec![], json!({ "error": "AuthRequired" }));
+            }
+            let body: Value = serde_json::from_str(body_text).unwrap();
+            let space = SpaceUri::parse_hedged(body["space"].as_str().unwrap()).unwrap();
+            let kid = body["credentialKey"].as_str().unwrap();
+            decode_p256_did_key(kid).unwrap();
+            let _ = complete_sync(verify_space_token(
+                SpaceTokenKind::Delegation,
+                body["delegationToken"].as_str().unwrap(),
+                &SpaceFixtureKeys,
+                now_secs,
+            ))
+            .unwrap();
+            let seq = next_seq();
+            let claims = SpaceTokenClaims {
+                iss: space.authority.clone(),
+                sub: space.raw,
+                aud: None,
+                iat: now_secs,
+                exp: now_secs + 600,
+                jti: format!("cred-{seq}"),
+                cnf_kid: Some(kid.to_owned()),
+            };
+            let credential = mint_space_token(
+                SpaceTokenKind::Credential,
+                &SpaceSigningKey::from_p256_secret(
+                    &p256_key(&space.authority, b"sign"),
+                    "#atproto",
+                ),
+                &claims,
+            )
+            .unwrap();
+            let expires = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            space_reply(
+                200,
+                vec![],
+                json!({ "credential": credential, "expiresAt": expires }),
+            )
+        }
+        "com.atproto.space.listRecords" => {
+            let space = SpaceUri::parse_hedged(query.get("space").unwrap()).unwrap();
+            let repo = query.get("repo").unwrap();
+            verify_space_read_headers(&headers, &space, repo, now_secs);
+            let collection = query.get("collection");
+            let exclude = query.get("excludeValues").map(String::as_str) == Some("true");
+            let records: Vec<Value> = SPACE_STATE.with(|s| {
+                s.borrow()
+                    .records
+                    .iter()
+                    .filter(|((sp, rp, col, _), _)| {
+                        sp == &space.raw && rp == repo && collection.is_none_or(|c| c == col)
+                    })
+                    .map(|((_, _, col, rkey), (cid, value))| {
+                        let mut item = json!({
+                            "collection": col,
+                            "rkey": rkey,
+                            "cid": cid,
+                        });
+                        if !exclude {
+                            item["value"] = value.clone();
+                        }
+                        item
+                    })
+                    .collect()
+            });
+            space_reply(200, vec![], json!({ "records": records }))
+        }
+        "com.atproto.space.getRecord" => {
+            let space = SpaceUri::parse_hedged(query.get("space").unwrap()).unwrap();
+            let repo = query.get("repo").unwrap();
+            let collection = query.get("collection").unwrap();
+            let rkey = query.get("rkey").unwrap();
+            verify_space_read_headers(&headers, &space, repo, now_secs);
+            let record = SPACE_STATE.with(|s| {
+                s.borrow()
+                    .records
+                    .get(&(
+                        space.raw.clone(),
+                        repo.clone(),
+                        collection.clone(),
+                        rkey.clone(),
+                    ))
+                    .cloned()
+            });
+            let Some((cid, value)) = record else {
+                return space_reply(404, vec![], json!({ "error": "RecordNotFound" }));
+            };
+            let uri = space.record_uri(repo, collection, rkey).unwrap();
+            let accept_sig = headers
+                .get(&ACCEPT_SIGNATURE_HEADER.to_ascii_lowercase())
+                .expect("Accept-Signature header");
+            let (label, share) = parse_accept_signature(accept_sig, MacProfile::Record).unwrap();
+            let secret = decapsulate_p256(&p256_key(repo, b"kem"), &share).unwrap();
+            let (mac, _) = sign_record_mac(&secret, &share, &label, &uri, &cid).unwrap();
+            let resp_headers = vec![
+                (mac.covered_header_name.to_owned(), mac.covered_header),
+                (SIGNATURE_INPUT_HEADER.to_owned(), mac.signature_input),
+                (SIGNATURE_HEADER.to_owned(), mac.signature),
+                ("vary".to_owned(), ACCEPT_SIGNATURE_HEADER.to_owned()),
+            ];
+            space_reply(
+                200,
+                resp_headers,
+                json!({ "uri": uri, "cid": cid, "value": value }),
+            )
+        }
+        _ => space_reply(404, vec![], json!({ "error": "NotFound", "message": nsid })),
+    }
+}
+
 fn install() -> RestoreFetch {
-    let guard = RestoreFetch::capture();
-    installArchiveFixture();
+    SPACE_STATE.with(|s| *s.borrow_mut() = SpaceFixtureState::default());
+    let guard = RestoreFetch::capture_with_cleanup(|| {
+        SPACE_HANDLER.with(|h| *h.borrow_mut() = None);
+        SPACE_STATE.with(|s| *s.borrow_mut() = SpaceFixtureState::default());
+    });
+    let closure: SpaceHandlerClosure = Closure::wrap(Box::new(
+        |nsid: String, query: String, headers: String, body: String| -> String {
+            handle_space_request(&nsid, &query, &headers, &body)
+        },
+    )
+        as Box<dyn FnMut(String, String, String, String) -> String>);
+    let func = closure.as_ref().unchecked_ref::<js_sys::Function>().clone();
+    SPACE_HANDLER.with(|h| *h.borrow_mut() = Some(closure));
+    installArchiveFixture(&func);
     guard
 }
 
@@ -1716,4 +2032,81 @@ async fn flush_record_already_exists_parses_rkey_and_runs_readback_verification(
     );
     // Item 0 was flushed and dequeued; item 1 remains queued until read-back verification succeeds.
     assert_eq!(queued_rows(&alice), 1);
+}
+
+#[wasm_bindgen_test]
+async fn labyrinth_recovery_presence_detects_remote_archive_and_methods() {
+    let _fetch = install();
+    let (alice, bob) = (did("presencetestalice"), did("presencetestbob"));
+    let (alice_signer, _) = enroll(&alice, &bob).await;
+    publish_did_document(&alice);
+
+    let client = open(&alice, ALICE_DEVICE).await;
+
+    // 1. Absent personal mailbox Space (404 SpaceNotFound from getDelegationToken,
+    // authorizeSpaceSync, or listRecords) must resolve cleanly to archive_exists: false.
+    for absent_stage in [
+        Some("com.atproto.space.getDelegationToken"),
+        Some("com.atproto.space.authorizeSpaceSync"),
+        Some("com.atproto.space.listRecords"),
+        None,
+    ] {
+        set_space_not_found_on(absent_stage);
+        let absent_js = client
+            .labyrinth_recovery_presence()
+            .await
+            .expect("absent presence query should succeed");
+        let absent: catbird_mls_web::protocol::WasmLabyrinthRecoveryPresence =
+            serde_wasm_bindgen::from_value(absent_js).expect("decode absent presence");
+        assert!(!absent.local_state, "stage={absent_stage:?}");
+        assert!(!absent.mailbox_epoch, "stage={absent_stage:?}");
+        assert!(!absent.archive_exists, "stage={absent_stage:?}");
+        assert!(!absent.requires_recovery, "stage={absent_stage:?}");
+        assert!(!absent.has_recovery_code, "stage={absent_stage:?}");
+        assert!(!absent.has_passkey_prf, "stage={absent_stage:?}");
+        assert!(absent.recovery_methods.is_empty(), "stage={absent_stage:?}");
+    }
+
+    // 2. Publish remote directory head + virtual-device recovery methods.
+    let _ = publish_epoch(&alice, &alice_signer, 1, true, true);
+    let mailbox_space = catbird_mls::client::personal_mailbox_space_uri(&alice);
+    publish_space_record(
+        &mailbox_space,
+        &alice,
+        "blue.catbird.partridge.virtualDevice",
+        "vd1",
+        json!({ "mechanism": "code" }),
+    );
+    publish_space_record(
+        &mailbox_space,
+        &alice,
+        "blue.catbird.partridge.virtualDevice",
+        "vd2",
+        json!({ "mechanism": "passkey" }),
+    );
+
+    let present_js = client
+        .labyrinth_recovery_presence()
+        .await
+        .expect("present presence query should succeed");
+    let present: catbird_mls_web::protocol::WasmLabyrinthRecoveryPresence =
+        serde_wasm_bindgen::from_value(present_js).expect("decode present presence");
+    assert!(!present.local_state);
+    assert!(present.pds_head);
+    assert!(present.ds_head);
+    assert!(present.archive_exists);
+    assert!(present.requires_recovery);
+    assert!(present.has_recovery_code);
+    assert!(present.has_passkey_prf);
+    assert_eq!(present.recovery_methods, vec!["code", "passkey"]);
+
+    // 3. Transient network error propagates so host enrollment can fail open cleanly.
+    setFailHead(true);
+    let err = client
+        .labyrinth_recovery_presence()
+        .await
+        .expect_err("transient DS error must propagate");
+    let err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&err);
+    assert!(!err_msg.is_empty());
+    setFailHead(false);
 }

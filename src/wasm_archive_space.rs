@@ -914,6 +914,10 @@ impl WebArchiveGateway {
             self.pds_space_http("GET", &delegation_path, vec![], None)
                 .await?,
         )?;
+        if personal && is_space_not_found(&delegation_response) {
+            self.evict_space_credential(space, personal);
+            return Ok(Err(delegation_response));
+        }
         require_success(&delegation_response, "getDelegationToken")?;
         let delegation: TokenOutput = decode(&delegation_response.body, "delegation token")?;
         if delegation.token.is_empty()
@@ -971,6 +975,10 @@ impl WebArchiveGateway {
             if denied {
                 return Ok(Err(response));
             }
+        }
+        if personal && is_space_not_found(&response) {
+            self.evict_space_credential(space, personal);
+            return Ok(Err(response));
         }
         require_success(&response, "authorizeSpaceSync")?;
         let output: CredentialOutput = decode(&response.body, "Space credential")?;
@@ -2244,13 +2252,22 @@ fn require_success(response: &LabyrinthSpaceResponse, operation: &str) -> Result
     Ok(())
 }
 
+fn is_space_not_found(response: &LabyrinthSpaceResponse) -> bool {
+    matches!(response.status, 400 | 404)
+        && serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|body| body["error"].as_str().map(str::to_owned))
+            .as_deref()
+            == Some("SpaceNotFound")
+}
+
 fn reads_as_space_denial(response: &LabyrinthSpaceResponse) -> bool {
+    if is_space_not_found(response) {
+        return true;
+    }
     let error = serde_json::from_slice::<Value>(&response.body)
         .ok()
         .and_then(|body| body["error"].as_str().map(str::to_owned));
-    if matches!(response.status, 400 | 404) && error.as_deref() == Some("SpaceNotFound") {
-        return true;
-    }
     let refusal = labyrinth::store::space::SpaceError {
         status: response.status,
         error,
@@ -2363,8 +2380,18 @@ pub(crate) fn map_inventory_error(error: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::map_inventory_error;
+    use super::{is_space_not_found, map_inventory_error};
+    use catbird_mls::labyrinth::LabyrinthSpaceResponse;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn space_response(status: u16, body: &str) -> LabyrinthSpaceResponse {
+        LabyrinthSpaceResponse {
+            status,
+            content_type: Some("application/json".into()),
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        }
+    }
 
     #[wasm_bindgen_test]
     fn map_inventory_error_preserves_writer_rollback() {
@@ -2378,5 +2405,29 @@ mod tests {
             map_inventory_error("missing writer proof".to_string()),
             "ArchiveInventoryIncomplete: missing writer proof"
         );
+    }
+
+    #[wasm_bindgen_test]
+    fn is_space_not_found_matches_only_400_and_404_space_not_found() {
+        assert!(is_space_not_found(&space_response(
+            404,
+            r#"{"error":"SpaceNotFound","message":"missing"}"#,
+        )));
+        assert!(is_space_not_found(&space_response(
+            400,
+            r#"{"error":"SpaceNotFound"}"#,
+        )));
+        assert!(!is_space_not_found(&space_response(
+            404,
+            r#"{"error":"NotFound"}"#,
+        )));
+        assert!(!is_space_not_found(&space_response(
+            500,
+            r#"{"error":"SpaceNotFound"}"#,
+        )));
+        assert!(!is_space_not_found(&space_response(
+            200,
+            r#"{"error":"SpaceNotFound"}"#,
+        )));
     }
 }

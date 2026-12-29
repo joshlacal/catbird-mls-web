@@ -2348,12 +2348,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     //     before the DS mutation.
     let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
     set_declared_home(&did, "did:web:other.catbird.test");
-    let pin_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("unproven recovery-share home must fail before DS revocation")
-        .as_string()
-        .unwrap();
+    let pin_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("unproven recovery-share home must fail before DS revocation"),
+    );
     assert!(pin_err.contains("configured service"), "{pin_err}");
     assert_eq!(
         call_count("blue.catbird.chat.revokeDevice"),
@@ -2370,7 +2370,9 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
 
     let calls_before_delete = WORLD.with(|c| c.borrow().calls.clone());
     let error = dev2.delete_account_data().await.unwrap_err();
-    assert!(error.as_string().unwrap().contains("DevicePendingApproval"));
+    assert!(
+        catbird_mls_web::wasm_error::js_error_diagnostic(&error).contains("DevicePendingApproval")
+    );
     assert!(dev2.is_device_pending_approval().unwrap());
     WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before_delete));
     assert_eq!(
@@ -2383,12 +2385,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         0,
         "pending_approval device must skip replenishKeyPackages (#87/#89)"
     );
-    let replenish_err = dev2
-        .replenish_key_packages(4)
-        .await
-        .expect_err("pending_approval replenish must fail closed")
-        .as_string()
-        .unwrap();
+    let replenish_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .replenish_key_packages(4)
+            .await
+            .expect_err("pending_approval replenish must fail closed"),
+    );
     assert!(
         replenish_err.contains("DevicePendingApproval"),
         "{replenish_err}"
@@ -2403,23 +2405,23 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     // 3. Pending device `dev2` must fail closed on both `approveDevice` and `approveDeviceWithKey`
     //    before issuing any network call (`f960d8bb` / SOL `210a4891`).
     let calls_before_pending_approve = WORLD.with(|c| c.borrow().calls.clone());
-    let pending_approve_err = dev2
-        .approve_device(dev1_id.into())
-        .await
-        .expect_err("pending_approval approveDevice must fail closed")
-        .as_string()
-        .unwrap();
+    let pending_approve_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .approve_device(dev1_id.into())
+            .await
+            .expect_err("pending_approval approveDevice must fail closed"),
+    );
     assert!(
         pending_approve_err.contains("DevicePendingApproval"),
         "{pending_approve_err}"
     );
     let forged_key = [0x42u8; 32];
-    let pending_approve_key_err = dev2
-        .approve_device_with_key(dev1_id.into(), &forged_key, 1)
-        .await
-        .expect_err("pending_approval approveDeviceWithKey must fail closed")
-        .as_string()
-        .unwrap();
+    let pending_approve_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .approve_device_with_key(dev1_id.into(), &forged_key, 1)
+            .await
+            .expect_err("pending_approval approveDeviceWithKey must fail closed"),
+    );
     assert!(
         pending_approve_key_err.contains("DevicePendingApproval"),
         "{pending_approve_key_err}"
@@ -2429,26 +2431,26 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     // 3b. Active `dev1` calling `approveDeviceWithKey` with an unverified/mismatched key or
     //     unregistered device ID must fail closed without submitting `approveDevice`.
     let approve_calls_before_forged = call_count("blue.catbird.chat.approveDevice");
-    let mismatched_key_err = dev1
-        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
-        .await
-        .expect_err("approveDeviceWithKey must reject key mismatch against PDS")
-        .as_string()
-        .unwrap();
+    let mismatched_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+            .await
+            .expect_err("approveDeviceWithKey must reject key mismatch against PDS"),
+    );
     assert!(
         mismatched_key_err.contains("mismatch") || mismatched_key_err.contains("PDS"),
         "{mismatched_key_err}"
     );
-    let unknown_dev_err = dev1
-        .approve_device_with_key(
-            "00000000-0000-4000-8000-000000000199".into(),
-            &forged_key,
-            1,
-        )
-        .await
-        .expect_err("approveDeviceWithKey must reject unknown device missing from PDS")
-        .as_string()
-        .unwrap();
+    let unknown_dev_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(
+                "00000000-0000-4000-8000-000000000199".into(),
+                &forged_key,
+                1,
+            )
+            .await
+            .expect_err("approveDeviceWithKey must reject unknown device missing from PDS"),
+    );
     assert!(
         unknown_dev_err.contains("missing verified PDS"),
         "{unknown_dev_err}"
@@ -2468,22 +2470,22 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
             "tampered_value",
         ));
     });
-    let tamper_err = dev1
-        .approve_device(dev2_id.into())
-        .await
-        .expect_err("tampered CARv1 repo_proof must fail closed (D-1)")
-        .as_string()
-        .unwrap();
+    let tamper_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device(dev2_id.into())
+            .await
+            .expect_err("tampered CARv1 repo_proof must fail closed (D-1)"),
+    );
     assert!(
         tamper_err.contains("CARv1") || tamper_err.contains("I4"),
         "{tamper_err}"
     );
-    let tamper_key_err = dev1
-        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
-        .await
-        .expect_err("approveDeviceWithKey must reject tampered CARv1 repo_proof (D-1)")
-        .as_string()
-        .unwrap();
+    let tamper_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+            .await
+            .expect_err("approveDeviceWithKey must reject tampered CARv1 repo_proof (D-1)"),
+    );
     assert!(
         tamper_key_err.contains("CARv1") || tamper_key_err.contains("I4"),
         "{tamper_key_err}"
@@ -2526,12 +2528,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         serde_wasm_bindgen::from_value(dev1.acknowledge_recovery_attention().unwrap()).unwrap();
     assert!(!acknowledged.recovery_needs_attention);
 
-    let self_revoke_err = dev1
-        .revoke_device(dev1_id.into())
-        .await
-        .expect_err("self-revoke must fail closed")
-        .as_string()
-        .unwrap();
+    let self_revoke_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev1_id.into())
+            .await
+            .expect_err("self-revoke must fail closed"),
+    );
     assert!(
         self_revoke_err.contains("retireCurrentDevice"),
         "{self_revoke_err}"
@@ -2541,12 +2543,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     set_declared_home(&did, "did:web:other.catbird.test");
     let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
     WORLD.with(|cell| cell.borrow_mut().space_apply_fault = true);
-    let archive_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("archive rotation failure must not be reported as revoke success")
-        .as_string()
-        .unwrap();
+    let archive_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("archive rotation failure must not be reported as revoke success"),
+    );
     assert!(
         archive_err.contains("injected archive failure"),
         "{archive_err}"
@@ -2766,12 +2768,12 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     let capabilities_before = call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
     // Creating the code above reads its share back once to verify it.
     let shares_before = call_count("blue.catbird.partridge.getRecoveryShare");
-    let unproven = dev2
-        .restore_with_recovery_code_live(v3_code.to_string())
-        .await
-        .expect_err("v3 share routing must fail before an unproven home service")
-        .as_string()
-        .unwrap();
+    let unproven = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .restore_with_recovery_code_live(v3_code.to_string())
+            .await
+            .expect_err("v3 share routing must fail before an unproven home service"),
+    );
     assert!(unproven.contains("configured service"), "{unproven}");
     assert_eq!(
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
@@ -2783,12 +2785,12 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     );
 
     set_declared_home(&did, SEQUENCER);
-    let missing_share = dev2
-        .restore_with_recovery_code_live(v3_code.to_string())
-        .await
-        .expect_err("known v3 bundle without its server share must fail closed")
-        .as_string()
-        .unwrap();
+    let missing_share = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .restore_with_recovery_code_live(v3_code.to_string())
+            .await
+            .expect_err("known v3 bundle without its server share must fail closed"),
+    );
     assert!(
         missing_share.contains("RecoveryShareUnavailable")
             || missing_share
@@ -2964,12 +2966,12 @@ async fn flush_finishes_a_device_removal_whose_key_change_failed() {
     });
     let batches_before = batch_count();
 
-    let error = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("a failed key change must not be reported as success")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("a failed key change must not be reported as success"),
+    );
     assert!(error.contains("injected epoch failure"), "{error}");
     let revocation_key = (did.clone(), dev2_id.to_owned());
     assert!(
@@ -2990,12 +2992,12 @@ async fn flush_finishes_a_device_removal_whose_key_change_failed() {
     // The retry fails again, but the queued message is archived.
     assert_eq!(expire_upkeep_delay(&did, dev1_id), 1);
     let dev1 = open_client(&did, dev1_id).await;
-    let error = dev1
-        .flush_labyrinth_queue()
-        .await
-        .expect_err("an unfinished removal is reported")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .flush_labyrinth_queue()
+            .await
+            .expect_err("an unfinished removal is reported"),
+    );
     assert!(error.contains("injected epoch failure"), "{error}");
     assert_eq!(batch_count(), batches_before + 1);
 
@@ -3124,12 +3126,12 @@ async fn otc_offer_requires_reconciled_persisted_directory_status() {
     assert!(held.pending_directory_epoch.is_some());
 
     WORLD.with(|cell| cell.borrow_mut().epoch_publish_not_authorized_once = true);
-    let error = dev2
-        .initiate_otc_pairing()
-        .await
-        .expect_err("a suppressed directory publication failure must forbid an OTC offer")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .initiate_otc_pairing()
+            .await
+            .expect_err("a suppressed directory publication failure must forbid an OTC offer"),
+    );
     assert!(
         error.contains("archive directory is not ready")
             || error.contains("pending directory publication"),
@@ -3524,12 +3526,12 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             .collect();
         count
     });
-    let deletion_error = alice_client
-        .verify_and_reindex_history(cid.into())
-        .await
-        .expect_err("archive reindex must block on unverified listed deletion")
-        .as_string()
-        .unwrap_or_default();
+    let deletion_error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .verify_and_reindex_history(cid.into())
+            .await
+            .expect_err("archive reindex must block on unverified listed deletion"),
+    );
     assert_eq!(
         WORLD.with(|c| c.borrow().calls["blue.catbird.chat.getConversationState"]),
         state_calls + 2
@@ -3561,12 +3563,12 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             json!({"userDid": bob, "deviceId": bob_dev, "leafIndex": 1}),
         ];
     });
-    let last_admin_err = alice_client
-        .leave_conversation(cid.into())
-        .await
-        .expect_err("sole admin must not strand active group")
-        .as_string()
-        .unwrap();
+    let last_admin_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .leave_conversation(cid.into())
+            .await
+            .expect_err("sole admin must not strand active group"),
+    );
     assert!(
         last_admin_err.contains("LastAdminCannotLeave"),
         "{last_admin_err}"
@@ -4707,24 +4709,24 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
         "mismatched_prior",
     ] {
         WORLD.with(|c| c.borrow_mut().request_leave_fault = Some(fault));
-        let durable_err = alice_client
-            .leave_conversation(cid3.clone())
-            .await
-            .expect_err(&format!("durable leave must reject fault `{fault}`"))
-            .as_string()
-            .unwrap_or_default();
+        let durable_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client
+                .leave_conversation(cid3.clone())
+                .await
+                .expect_err(&format!("durable leave must reject fault `{fault}`")),
+        );
         assert!(
             durable_err.contains("Crypto")
                 || durable_err.contains("unverified")
                 || durable_err.contains("I13"),
             "durable leave fault `{fault}` must fail with Cryptography: {durable_err}"
         );
-        let zero_err = alice_client
-            .leave_conversation(zero_cid3.into())
-            .await
-            .expect_err(&format!("zero-leaf leave must reject fault `{fault}`"))
-            .as_string()
-            .unwrap_or_default();
+        let zero_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client
+                .leave_conversation(zero_cid3.into())
+                .await
+                .expect_err(&format!("zero-leaf leave must reject fault `{fault}`")),
+        );
         assert!(
             zero_err.contains("Crypto")
                 || zero_err.contains("unverified")
@@ -5064,24 +5066,24 @@ async fn pending_device_cannot_revoke_device_or_labyrinth_device() {
     assert!(dev2.is_device_pending_approval().unwrap());
 
     let calls_before = WORLD.with(|c| c.borrow().calls.clone());
-    let revoke_err = dev2
-        .revoke_device(dev1_id.into())
-        .await
-        .expect_err("pending device must not revokeDevice")
-        .as_string()
-        .unwrap();
+    let revoke_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .revoke_device(dev1_id.into())
+            .await
+            .expect_err("pending device must not revokeDevice"),
+    );
     assert!(
         revoke_err.contains("DevicePendingApproval"),
         "unexpected revokeDevice error: {revoke_err}"
     );
     WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
 
-    let lab_err = dev2
-        .revoke_labyrinth_device("11".repeat(32))
-        .await
-        .expect_err("pending device must not revokeLabyrinthDevice")
-        .as_string()
-        .unwrap();
+    let lab_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .revoke_labyrinth_device("11".repeat(32))
+            .await
+            .expect_err("pending device must not revokeLabyrinthDevice"),
+    );
     assert!(
         lab_err.contains("DevicePendingApproval"),
         "unexpected revokeLabyrinthDevice error: {lab_err}"
@@ -5138,12 +5140,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .unwrap();
         d.signature_public_key_b64 = STANDARD.encode([0xAAu8; 32]);
     });
-    let tamper_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("tampered getOwnDevices key must fail closed")
-        .as_string()
-        .unwrap();
+    let tamper_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("tampered getOwnDevices key must fail closed"),
+    );
     assert!(
         tamper_err.contains("mismatched with verified PDS record"),
         "unexpected tamper error: {tamper_err}"
@@ -5170,12 +5172,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .unwrap();
         d.signature_public_key_b64.clear();
     });
-    let omitted_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("omitted getOwnDevices key must fail closed")
-        .as_string()
-        .unwrap();
+    let omitted_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("omitted getOwnDevices key must fail closed"),
+    );
     assert!(
         omitted_err.contains("missing or mismatched with verified PDS record"),
         "unexpected omitted-key error: {omitted_err}"
@@ -5204,12 +5206,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .remove(&(did.clone(), dev2_id.to_owned()))
             .expect("dev2 PDS device record")
     });
-    let missing_pds_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("missing PDS device record must fail closed")
-        .as_string()
-        .unwrap();
+    let missing_pds_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("missing PDS device record must fail closed"),
+    );
     assert!(
         missing_pds_err.contains("missing verified PDS blue.catbird.chat.device record"),
         "unexpected missing-PDS error: {missing_pds_err}"
@@ -5242,12 +5244,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
         })
         .unwrap();
     let dev1 = open_client(&did, dev1_id).await;
-    let retry_mismatch_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("tampered unfinished_device_removals key must fail closed")
-        .as_string()
-        .unwrap();
+    let retry_mismatch_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("tampered unfinished_device_removals key must fail closed"),
+    );
     assert!(
         retry_mismatch_err.contains("mismatched with verified PDS record"),
         "unexpected retry mismatch error: {retry_mismatch_err}"
@@ -5388,9 +5390,7 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
     tampered["wire_digest_blake3"] = json!("0".repeat(64));
     let err = verify_golden_transcript_json(&serde_json::to_string(&tampered).unwrap())
         .expect_err("tampered wire_digest_blake3 must fail");
-    assert!(err
-        .as_string()
-        .unwrap_or_default()
+    assert!(catbird_mls_web::wasm_error::js_error_diagnostic(&err)
         .contains("wire_digest_blake3 mismatch"));
 }
 
@@ -5469,7 +5469,7 @@ fn wave2_serde_json_raw_value_regressions() {
     );
     let dup_err = verify_golden_transcript_json(&dup_synthetic)
         .expect_err("duplicate frame field in wire_frames must fail closed");
-    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    let dup_err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&dup_err);
     assert!(
         dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
         "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"

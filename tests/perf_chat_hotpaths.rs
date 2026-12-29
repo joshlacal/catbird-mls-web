@@ -1368,9 +1368,7 @@ async fn sync_vs_sync_for_poll_cache_and_revocation_freshness() {
         )
         .await
         .expect_err("membership change must observe PDS revocation following a cached read");
-    let add_err_msg = add_err
-        .as_string()
-        .unwrap_or_else(|| format!("{add_err:?}"));
+    let add_err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&add_err);
     assert!(
         add_err_msg.contains("revoked"),
         "expected revocation error from add_group_members, got: {add_err_msg}"

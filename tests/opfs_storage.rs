@@ -1128,10 +1128,7 @@ async fn close_clears_auth_public_api_and_allows_clean_reopen() {
         .list_conversations(None, 10)
         .expect_err("closed client must reject DB reads");
     assert!(
-        closed_err
-            .as_string()
-            .unwrap_or_default()
-            .contains("closed"),
+        catbird_mls_web::wasm_error::js_error_diagnostic(&closed_err).contains("closed"),
         "expected closed error, got: {closed_err:?}"
     );
 
@@ -1142,10 +1139,7 @@ async fn close_clears_auth_public_api_and_allows_clean_reopen() {
         .await
         .expect_err("expected Not authenticated after WasmMlsClient::close");
     assert!(
-        opt_in_err
-            .as_string()
-            .unwrap_or_default()
-            .contains("Not authenticated"),
+        catbird_mls_web::wasm_error::js_error_diagnostic(&opt_in_err).contains("Not authenticated"),
         "expected Not authenticated error, got: {opt_in_err:?}"
     );
 

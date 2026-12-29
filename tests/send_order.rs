@@ -4445,12 +4445,12 @@ async fn promote_and_demote_member_sign_policy_transition_retry_stale_and_guard_
     let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
 
     // Without a verified roster, role mutations must fail closed locally.
-    let unverified_err = alice_client
-        .demote_member(cid.into(), alice.clone())
-        .await
-        .expect_err("role mutation without verified roster must fail closed")
-        .as_string()
-        .unwrap_or_default();
+    let unverified_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .demote_member(cid.into(), alice.clone())
+            .await
+            .expect_err("role mutation without verified roster must fail closed"),
+    );
     assert!(
         unverified_err.contains("no verified roster"),
         "expected missing-roster refusal, got: {unverified_err}"
@@ -4475,24 +4475,24 @@ async fn promote_and_demote_member_sign_policy_transition_retry_stale_and_guard_
     };
 
     // Sole active admin cannot demote self.
-    let err = alice_client
-        .demote_member(cid.into(), alice.clone())
-        .await
-        .expect_err("sole admin demotion must fail locally")
-        .as_string()
-        .unwrap_or_default();
+    let err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .demote_member(cid.into(), alice.clone())
+            .await
+            .expect_err("sole admin demotion must fail locally"),
+    );
     assert!(
         err.contains("LastAdminRequired"),
         "expected LastAdminRequired, got: {err}"
     );
 
     // Non-admin Bob cannot promote himself.
-    let bob_err = bob_client
-        .promote_member(cid.into(), bob.clone())
-        .await
-        .expect_err("non-admin promotion must fail locally")
-        .as_string()
-        .unwrap_or_default();
+    let bob_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &bob_client
+            .promote_member(cid.into(), bob.clone())
+            .await
+            .expect_err("non-admin promotion must fail locally"),
+    );
     assert!(
         bob_err.contains("Forbidden"),
         "expected Forbidden, got: {bob_err}"

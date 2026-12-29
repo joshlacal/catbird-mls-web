@@ -13,7 +13,7 @@ use crate::sqlite_conn::{SqliteConn, WasmSqliteError};
 
 fn map_kv_err(err: OpenMlsKvError) -> WasmSqliteError {
     match err {
-        OpenMlsKvError::Sql(message) => WasmSqliteError::Sqlite { code: 1, message },
+        OpenMlsKvError::Sql(message) => WasmSqliteError::sqlite(1, message),
         OpenMlsKvError::Serialization(msg) => WasmSqliteError::Serialization(msg),
         OpenMlsKvError::Keychain(err) => WasmSqliteError::Serialization(err.to_string()),
     }

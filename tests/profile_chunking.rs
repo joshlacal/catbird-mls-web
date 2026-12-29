@@ -266,7 +266,7 @@ async fn get_profiles_fails_when_a_chunk_fails() {
         .await
         .expect_err("a failing chunk must fail catbird_mls_get_profiles");
 
-    let message = err.as_string().unwrap_or_default();
+    let message = catbird_mls_web::wasm_error::js_error_diagnostic(&err);
     assert!(
         message.contains("Profile fetch failed: 503"),
         "expected HTTP 503 failure message, got: {message}"

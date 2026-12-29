@@ -1225,9 +1225,7 @@ async fn flush_holds_old_mailbox_epoch_before_distributing_a_key() {
     let client = open(&alice, ALICE_DEVICE).await;
     let error = client.flush_labyrinth_queue().await.unwrap_err();
     assert!(
-        error
-            .as_string()
-            .unwrap()
+        catbird_mls_web::wasm_error::js_error_diagnostic(&error)
             .to_lowercase()
             .contains("rolled back"),
         "{error:?}"
@@ -1486,8 +1484,7 @@ async fn flush_caches_peer_floors_invalidates_on_epoch_change_and_acks() {
 
     let err = client.flush_labyrinth_queue().await.unwrap_err();
     assert!(
-        err.as_string()
-            .unwrap()
+        catbird_mls_web::wasm_error::js_error_diagnostic(&err)
             .to_lowercase()
             .contains("rolled back"),
         "MLS epoch change must invalidate cached floor and reject rolled-back epoch: {err:?}"
@@ -2027,7 +2024,7 @@ async fn flush_record_already_exists_parses_rkey_and_runs_readback_verification(
     let expected_rkey = writes[3]["writes"][0]["rkey"]
         .as_str()
         .expect("single write should carry rkey");
-    let err_msg = err.as_string().unwrap_or_default();
+    let err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&err);
     assert!(
         err_msg.contains("RecordAlreadyExists read-back getRecord(")
             && err_msg.contains(expected_rkey),

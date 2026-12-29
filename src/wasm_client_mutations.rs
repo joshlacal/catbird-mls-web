@@ -3,6 +3,7 @@
 //! Every network call executes strictly outside `WasmAccountDb::write_tx` (`I6`).
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -1462,10 +1463,12 @@ impl WasmMlsClient {
         }
 
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for all participants up front.
-        for did in std::iter::once(&self.account_did).chain(&peers) {
-            self.verify_peer_device_keys_via_pds(&session_token, did)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(
+                &session_token,
+                std::iter::once(self.account_did.clone()).chain(peers.iter().cloned()),
+            )
+            .await?;
 
         self.create_group_conversation_live(
             &session_token,
@@ -1968,11 +1971,9 @@ impl WasmMlsClient {
             .backend()
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(format!("missing {conversation_id}")))?;
-        for peer in &peers {
-            let _ = self
-                .verify_peer_device_keys_via_pds(&session_token, peer)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(&session_token, peers.iter().cloned())
+            .await?;
         let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
         let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
         let mut next_coords = prior_coords.clone();
@@ -3713,19 +3714,196 @@ impl WasmMlsClient {
         let verified_roster = stored_roster(db.backend(), conversation_id)?;
         let mut out = Vec::with_capacity(roster.member_dids.len());
         for did in roster.member_dids {
-            let role = verified_roster
-                .as_ref()
-                .and_then(|vr| vr.get(&did))
-                .and_then(|row| row["role"].as_str())
-                .unwrap_or("member");
+            let row = verified_roster.as_ref().and_then(|vr| vr.get(&did));
+            let role = row.and_then(|row| row["role"].as_str()).unwrap_or("member");
+            let status = row
+                .and_then(|row| row["status"].as_str())
+                .unwrap_or("active");
             out.push(json!({
                 "did": did.clone(),
                 "handle": did,
                 "displayName": Value::Null,
                 "role": role,
+                "status": status,
             }));
         }
         Ok(out)
+    }
+
+    pub(crate) async fn promote_member_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), MLSError> {
+        self.change_participant_role_impl(conversation_id, target_did, "admin")
+            .await
+    }
+
+    pub(crate) async fn demote_member_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), MLSError> {
+        self.change_participant_role_impl(conversation_id, target_did, "member")
+            .await
+    }
+
+    /// Promote or demote an active group participant (`blue.catbird.chat.defs#changeParticipantRole`)
+    /// via a signed `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`).
+    ///
+    /// Enforces group-only, active-admin caller, active target participant, and last-active-admin
+    /// retention locally before any HTTP call. Retries on `StaleCoordinates` after syncing
+    /// conversation entries and updates stored coordinates and the local verified roster via
+    /// [`apply_verified_roster_effects`].
+    pub(crate) async fn change_participant_role_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+        target_role: &str,
+    ) -> Result<(), MLSError> {
+        const MAX_ROLE_TRANSITION_ATTEMPTS: usize = 3;
+
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        let trimmed_target = target_did.trim();
+        if trimmed_target.is_empty() {
+            return Err(MLSError::invalid_input("targetDid must not be empty"));
+        }
+        let normalized_target = normalize_account_did(trimmed_target)?;
+        let (session_token, canonical_dev_id) = self.require_live_session()?;
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+
+        for attempt in 0..MAX_ROLE_TRANSITION_ATTEMPTS {
+            let db = self.require_db_mls()?;
+            let convo = db
+                .backend()
+                .get_conversation(&canonical_cid)?
+                .ok_or_else(|| MLSError::group_not_found(format!("missing {canonical_cid}")))?;
+            if self.is_conversation_closed(&canonical_cid)? {
+                return Err(MLSError::InvalidState("conversation is closed".into()));
+            }
+            let kind_meta =
+                db.backend()
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        &canonical_cid,
+                    ))?;
+            let verified_roster = stored_roster(db.backend(), &canonical_cid)?;
+
+            if let Err(policy_err) = crate::security_policy::validate_role_transition_request(
+                kind_meta.as_deref(),
+                verified_roster.as_ref(),
+                &self.account_did,
+                &normalized_target,
+                target_role,
+            ) {
+                return Err(match policy_err {
+                    crate::security_policy::RoleTransitionPolicyError::RosterUnverified => {
+                        MLSError::RosterUnverified {
+                            conversation_id: canonical_cid.clone(),
+                        }
+                    }
+                    crate::security_policy::RoleTransitionPolicyError::InvalidRole(_) => {
+                        MLSError::invalid_input(policy_err.to_string())
+                    }
+                    _ => MLSError::InvalidState(policy_err.to_string()),
+                });
+            }
+            chat_wire::require_active_admin(
+                verified_roster.as_ref(),
+                &self.account_did,
+                &canonical_cid,
+            )?;
+
+            let prior_coords = self.load_or_build_conversation_coords(&canonical_cid)?;
+            let transition_id = uuid::Uuid::new_v4().to_string();
+            let (policy_body, next_coords) =
+                crate::security_policy::build_change_participant_role_policy_body(
+                    &transition_id,
+                    &self.account_did,
+                    &canonical_dev_id,
+                    &derive_key_id(signer.public()),
+                    auth_gen,
+                    &prior_coords,
+                    &normalized_target,
+                    target_role,
+                    &chat_wire::now_rfc3339_millis(),
+                )
+                .map_err(MLSError::Internal)?;
+
+            let answer = match self
+                .submit_signed_chat_op(
+                    &session_token,
+                    &canonical_dev_id,
+                    Some(auth_gen),
+                    CanonicalOperation::SubmitTransition,
+                    &policy_body,
+                    &signer,
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(err)
+                    if refusal_code(&err).as_deref() == Some("StaleCoordinates")
+                        && attempt + 1 < MAX_ROLE_TRANSITION_ATTEMPTS =>
+                {
+                    let _ = self
+                        .sync_conversation_entries(
+                            &session_token,
+                            &canonical_dev_id,
+                            &signer,
+                            &convo,
+                        )
+                        .await?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let new_seq = answer["entry"]["seq"].as_i64().unwrap_or_default();
+            let coords_str = serde_json::to_string(&next_coords)
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            let ts = now_ms();
+            let needs_gap_sync = db.write_tx(|tx| {
+                let Some(mut c) = tx.get_conversation(&canonical_cid)? else {
+                    return Ok(false);
+                };
+                // Behind unseen entries, let sync apply them and this policy echo in order.
+                if new_seq != c.last_seq.saturating_add(1) {
+                    return Ok(new_seq > c.last_seq);
+                }
+                c.last_seq = new_seq;
+                c.updated_at_ms = ts;
+                tx.upsert_conversation(&c)?;
+                tx.put_account_meta(
+                    &format!("conversation_coords:{canonical_cid}"),
+                    &coords_str,
+                    ts,
+                )?;
+                apply_verified_roster_effects(
+                    tx,
+                    &canonical_cid,
+                    SignedMutationKind::PolicyTransition,
+                    &policy_body,
+                    ts,
+                )?;
+                Ok(false)
+            })?;
+            if needs_gap_sync {
+                if let Some(convo_now) = db.backend().get_conversation(&canonical_cid)? {
+                    let _ = self
+                        .sync_conversation_entries(
+                            &session_token,
+                            &canonical_dev_id,
+                            &signer,
+                            &convo_now,
+                        )
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+
+        Err(MLSError::InvalidState("StaleCoordinates".into()))
     }
 
     /// Leave `conversation_id` cleanly (`FC-07`):
@@ -4027,31 +4205,71 @@ impl WasmMlsClient {
     pub(crate) async fn fulfill_pending_group_leaves_impl(&self) -> Result<u32, MLSError> {
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-        let convos = self
-            .require_db_mls()?
-            .backend()
-            .list_conversations(None, 200)?;
-        let mut open_cids = Vec::with_capacity(convos.len());
-        for convo in convos {
-            if !self.is_conversation_closed(&convo.conversation_id)? {
-                open_cids.push(convo.conversation_id);
+        let open_cids = {
+            let backend = self.require_db_mls()?.backend();
+            let convos = backend.list_conversations(None, 200)?;
+            let mut eligible = Vec::with_capacity(convos.len());
+            for convo in convos {
+                let Ok(convo_uuid) = uuid_v4(&convo.conversation_id, "conversationId") else {
+                    continue;
+                };
+                let canonical_cid = convo_uuid.hyphenated().to_string();
+                if self.is_conversation_closed(&canonical_cid)? {
+                    continue;
+                }
+                let local_kind = backend.get_account_meta(
+                    &crate::security_policy::conversation_kind_key(&canonical_cid),
+                )?;
+                if local_kind.as_deref() != Some("group") {
+                    continue;
+                }
+                let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {
+                    continue;
+                };
+                if local_coords["lifecycle"].as_str() != Some("active") {
+                    continue;
+                }
+                if stored_roster(backend, &canonical_cid)?.is_none() {
+                    continue;
+                }
+                eligible.push(canonical_cid);
             }
+            eligible
+        };
+        const GET_STATE_NSID: &str = "blue.catbird.chat.getConversationState";
+        let total_rooms = open_cids.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_STATE_NSID, total_rooms)
+                .await;
         }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let counts: Vec<u32> = stream::iter(open_cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
-                    self.fulfill_pending_group_leave_for_conversation(
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let leave_fut = self.fulfill_pending_group_leave_for_conversation(
                         session_token,
                         canonical_dev_id,
                         signer,
                         auth_gen,
                         &cid,
-                    )
-                    .await
-                    .unwrap_or(0)
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            leave_fut,
+                            self.warm_service_auth_tokens(session_token, GET_STATE_NSID, remaining),
+                        )
+                        .await;
+                        res
+                    } else {
+                        leave_fut.await
+                    };
+                    res.unwrap_or(0)
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
@@ -4371,13 +4589,40 @@ impl WasmMlsClient {
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        let cids: Vec<String> = convos.into_iter().map(|c| c.conversation_id).collect();
+        const SUBMIT_TRANSITION_NSID: &str = "blue.catbird.chat.submitTransition";
+        let mut estimated_commits = 0usize;
+        let mut cids = Vec::with_capacity(convos.len());
+        for convo in convos {
+            if !self.is_conversation_closed(&convo.conversation_id)?
+                && self
+                    .cached_epoch_roster(&convo.group_id, convo.epoch)
+                    .is_ok_and(|roster| {
+                        roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == target_device_id)
+                    })
+            {
+                estimated_commits += 1;
+            }
+            cids.push(convo.conversation_id);
+        }
+        if estimated_commits > 1 {
+            self.warm_service_auth_tokens(
+                &session_token,
+                SUBMIT_TRANSITION_NSID,
+                estimated_commits,
+            )
+            .await;
+        }
+        let remaining_commits = Rc::new(std::cell::Cell::new(estimated_commits));
         let results: Vec<Result<bool, MLSError>> = stream::iter(cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let target_scoped = &target_scoped;
+                let remaining_commits = Rc::clone(&remaining_commits);
                 async move {
                     let _guard = self.room_sync.acquire(&cid).await;
                     let Some(convo) = self.require_db_mls()?.backend().get_conversation(&cid)?
@@ -4495,17 +4740,31 @@ impl WasmMlsClient {
                             removed_participant_did: None,
                         },
                     })?;
-                    Ok(self
-                        .submit_own_commit(
-                            session_token,
-                            canonical_dev_id,
-                            auth_gen,
-                            signer,
-                            &body,
-                            pending,
+                    let remaining = remaining_commits.get().saturating_sub(1);
+                    remaining_commits.set(remaining);
+                    let submit_fut = self.submit_own_commit(
+                        session_token,
+                        canonical_dev_id,
+                        auth_gen,
+                        signer,
+                        &body,
+                        pending,
+                    );
+                    let res = if estimated_commits > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            submit_fut,
+                            self.warm_service_auth_tokens(
+                                session_token,
+                                SUBMIT_TRANSITION_NSID,
+                                remaining,
+                            ),
                         )
-                        .await
-                        .is_ok())
+                        .await;
+                        res
+                    } else {
+                        submit_fut.await
+                    };
+                    Ok(res.is_ok())
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)

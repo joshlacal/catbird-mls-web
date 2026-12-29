@@ -39,6 +39,14 @@
             "integration_id": 15368
           },
           {
+            "context": "Browser tests (headless Firefox)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Build release WASM package and verify provenance",
+            "integration_id": 15368
+          },
+          {
             "context": "Build rustdoc site",
             "integration_id": 15368
           }

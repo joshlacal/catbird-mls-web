@@ -43,6 +43,8 @@ mod wasm_archive_space;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_auth;
 #[cfg(target_arch = "wasm32")]
+mod wasm_channel_scaling;
+#[cfg(target_arch = "wasm32")]
 pub mod wasm_client;
 #[cfg(target_arch = "wasm32")]
 mod wasm_client_c33;
@@ -85,6 +87,12 @@ pub use mls_storage::WasmSqliteStorage;
 pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_channel_scaling::{
+    compute_canonical_roster_hash_js, compute_committer_jitter_delay_ms_js,
+    default_channel_notification_mode_js, should_run_channel_pcs_self_update_js,
+    validate_batch_composition_js,
+};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
 #[cfg(target_arch = "wasm32")]

@@ -1705,16 +1705,61 @@ impl WasmMlsClient {
         db_key_hex: String,
         db_path: &str,
     ) -> Result<WasmMlsClient, JsValue> {
-        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
-        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
-        if device_id.trim().is_empty() {
-            return Err(JsValue::from_str("device_id must not be empty"));
-        }
         let db_key_hex = Zeroizing::new(db_key_hex);
         let (conn, local_state_was_reset) =
             SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
         drop(db_key_hex);
+        Self::open_with_conn(
+            account_did,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            conn,
+            local_state_was_reset,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn open_in_memory_for_test(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        db_key_hex: String,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let db_key_hex = Zeroizing::new(db_key_hex);
+        let conn = SqliteConn::open_in_memory(&db_key_hex)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        drop(db_key_hex);
+        Self::open_with_conn(
+            account_did,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            conn,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_conn(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        conn: SqliteConn,
+        local_state_was_reset: bool,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
+        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
+        if device_id.trim().is_empty() {
+            return Err(JsValue::from_str("device_id must not be empty"));
+        }
         if local_state_was_reset {
             tracing::warn!(
                 account_did = %normalized_did,

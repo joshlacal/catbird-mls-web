@@ -2106,6 +2106,7 @@ async fn labyrinth_recovery_presence_detects_remote_archive_and_methods() {
         .labyrinth_recovery_presence()
         .await
         .expect_err("transient DS error must propagate");
-    assert!(err.as_string().is_some());
+    let err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&err);
+    assert!(!err_msg.is_empty());
     setFailHead(false);
 }

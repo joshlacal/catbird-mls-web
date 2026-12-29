@@ -4,14 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 OUT_DIR="pkg"
-EXTRA_ARGS=()
+CONFORMANCE=0
 MODE="release"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --conformance)
             OUT_DIR="pkg-conformance"
-            EXTRA_ARGS=(-- --features golden-conformance)
+            CONFORMANCE=1
             MODE="release + golden-conformance"
             shift
             ;;
@@ -28,9 +28,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+WASM_PACK_ARGS=(build --target web --release --out-dir "$OUT_DIR")
+if [[ "$CONFORMANCE" -eq 1 ]]; then
+    WASM_PACK_ARGS+=(-- --features golden-conformance)
+fi
+
 echo "Building catbird-mls-web (${MODE})..."
 AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-    wasm-pack build --target web --release --out-dir "$OUT_DIR" "${EXTRA_ARGS[@]}"
+    wasm-pack "${WASM_PACK_ARGS[@]}"
 
 if command -v wasm-opt &>/dev/null; then
     echo "Running wasm-opt..."

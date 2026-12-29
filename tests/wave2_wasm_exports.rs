@@ -5453,7 +5453,7 @@ fn wave2_serde_json_raw_value_regressions() {
 async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
     use catbird_mls::storage::{ConversationRow, GroupMetadataRow};
 
-    let alice = make_did("search-opfs");
+    let alice = make_did("searchopfs");
     let dev = "dev-search-opfs";
     let key_hex = "ab".repeat(32);
     let db_path = db_path_for(&alice, dev);
@@ -5467,7 +5467,8 @@ async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
     let room_history = "00000000-0000-4000-8000-00000000a002";
     let room_cap = "00000000-0000-4000-8000-00000000a003";
     let room_late = "00000000-0000-4000-8000-00000000a004";
-    let peer = "did:plc:peer-search-1";
+    let peer_did = make_did("peersearch");
+    let peer = peer_did.as_str();
 
     {
         let db = WasmAccountDb::new(Rc::new(SqliteConn::open(&db_path, &key_hex).unwrap()));
@@ -5560,7 +5561,7 @@ async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
                 seq: 5,
                 sender_did: peer.into(),
                 sender_device_id: "peer-dev".into(),
-                plaintext_json: r#"{"version":1,"messageType":"adminRoster","roster":["did:plc:peer-search-1"]}"#.into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminRoster","roster":["did:plc:peersearchaaaaaaaaaaaaaa"]}"#.into(),
                 created_at_ms: 14_000,
                 is_own: false,
             })?;
@@ -5572,7 +5573,7 @@ async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
                 seq: 6,
                 sender_did: peer.into(),
                 sender_device_id: "peer-dev".into(),
-                plaintext_json: r#"{"version":1,"messageType":"adminAction","action":"promote","target":"did:plc:peer-search-1"}"#.into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminAction","action":"promote","target":"did:plc:peersearchaaaaaaaaaaaaaa"}"#.into(),
                 created_at_ms: 14_500,
                 is_own: false,
             })?;

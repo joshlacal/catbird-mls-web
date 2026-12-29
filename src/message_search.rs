@@ -57,6 +57,7 @@ fn system_status_line(payload: &Map<String, Value>) -> Option<&'static str> {
 
 /// Returns `true` when `plaintext_json` represents a displayable message row that can be
 /// selected and navigated to from the search palette.
+#[cfg(test)]
 pub(crate) fn is_displayable_message_payload(plaintext_json: &str) -> bool {
     let trimmed = plaintext_json.trim();
     if trimmed.is_empty() {

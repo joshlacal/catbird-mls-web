@@ -5391,6 +5391,7 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .contains("wire_digest_blake3 mismatch"));
 }
 
+#[cfg(feature = "golden-conformance")]
 #[wasm_bindgen_test]
 fn wave2_serde_json_raw_value_regressions() {
     use catbird_mls_web::verify_golden_transcript_json;

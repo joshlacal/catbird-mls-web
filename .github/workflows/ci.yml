@@ -109,7 +109,9 @@ jobs:
         run: |
           set -euo pipefail
           AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-            cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings
+            cargo clippy --locked --target wasm32-unknown-unknown --lib -- -D warnings
+          AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
+            cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features test-support -- -D warnings
 
       - name: Check native Clippy lints
         working-directory: catbird-mls-web

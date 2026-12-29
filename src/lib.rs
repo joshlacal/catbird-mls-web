@@ -31,6 +31,8 @@ pub use protocol::{
 mod browser_exports;
 #[cfg(target_arch = "wasm32")]
 mod browser_session;
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+mod golden_conformance;
 #[cfg(target_arch = "wasm32")]
 pub mod mls_storage;
 #[cfg(target_arch = "wasm32")]
@@ -78,6 +80,8 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 // Re-exports
 // ---------------------------------------------------------------------------
 
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+pub use golden_conformance::{verify_golden_manifest, verify_golden_transcript_json};
 #[cfg(target_arch = "wasm32")]
 pub use mls_storage::WasmSqliteStorage;
 #[cfg(target_arch = "wasm32")]
@@ -85,7 +89,7 @@ pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
+pub use wasm_client::WasmMlsClient;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client_invite_links::parse_invite_link_url_js;
 

@@ -3,6 +3,7 @@ target/
 
 # wasm-pack output (regenerated from source)
 pkg/
+pkg-conformance/
 
 # Node
 node_modules/

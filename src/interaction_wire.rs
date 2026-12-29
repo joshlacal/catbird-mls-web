@@ -101,6 +101,7 @@ pub(crate) fn canonical_tombstone_frame_json(
     serde_json::to_string(&payload).map_err(|e| format!("serialize tombstone payload: {e}"))
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MutationRowKind {
     Message {
@@ -122,6 +123,7 @@ pub(crate) enum MutationRowKind {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MutationRow {
     pub id: String,
@@ -130,6 +132,7 @@ pub(crate) struct MutationRow {
     pub kind: MutationRowKind,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedMessageState {
     pub id: String,
@@ -589,5 +592,13 @@ mod tests {
         assert!(!after_tombstone[0].edited);
         assert!(after_tombstone[0].text.is_empty());
         assert!(after_tombstone[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn local_deleted_message_key_normalizes_ids() {
+        assert_eq!(
+            local_deleted_message_key("  ABC-123  ", "  DEF-456 "),
+            "local_deleted_message:abc-123:def-456"
+        );
     }
 }

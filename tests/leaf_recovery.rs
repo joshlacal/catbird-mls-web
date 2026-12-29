@@ -679,7 +679,7 @@ impl Member {
         self.client
             .sync()
             .await
-            .map_err(|error| error.as_string().unwrap_or_default())
+            .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))
     }
 
     /// `read` of this account's database, its client closed meanwhile.

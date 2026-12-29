@@ -553,7 +553,7 @@ async fn create(client: &WasmMlsClient, cid: &str, peer: &str) -> Result<Convers
     let row = client
         .create_group(cid.into(), SEQUENCER.into(), members, None, None)
         .await
-        .map_err(|error| error.as_string().unwrap_or_default())?;
+        .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))?;
     Ok(serde_wasm_bindgen::from_value(row).unwrap())
 }
 
@@ -561,14 +561,14 @@ async fn sync(client: &WasmMlsClient) -> Result<u32, String> {
     client
         .sync()
         .await
-        .map_err(|error| error.as_string().unwrap_or_default())
+        .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))
 }
 
 async fn accept(client: &WasmMlsClient, request: &str) -> Result<(), String> {
     client
         .accept_direct_request(request.into())
         .await
-        .map_err(|error| error.as_string().unwrap_or_default())
+        .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))
 }
 
 /// Exact bodies the fixture received, oldest first.
@@ -826,7 +826,7 @@ async fn remove(client: &WasmMlsClient, cid: &str, member: &str) -> Result<(), S
     client
         .remove_group_member(true, cid.into(), member.into())
         .await
-        .map_err(|error| error.as_string().unwrap_or_default())
+        .map_err(|error| catbird_mls_web::wasm_error::js_error_diagnostic(&error))
 }
 
 /// `mls-ds` published the request but its answer was lost. The next tap (a new conversation id)

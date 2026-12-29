@@ -18,19 +18,25 @@
 // behind `#[cfg(target_arch = "wasm32")]`.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod interaction_wire;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod message_search;
 pub mod protocol;
 pub mod security_policy;
+pub mod wasm_error;
 
 pub use protocol::{
     clean_leaf_capabilities, validate_local_state_generation, LocalStateOpenAction,
     UnsupportedDataGenerationError, CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, CIPHERSUITE,
     CIPHERSUITE_ID, CIPHERSUITE_NAME, LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION,
 };
+pub use wasm_error::{OpfsErrorKind, WasmErrorCategory, WasmErrorPayload, WasmRecoveryAction};
 
 #[cfg(target_arch = "wasm32")]
 mod browser_exports;
 #[cfg(target_arch = "wasm32")]
 mod browser_session;
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+mod golden_conformance;
 #[cfg(target_arch = "wasm32")]
 pub mod mls_storage;
 #[cfg(target_arch = "wasm32")]
@@ -78,6 +84,8 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 // Re-exports
 // ---------------------------------------------------------------------------
 
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+pub use golden_conformance::{verify_golden_manifest, verify_golden_transcript_json};
 #[cfg(target_arch = "wasm32")]
 pub use mls_storage::WasmSqliteStorage;
 #[cfg(target_arch = "wasm32")]
@@ -85,7 +93,7 @@ pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
+pub use wasm_client::WasmMlsClient;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client_invite_links::parse_invite_link_url_js;
 
@@ -124,7 +132,7 @@ pub fn catbird_mls_ciphersuite_name() -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn catbird_mls_release_opfs_lock() -> Result<(), JsValue> {
-    sqlite_conn::SqliteConn::release_opfs_owner().map_err(|e| JsValue::from_str(&e.to_string()))
+    sqlite_conn::SqliteConn::release_opfs_owner().map_err(wasm_error::sqlite_to_js_err)
 }
 
 // ---------------------------------------------------------------------------

@@ -2348,12 +2348,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     //     before the DS mutation.
     let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
     set_declared_home(&did, "did:web:other.catbird.test");
-    let pin_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("unproven recovery-share home must fail before DS revocation")
-        .as_string()
-        .unwrap();
+    let pin_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("unproven recovery-share home must fail before DS revocation"),
+    );
     assert!(pin_err.contains("configured service"), "{pin_err}");
     assert_eq!(
         call_count("blue.catbird.chat.revokeDevice"),
@@ -2370,7 +2370,9 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
 
     let calls_before_delete = WORLD.with(|c| c.borrow().calls.clone());
     let error = dev2.delete_account_data().await.unwrap_err();
-    assert!(error.as_string().unwrap().contains("DevicePendingApproval"));
+    assert!(
+        catbird_mls_web::wasm_error::js_error_diagnostic(&error).contains("DevicePendingApproval")
+    );
     assert!(dev2.is_device_pending_approval().unwrap());
     WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before_delete));
     assert_eq!(
@@ -2383,12 +2385,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         0,
         "pending_approval device must skip replenishKeyPackages (#87/#89)"
     );
-    let replenish_err = dev2
-        .replenish_key_packages(4)
-        .await
-        .expect_err("pending_approval replenish must fail closed")
-        .as_string()
-        .unwrap();
+    let replenish_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .replenish_key_packages(4)
+            .await
+            .expect_err("pending_approval replenish must fail closed"),
+    );
     assert!(
         replenish_err.contains("DevicePendingApproval"),
         "{replenish_err}"
@@ -2403,23 +2405,23 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     // 3. Pending device `dev2` must fail closed on both `approveDevice` and `approveDeviceWithKey`
     //    before issuing any network call (`f960d8bb` / SOL `210a4891`).
     let calls_before_pending_approve = WORLD.with(|c| c.borrow().calls.clone());
-    let pending_approve_err = dev2
-        .approve_device(dev1_id.into())
-        .await
-        .expect_err("pending_approval approveDevice must fail closed")
-        .as_string()
-        .unwrap();
+    let pending_approve_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .approve_device(dev1_id.into())
+            .await
+            .expect_err("pending_approval approveDevice must fail closed"),
+    );
     assert!(
         pending_approve_err.contains("DevicePendingApproval"),
         "{pending_approve_err}"
     );
     let forged_key = [0x42u8; 32];
-    let pending_approve_key_err = dev2
-        .approve_device_with_key(dev1_id.into(), &forged_key, 1)
-        .await
-        .expect_err("pending_approval approveDeviceWithKey must fail closed")
-        .as_string()
-        .unwrap();
+    let pending_approve_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .approve_device_with_key(dev1_id.into(), &forged_key, 1)
+            .await
+            .expect_err("pending_approval approveDeviceWithKey must fail closed"),
+    );
     assert!(
         pending_approve_key_err.contains("DevicePendingApproval"),
         "{pending_approve_key_err}"
@@ -2429,26 +2431,26 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     // 3b. Active `dev1` calling `approveDeviceWithKey` with an unverified/mismatched key or
     //     unregistered device ID must fail closed without submitting `approveDevice`.
     let approve_calls_before_forged = call_count("blue.catbird.chat.approveDevice");
-    let mismatched_key_err = dev1
-        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
-        .await
-        .expect_err("approveDeviceWithKey must reject key mismatch against PDS")
-        .as_string()
-        .unwrap();
+    let mismatched_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+            .await
+            .expect_err("approveDeviceWithKey must reject key mismatch against PDS"),
+    );
     assert!(
         mismatched_key_err.contains("mismatch") || mismatched_key_err.contains("PDS"),
         "{mismatched_key_err}"
     );
-    let unknown_dev_err = dev1
-        .approve_device_with_key(
-            "00000000-0000-4000-8000-000000000199".into(),
-            &forged_key,
-            1,
-        )
-        .await
-        .expect_err("approveDeviceWithKey must reject unknown device missing from PDS")
-        .as_string()
-        .unwrap();
+    let unknown_dev_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(
+                "00000000-0000-4000-8000-000000000199".into(),
+                &forged_key,
+                1,
+            )
+            .await
+            .expect_err("approveDeviceWithKey must reject unknown device missing from PDS"),
+    );
     assert!(
         unknown_dev_err.contains("missing verified PDS"),
         "{unknown_dev_err}"
@@ -2468,22 +2470,22 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
             "tampered_value",
         ));
     });
-    let tamper_err = dev1
-        .approve_device(dev2_id.into())
-        .await
-        .expect_err("tampered CARv1 repo_proof must fail closed (D-1)")
-        .as_string()
-        .unwrap();
+    let tamper_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device(dev2_id.into())
+            .await
+            .expect_err("tampered CARv1 repo_proof must fail closed (D-1)"),
+    );
     assert!(
         tamper_err.contains("CARv1") || tamper_err.contains("I4"),
         "{tamper_err}"
     );
-    let tamper_key_err = dev1
-        .approve_device_with_key(dev2_id.into(), &forged_key, 1)
-        .await
-        .expect_err("approveDeviceWithKey must reject tampered CARv1 repo_proof (D-1)")
-        .as_string()
-        .unwrap();
+    let tamper_key_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .approve_device_with_key(dev2_id.into(), &forged_key, 1)
+            .await
+            .expect_err("approveDeviceWithKey must reject tampered CARv1 repo_proof (D-1)"),
+    );
     assert!(
         tamper_key_err.contains("CARv1") || tamper_key_err.contains("I4"),
         "{tamper_key_err}"
@@ -2526,12 +2528,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
         serde_wasm_bindgen::from_value(dev1.acknowledge_recovery_attention().unwrap()).unwrap();
     assert!(!acknowledged.recovery_needs_attention);
 
-    let self_revoke_err = dev1
-        .revoke_device(dev1_id.into())
-        .await
-        .expect_err("self-revoke must fail closed")
-        .as_string()
-        .unwrap();
+    let self_revoke_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev1_id.into())
+            .await
+            .expect_err("self-revoke must fail closed"),
+    );
     assert!(
         self_revoke_err.contains("retireCurrentDevice"),
         "{self_revoke_err}"
@@ -2541,12 +2543,12 @@ async fn pending_approval_second_device_car_v1_approval_and_device_revocation() 
     set_declared_home(&did, "did:web:other.catbird.test");
     let revoke_calls_before = call_count("blue.catbird.chat.revokeDevice");
     WORLD.with(|cell| cell.borrow_mut().space_apply_fault = true);
-    let archive_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("archive rotation failure must not be reported as revoke success")
-        .as_string()
-        .unwrap();
+    let archive_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("archive rotation failure must not be reported as revoke success"),
+    );
     assert!(
         archive_err.contains("injected archive failure"),
         "{archive_err}"
@@ -2766,12 +2768,12 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     let capabilities_before = call_count("blue.catbird.partridge.getRecoveryShareCapabilities");
     // Creating the code above reads its share back once to verify it.
     let shares_before = call_count("blue.catbird.partridge.getRecoveryShare");
-    let unproven = dev2
-        .restore_with_recovery_code_live(v3_code.to_string())
-        .await
-        .expect_err("v3 share routing must fail before an unproven home service")
-        .as_string()
-        .unwrap();
+    let unproven = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .restore_with_recovery_code_live(v3_code.to_string())
+            .await
+            .expect_err("v3 share routing must fail before an unproven home service"),
+    );
     assert!(unproven.contains("configured service"), "{unproven}");
     assert_eq!(
         call_count("blue.catbird.partridge.getRecoveryShareCapabilities"),
@@ -2783,12 +2785,12 @@ async fn v3_recovery_uses_only_the_proven_home_share_service() {
     );
 
     set_declared_home(&did, SEQUENCER);
-    let missing_share = dev2
-        .restore_with_recovery_code_live(v3_code.to_string())
-        .await
-        .expect_err("known v3 bundle without its server share must fail closed")
-        .as_string()
-        .unwrap();
+    let missing_share = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .restore_with_recovery_code_live(v3_code.to_string())
+            .await
+            .expect_err("known v3 bundle without its server share must fail closed"),
+    );
     assert!(
         missing_share.contains("RecoveryShareUnavailable")
             || missing_share
@@ -2964,12 +2966,12 @@ async fn flush_finishes_a_device_removal_whose_key_change_failed() {
     });
     let batches_before = batch_count();
 
-    let error = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("a failed key change must not be reported as success")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("a failed key change must not be reported as success"),
+    );
     assert!(error.contains("injected epoch failure"), "{error}");
     let revocation_key = (did.clone(), dev2_id.to_owned());
     assert!(
@@ -2990,12 +2992,12 @@ async fn flush_finishes_a_device_removal_whose_key_change_failed() {
     // The retry fails again, but the queued message is archived.
     assert_eq!(expire_upkeep_delay(&did, dev1_id), 1);
     let dev1 = open_client(&did, dev1_id).await;
-    let error = dev1
-        .flush_labyrinth_queue()
-        .await
-        .expect_err("an unfinished removal is reported")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .flush_labyrinth_queue()
+            .await
+            .expect_err("an unfinished removal is reported"),
+    );
     assert!(error.contains("injected epoch failure"), "{error}");
     assert_eq!(batch_count(), batches_before + 1);
 
@@ -3124,12 +3126,12 @@ async fn otc_offer_requires_reconciled_persisted_directory_status() {
     assert!(held.pending_directory_epoch.is_some());
 
     WORLD.with(|cell| cell.borrow_mut().epoch_publish_not_authorized_once = true);
-    let error = dev2
-        .initiate_otc_pairing()
-        .await
-        .expect_err("a suppressed directory publication failure must forbid an OTC offer")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .initiate_otc_pairing()
+            .await
+            .expect_err("a suppressed directory publication failure must forbid an OTC offer"),
+    );
     assert!(
         error.contains("archive directory is not ready")
             || error.contains("pending directory publication"),
@@ -3524,12 +3526,12 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             .collect();
         count
     });
-    let deletion_error = alice_client
-        .verify_and_reindex_history(cid.into())
-        .await
-        .expect_err("archive reindex must block on unverified listed deletion")
-        .as_string()
-        .unwrap_or_default();
+    let deletion_error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .verify_and_reindex_history(cid.into())
+            .await
+            .expect_err("archive reindex must block on unverified listed deletion"),
+    );
     assert_eq!(
         WORLD.with(|c| c.borrow().calls["blue.catbird.chat.getConversationState"]),
         state_calls + 2
@@ -3561,12 +3563,12 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             json!({"userDid": bob, "deviceId": bob_dev, "leafIndex": 1}),
         ];
     });
-    let last_admin_err = alice_client
-        .leave_conversation(cid.into())
-        .await
-        .expect_err("sole admin must not strand active group")
-        .as_string()
-        .unwrap();
+    let last_admin_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &alice_client
+            .leave_conversation(cid.into())
+            .await
+            .expect_err("sole admin must not strand active group"),
+    );
     assert!(
         last_admin_err.contains("LastAdminCannotLeave"),
         "{last_admin_err}"
@@ -4704,24 +4706,24 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
         "mismatched_prior",
     ] {
         WORLD.with(|c| c.borrow_mut().request_leave_fault = Some(fault));
-        let durable_err = alice_client
-            .leave_conversation(cid3.clone())
-            .await
-            .expect_err(&format!("durable leave must reject fault `{fault}`"))
-            .as_string()
-            .unwrap_or_default();
+        let durable_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client
+                .leave_conversation(cid3.clone())
+                .await
+                .expect_err(&format!("durable leave must reject fault `{fault}`")),
+        );
         assert!(
             durable_err.contains("Crypto")
                 || durable_err.contains("unverified")
                 || durable_err.contains("I13"),
             "durable leave fault `{fault}` must fail with Cryptography: {durable_err}"
         );
-        let zero_err = alice_client
-            .leave_conversation(zero_cid3.into())
-            .await
-            .expect_err(&format!("zero-leaf leave must reject fault `{fault}`"))
-            .as_string()
-            .unwrap_or_default();
+        let zero_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+            &alice_client
+                .leave_conversation(zero_cid3.into())
+                .await
+                .expect_err(&format!("zero-leaf leave must reject fault `{fault}`")),
+        );
         assert!(
             zero_err.contains("Crypto")
                 || zero_err.contains("unverified")
@@ -5061,24 +5063,24 @@ async fn pending_device_cannot_revoke_device_or_labyrinth_device() {
     assert!(dev2.is_device_pending_approval().unwrap());
 
     let calls_before = WORLD.with(|c| c.borrow().calls.clone());
-    let revoke_err = dev2
-        .revoke_device(dev1_id.into())
-        .await
-        .expect_err("pending device must not revokeDevice")
-        .as_string()
-        .unwrap();
+    let revoke_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .revoke_device(dev1_id.into())
+            .await
+            .expect_err("pending device must not revokeDevice"),
+    );
     assert!(
         revoke_err.contains("DevicePendingApproval"),
         "unexpected revokeDevice error: {revoke_err}"
     );
     WORLD.with(|c| assert_eq!(c.borrow().calls, calls_before));
 
-    let lab_err = dev2
-        .revoke_labyrinth_device("11".repeat(32))
-        .await
-        .expect_err("pending device must not revokeLabyrinthDevice")
-        .as_string()
-        .unwrap();
+    let lab_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev2
+            .revoke_labyrinth_device("11".repeat(32))
+            .await
+            .expect_err("pending device must not revokeLabyrinthDevice"),
+    );
     assert!(
         lab_err.contains("DevicePendingApproval"),
         "unexpected revokeLabyrinthDevice error: {lab_err}"
@@ -5135,12 +5137,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .unwrap();
         d.signature_public_key_b64 = STANDARD.encode([0xAAu8; 32]);
     });
-    let tamper_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("tampered getOwnDevices key must fail closed")
-        .as_string()
-        .unwrap();
+    let tamper_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("tampered getOwnDevices key must fail closed"),
+    );
     assert!(
         tamper_err.contains("mismatched with verified PDS record"),
         "unexpected tamper error: {tamper_err}"
@@ -5167,12 +5169,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .unwrap();
         d.signature_public_key_b64.clear();
     });
-    let omitted_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("omitted getOwnDevices key must fail closed")
-        .as_string()
-        .unwrap();
+    let omitted_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("omitted getOwnDevices key must fail closed"),
+    );
     assert!(
         omitted_err.contains("missing or mismatched with verified PDS record"),
         "unexpected omitted-key error: {omitted_err}"
@@ -5201,12 +5203,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
             .remove(&(did.clone(), dev2_id.to_owned()))
             .expect("dev2 PDS device record")
     });
-    let missing_pds_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("missing PDS device record must fail closed")
-        .as_string()
-        .unwrap();
+    let missing_pds_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("missing PDS device record must fail closed"),
+    );
     assert!(
         missing_pds_err.contains("missing verified PDS blue.catbird.chat.device record"),
         "unexpected missing-PDS error: {missing_pds_err}"
@@ -5239,12 +5241,12 @@ async fn revoke_device_verifies_target_key_against_pds_and_fails_closed() {
         })
         .unwrap();
     let dev1 = open_client(&did, dev1_id).await;
-    let retry_mismatch_err = dev1
-        .revoke_device(dev2_id.into())
-        .await
-        .expect_err("tampered unfinished_device_removals key must fail closed")
-        .as_string()
-        .unwrap();
+    let retry_mismatch_err = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &dev1
+            .revoke_device(dev2_id.into())
+            .await
+            .expect_err("tampered unfinished_device_removals key must fail closed"),
+    );
     assert!(
         retry_mismatch_err.contains("mismatched with verified PDS record"),
         "unexpected retry mismatch error: {retry_mismatch_err}"
@@ -5385,12 +5387,11 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
     tampered["wire_digest_blake3"] = json!("0".repeat(64));
     let err = verify_golden_transcript_json(&serde_json::to_string(&tampered).unwrap())
         .expect_err("tampered wire_digest_blake3 must fail");
-    assert!(err
-        .as_string()
-        .unwrap_or_default()
+    assert!(catbird_mls_web::wasm_error::js_error_diagnostic(&err)
         .contains("wire_digest_blake3 mismatch"));
 }
 
+#[cfg(feature = "golden-conformance")]
 #[wasm_bindgen_test]
 fn wave2_serde_json_raw_value_regressions() {
     use catbird_mls_web::verify_golden_transcript_json;
@@ -5466,9 +5467,408 @@ fn wave2_serde_json_raw_value_regressions() {
     );
     let dup_err = verify_golden_transcript_json(&dup_synthetic)
         .expect_err("duplicate frame field in wire_frames must fail closed");
-    let dup_err_msg = dup_err.as_string().unwrap_or_default();
+    let dup_err_msg = catbird_mls_web::wasm_error::js_error_diagnostic(&dup_err);
     assert!(
         dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
         "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
+    use catbird_mls::storage::{ConversationRow, GroupMetadataRow};
+
+    let alice = make_did("searchopfs");
+    let dev = "dev-search-opfs";
+    let key_hex = "ab".repeat(32);
+    let db_path = db_path_for(&alice, dev);
+
+    // Open once so the OPFS SQLite schema is initialized, then seed conversations and
+    // messages directly in OPFS without opening any room via listMessages.
+    let client = open_client(&alice, dev).await;
+    drop(client);
+
+    let room_meta = "00000000-0000-4000-8000-00000000a001";
+    let room_history = "00000000-0000-4000-8000-00000000a002";
+    let room_cap = "00000000-0000-4000-8000-00000000a003";
+    let room_late = "00000000-0000-4000-8000-00000000a004";
+    let peer_did = make_did("peersearch");
+    let peer = peer_did.as_str();
+
+    {
+        let db = WasmAccountDb::new(Rc::new(SqliteConn::open(&db_path, &key_hex).unwrap()));
+        db.write_tx(|tx| {
+            // Room 1: metadata title overrides row title; includes displayable media/system rows,
+            // malformed JSON, and non-displayable reaction/admin/control rows.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                generation: 1,
+                epoch: 1,
+                last_seq: 11,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Old Row Title".into()),
+                unread_count: 0,
+                updated_at_ms: 5_000,
+            })?;
+            tx.upsert_group_metadata(&GroupMetadataRow {
+                conversation_id: room_meta.into(),
+                metadata_version: 1,
+                epoch: 1,
+                title: Some("Secret Lab".into()),
+                description: None,
+                avatar_setter_did: None,
+                avatar_blob_cid: None,
+                avatar_sym_key: None,
+                avatar_sha256: None,
+                avatar_mime_type: None,
+                metadata_json: "{}".into(),
+                updated_at_ms: 5_000,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-meta-1".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 1,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: serde_json::to_string(&MLSMessagePayload::text(
+                    "Launch the QUASAR Beacon at dawn",
+                ))
+                .unwrap(),
+                created_at_ms: 10_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-malformed".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 2,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: "{not valid json quasar fallback".into(),
+                created_at_ms: 12_000,
+                is_own: false,
+            })?;
+            // Non-displayable control payloads that must be filtered out before matching.
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-removed-reaction".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 3,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"action":"remove","emoji":"🔥","messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 13_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-added-reaction".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 4,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"action":"add","emoji":"👍","messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 13_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-admin-roster".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 5,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminRoster","roster":["did:plc:peersearchaaaaaaaaaaaaaa"]}"#.into(),
+                created_at_ms: 14_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-admin-action".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 6,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminAction","action":"promote","target":"did:plc:peersearchaaaaaaaaaaaaaa"}"#.into(),
+                created_at_ms: 14_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-read-receipt".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 7,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"readReceipt","readReceipt":{"messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 15_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-typing".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 8,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"typing"}"#.into(),
+                created_at_ms: 15_500,
+                is_own: false,
+            })?;
+            // Displayable media and system rows that must remain searchable.
+            tx.insert_message(&MessageRow {
+                message_id: "msg-media-voice".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 9,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"text","embed":{"type":"audio","data":{"blob_id":"a1"}}}"#.into(),
+                created_at_ms: 16_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-media-image".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 10,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"text","text":"Nebula snapshot","embed":{"type":"image","data":{"blob_id":"i1"}}}"#.into(),
+                created_at_ms: 16_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-system-backup".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 11,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"system","backupPolicy":1,"noBackup":true,"historyBackupChange":true}"#.into(),
+                created_at_ms: 17_000,
+                is_own: false,
+            })?;
+
+            // Room 2: no title or metadata (falls back to member DIDs); 80 messages with match
+            // buried at seq 5 (beyond the 50-message initial UI page).
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_history.into(),
+                group_id: vec![2, 2, 2],
+                generation: 1,
+                epoch: 1,
+                last_seq: 80,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 6_000,
+            })?;
+            for seq in 1..=80_i64 {
+                let body = if seq == 5 {
+                    "Deep archive Quasar hit beyond page one".to_string()
+                } else {
+                    format!("Routine chatter #{seq}")
+                };
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-hist-{seq:03}"),
+                    conversation_id: room_history.into(),
+                    group_id: vec![2, 2, 2],
+                    epoch: 1,
+                    seq,
+                    sender_did: peer.into(),
+                    sender_device_id: "peer-dev".into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&body)).unwrap(),
+                    created_at_ms: 20_000 + seq,
+                    is_own: false,
+                })?;
+            }
+
+            // Room 3 (highest updated_at_ms, scanned first): 115 matching messages that fill
+            // the 100-hit bounded heap before later rooms are scanned.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_cap.into(),
+                group_id: vec![3, 3, 3],
+                generation: 1,
+                epoch: 1,
+                last_seq: 115,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Cap Room".into()),
+                unread_count: 0,
+                updated_at_ms: 9_000,
+            })?;
+            for seq in 1..=115_i64 {
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-cap-{seq:03}"),
+                    conversation_id: room_cap.into(),
+                    group_id: vec![3, 3, 3],
+                    epoch: 1,
+                    seq,
+                    sender_did: alice.clone(),
+                    sender_device_id: dev.into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&format!(
+                        "OverflowNeedle item {seq}"
+                    )))
+                    .unwrap(),
+                    created_at_ms: 100_000 + seq * 10,
+                    is_own: true,
+                })?;
+            }
+
+            // Room 4 (lowest updated_at_ms, scanned last): contains strictly newer matches and
+            // tied timestamps (same created_at_ms with higher seq, and same created_at_ms + seq
+            // with higher/lower message_id) to verify bounded top-100 ordering across rooms.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_late.into(),
+                group_id: vec![4, 4, 4],
+                generation: 1,
+                epoch: 1,
+                last_seq: 120,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Late Room".into()),
+                unread_count: 0,
+                updated_at_ms: 4_000,
+            })?;
+            for (message_id, seq, created_at_ms) in [
+                ("msg-late-tie-higher-seq", 120_i64, 101_150_i64),
+                ("msg-z-tie", 115_i64, 101_150_i64),
+                ("msg-a-tie", 115_i64, 101_150_i64),
+                ("msg-late-newest-a", 1_i64, 200_000_i64),
+                ("msg-late-newest-z", 1_i64, 200_000_i64),
+                ("msg-late-newest-seq2", 2_i64, 200_000_i64),
+            ] {
+                tx.insert_message(&MessageRow {
+                    message_id: message_id.into(),
+                    conversation_id: room_late.into(),
+                    group_id: vec![4, 4, 4],
+                    epoch: 1,
+                    seq,
+                    sender_did: alice.clone(),
+                    sender_device_id: dev.into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&format!(
+                        "OverflowNeedle late {message_id}"
+                    )))
+                    .unwrap(),
+                    created_at_ms,
+                    is_own: true,
+                })?;
+            }
+            Ok(())
+        })
+        .expect("seed OPFS search fixtures");
+    }
+
+    let client = open_client(&alice, dev).await;
+
+    // 1. Blank and whitespace queries return empty.
+    let empty_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("   ".into()).unwrap()).unwrap();
+    assert!(empty_hits.is_empty(), "blank query should return no hits");
+
+    // 2. Case-insensitive search finds hits in unopened rooms, beyond the first 50 messages,
+    //    and malformed JSON rows without throwing, sorted newest first.
+    let quasar_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("qUaSaR".into()).unwrap()).unwrap();
+    assert_eq!(quasar_hits.len(), 3);
+    assert_eq!(quasar_hits[0]["messageId"], "msg-hist-005");
+    assert_eq!(quasar_hits[0]["conversationId"], room_history);
+    let hist_name = quasar_hits[0]["conversationName"].as_str().unwrap_or("");
+    assert!(
+        hist_name.contains(peer),
+        "untitled room should fall back to member DIDs, got: {hist_name}"
+    );
+    assert_eq!(quasar_hits[1]["messageId"], "msg-malformed");
+    assert_eq!(quasar_hits[1]["conversationName"], "Secret Lab");
+    assert_eq!(quasar_hits[2]["messageId"], "msg-meta-1");
+    assert_eq!(quasar_hits[2]["conversationName"], "Secret Lab");
+    assert_eq!(
+        quasar_hits[2]["content"],
+        "Launch the QUASAR Beacon at dawn"
+    );
+
+    // 3. Non-displayable rows (reaction additions/removals, admin records, hidden controls)
+    //    never produce search hits.
+    for query in [
+        "reaction",
+        "reacted",
+        "👍",
+        "group settings",
+        "admin",
+        "readreceipt",
+        "typing",
+    ] {
+        let control_hits: Vec<Value> =
+            serde_wasm_bindgen::from_value(client.search_messages(query.into()).unwrap()).unwrap();
+        assert!(
+            control_hits.is_empty(),
+            "non-displayable control row should not match query `{query}`, got: {control_hits:?}"
+        );
+    }
+
+    // 4. Displayable media and system rows remain searchable.
+    let voice_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("voice message".into()).unwrap())
+            .unwrap();
+    assert_eq!(voice_hits.len(), 1);
+    assert_eq!(voice_hits[0]["messageId"], "msg-media-voice");
+
+    let image_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("nebula snapshot".into()).unwrap())
+            .unwrap();
+    assert_eq!(image_hits.len(), 1);
+    assert_eq!(image_hits[0]["messageId"], "msg-media-image");
+
+    let system_hits: Vec<Value> = serde_wasm_bindgen::from_value(
+        client
+            .search_messages("history backup turned on".into())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(system_hits.len(), 1);
+    assert_eq!(system_hits[0]["messageId"], "msg-system-backup");
+
+    // 5. Bounds retained results to 100 newest while scanning, including newer matches and
+    //    tied timestamps discovered in later rooms.
+    let cap_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("overflowneedle".into()).unwrap())
+            .unwrap();
+    assert_eq!(cap_hits.len(), 100);
+    let top_ids: Vec<&str> = cap_hits
+        .iter()
+        .take(7)
+        .map(|hit| hit["messageId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        top_ids,
+        vec![
+            "msg-late-newest-seq2",
+            "msg-late-newest-z",
+            "msg-late-newest-a",
+            "msg-late-tie-higher-seq",
+            "msg-z-tie",
+            "msg-cap-115",
+            "msg-a-tie",
+        ]
+    );
+    assert_eq!(cap_hits[99]["messageId"], "msg-cap-022");
+    assert!(
+        cap_hits[0]["createdAtMs"].as_f64().unwrap()
+            > cap_hits[99]["createdAtMs"].as_f64().unwrap()
     );
 }

@@ -21,7 +21,11 @@ use zeroize::Zeroizing;
 #[derive(Debug, thiserror::Error)]
 pub enum WasmSqliteError {
     #[error("SQLite error ({code}): {message}")]
-    Sqlite { code: i32, message: String },
+    Sqlite {
+        code: i32,
+        message: String,
+        opfs_kind: Option<crate::wasm_error::OpfsErrorKind>,
+    },
 
     #[error("Serialization error: {0}")]
     Serialization(String),
@@ -31,6 +35,51 @@ pub enum WasmSqliteError {
 
     #[error("{0}")]
     UnsupportedDataGeneration(#[from] crate::protocol::UnsupportedDataGenerationError),
+}
+
+impl WasmSqliteError {
+    pub fn sqlite(code: i32, message: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code,
+            message: message.into(),
+            opfs_kind: None,
+        }
+    }
+
+    pub fn web_locks_unavailable(detail: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code: SQLITE_CANTOPEN,
+            message: format!(
+                "Protected storage owner lock unavailable: {}",
+                detail.into()
+            ),
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::WebLocksUnavailable),
+        }
+    }
+
+    pub fn duplicate_worker_ownership(message: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code: SQLITE_BUSY,
+            message: message.into(),
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::DuplicateWorkerOwnership),
+        }
+    }
+
+    pub fn opfs_lock_contention(code: i32, message: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code,
+            message: message.into(),
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::OpfsLockContention),
+        }
+    }
+
+    pub fn opfs_pool_init_failed(code: i32, message: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code,
+            message: message.into(),
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::OpfsPoolInitFailed),
+        }
+    }
 }
 
 impl From<serde_json::Error> for WasmSqliteError {
@@ -53,17 +102,18 @@ pub fn sqlite_transient() -> sqlite3_destructor_type {
 
 #[inline]
 fn sqlite_len_i32(len: usize) -> Result<i32, WasmSqliteError> {
-    i32::try_from(len).map_err(|_| WasmSqliteError::Sqlite {
-        code: SQLITE_TOOBIG,
-        message: format!("parameter length {len} exceeds i32::MAX"),
+    i32::try_from(len).map_err(|_| {
+        WasmSqliteError::sqlite(
+            SQLITE_TOOBIG,
+            format!("parameter length {len} exceeds i32::MAX"),
+        )
     })
 }
 
 #[inline]
 fn sqlite_col_idx(idx: usize) -> Result<i32, WasmSqliteError> {
-    i32::try_from(idx).map_err(|_| WasmSqliteError::Sqlite {
-        code: SQLITE_RANGE,
-        message: format!("column index {idx} exceeds i32::MAX"),
+    i32::try_from(idx).map_err(|_| {
+        WasmSqliteError::sqlite(SQLITE_RANGE, format!("column index {idx} exceeds i32::MAX"))
     })
 }
 
@@ -424,10 +474,7 @@ async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
     if OPFS_OWNER.with(std::cell::Cell::get) {
         return Ok(false);
     }
-    let unavailable = |detail: &str| WasmSqliteError::Sqlite {
-        code: SQLITE_CANTOPEN,
-        message: format!("Protected storage owner lock unavailable: {detail}"),
-    };
+    let unavailable = |detail: &str| WasmSqliteError::web_locks_unavailable(detail);
     let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
         .map_err(|_| unavailable("no navigator"))?;
     let locks = js_sys::Reflect::get(&navigator, &"locks".into())
@@ -485,20 +532,19 @@ async fn acquire_opfs_owner() -> Result<bool, WasmSqliteError> {
         .await
         .map_err(|_| unavailable("request failed"))?;
     if owned.as_bool() != Some(true) {
-        return Err(WasmSqliteError::Sqlite {
-            code: SQLITE_BUSY,
-            message: "Protected OPFS storage lock is held by another Worker".into(),
-        });
+        return Err(WasmSqliteError::duplicate_worker_ownership(
+            "Protected OPFS storage lock is held by another Worker",
+        ));
     }
     let still_held = OPFS_OWNER_RELEASE.with(|cell| cell.borrow().is_some());
     if !still_held {
         if let Some(promise) = req_promise {
             let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
         }
-        return Err(WasmSqliteError::Sqlite {
-            code: SQLITE_BUSY,
-            message: "Protected OPFS storage lock was released during acquisition".into(),
-        });
+        return Err(WasmSqliteError::opfs_lock_contention(
+            SQLITE_BUSY,
+            "Protected OPFS storage lock was released during acquisition",
+        ));
     }
     OPFS_OWNER_DONE.with(|cell| {
         *cell.borrow_mut() = req_promise;
@@ -1084,39 +1130,39 @@ impl SqliteConn {
         let setup_res: Result<(), WasmSqliteError> = async {
             if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_INSTALL {
                 OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
-                return Err(WasmSqliteError::Sqlite {
-                    code: SQLITE_CANTOPEN,
-                    message: "OPFS initialization failed: injected sahpool::install failure".into(),
-                });
+                return Err(WasmSqliteError::opfs_pool_init_failed(
+                    SQLITE_CANTOPEN,
+                    "OPFS initialization failed: injected sahpool::install failure",
+                ));
             }
             let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
                 &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
                 false,
             )
             .await
-            .map_err(|error| WasmSqliteError::Sqlite {
-                code: SQLITE_CANTOPEN,
-                message: format!("OPFS initialization failed: {error}"),
+            .map_err(|error| {
+                WasmSqliteError::opfs_pool_init_failed(
+                    SQLITE_CANTOPEN,
+                    format!("OPFS initialization failed: {error}"),
+                )
             })?;
             if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
-                pool.resume()
-                    .await
-                    .map_err(|error| WasmSqliteError::Sqlite {
-                        code: SQLITE_CANTOPEN,
-                        message: format!("OPFS pool resume failed: {error}"),
-                    })?;
+                pool.resume().await.map_err(|error| {
+                    WasmSqliteError::opfs_pool_init_failed(
+                        SQLITE_CANTOPEN,
+                        format!("OPFS pool resume failed: {error}"),
+                    )
+                })?;
                 OPFS_POOL_PAUSED.with(|paused| paused.set(false));
             }
             if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_ENSURE_CAPACITY {
                 OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
                 let _ = pool.pause();
                 OPFS_POOL_PAUSED.with(|paused| paused.set(true));
-                return Err(WasmSqliteError::Sqlite {
-                    code: SQLITE_CANTOPEN,
-                    message:
-                        "Protected OPFS capacity unavailable: injected ensure_capacity failure"
-                            .into(),
-                });
+                return Err(WasmSqliteError::opfs_pool_init_failed(
+                    SQLITE_CANTOPEN,
+                    "Protected OPFS capacity unavailable: injected ensure_capacity failure",
+                ));
             }
             // DELETE releases the journal entry after each transaction, so the
             // original 128 slots still hold 128 persistent account databases.
@@ -1124,10 +1170,10 @@ impl SqliteConn {
             if let Err(error) = pool.ensure_capacity(128).await {
                 let _ = pool.pause();
                 OPFS_POOL_PAUSED.with(|paused| paused.set(true));
-                return Err(WasmSqliteError::Sqlite {
-                    code: SQLITE_CANTOPEN,
-                    message: format!("Protected OPFS capacity unavailable: {error}"),
-                });
+                return Err(WasmSqliteError::opfs_pool_init_failed(
+                    SQLITE_CANTOPEN,
+                    format!("Protected OPFS capacity unavailable: {error}"),
+                ));
             }
             OPFS_POOL_PAUSE.with(|cell| {
                 *cell.borrow_mut() = Some(Box::new(move || {
@@ -1137,10 +1183,10 @@ impl SqliteConn {
             // SAFETY: `sahpool::install` completed above in this dedicated single-threaded Worker.
             let shim_rc = unsafe { opfs_sector512_vfs::ensure_registered() };
             if shim_rc != SQLITE_OK {
-                return Err(WasmSqliteError::Sqlite {
-                    code: shim_rc,
-                    message: "cannot register 512-sector OPFS VFS adapter".into(),
-                });
+                return Err(WasmSqliteError::opfs_pool_init_failed(
+                    shim_rc,
+                    "cannot register 512-sector OPFS VFS adapter",
+                ));
             }
             // sqlite3mc encryption requires its wrapper around the persistent VFS,
             // not an open directly against the underlying OPFS implementation.
@@ -1149,10 +1195,10 @@ impl SqliteConn {
             if unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) }.is_null() {
                 let result = unsafe { sqlite3mc_vfs_create(OPFS_SECTOR512_VFS_NAME.as_ptr(), 0) };
                 if result != SQLITE_OK {
-                    return Err(WasmSqliteError::Sqlite {
-                        code: result,
-                        message: "cannot register encrypted OPFS VFS".into(),
-                    });
+                    return Err(WasmSqliteError::opfs_pool_init_failed(
+                        result,
+                        "cannot register encrypted OPFS VFS",
+                    ));
                 }
             }
             Ok(())
@@ -1177,10 +1223,10 @@ impl SqliteConn {
     /// Workers can never hold the same OPFS pool concurrently.
     pub fn release_opfs_owner() -> Result<(), WasmSqliteError> {
         if OPEN_DATABASES.with(|paths| !paths.borrow().is_empty()) {
-            return Err(WasmSqliteError::Sqlite {
-                code: SQLITE_BUSY,
-                message: "Cannot release OPFS owner lock while databases are still open".into(),
-            });
+            return Err(WasmSqliteError::opfs_lock_contention(
+                SQLITE_BUSY,
+                "Cannot release OPFS owner lock while databases are still open",
+            ));
         }
         pause_opfs_pool_if_installed();
         release_opfs_owner_lock();
@@ -1215,10 +1261,9 @@ impl SqliteConn {
         drop(decoded_key);
 
         if OPEN_DATABASES.with(|paths| paths.borrow().contains(db_path)) {
-            return Err(WasmSqliteError::Sqlite {
-                code: SQLITE_BUSY,
-                message: "Protected database already has a live owner in this Worker".into(),
-            });
+            return Err(WasmSqliteError::duplicate_worker_ownership(
+                "Protected database already has a live owner in this Worker",
+            ));
         }
         let c_path =
             CString::new(db_path).map_err(|e| WasmSqliteError::Serialization(e.to_string()))?;
@@ -1243,10 +1288,7 @@ impl SqliteConn {
                     sqlite3_close(db);
                 }
             }
-            return Err(WasmSqliteError::Sqlite {
-                code: ret,
-                message: "Failed to open database".to_string(),
-            });
+            return Err(WasmSqliteError::sqlite(ret, "Failed to open database"));
         }
 
         OPEN_DATABASES.with(|paths| {
@@ -1487,6 +1529,7 @@ impl SqliteConn {
 
     /// Open an isolated in-memory unified SQLite database (`:memory:`) for
     /// deterministic WASM conformance replay (`T7-GOLDEN-50` / `Spec §6.1`).
+    #[cfg(any(test, feature = "golden-conformance", feature = "test-support"))]
     pub fn open_in_memory(key: &str) -> Result<Self, WasmSqliteError> {
         crate::browser_session::check()
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
@@ -1521,10 +1564,10 @@ impl SqliteConn {
                     sqlite3_close(db);
                 }
             }
-            return Err(WasmSqliteError::Sqlite {
-                code: ret,
-                message: "Failed to open in-memory database".to_string(),
-            });
+            return Err(WasmSqliteError::sqlite(
+                ret,
+                "Failed to open in-memory database",
+            ));
         }
 
         let conn = Self {
@@ -1582,10 +1625,10 @@ impl SqliteConn {
             .map_err(|error| WasmSqliteError::Serialization(error.into()))?;
         // SAFETY: `self.db` is a valid open `sqlite3*` handle for the lifetime of `self`.
         if unsafe { sqlite3_get_autocommit(self.db) } == 0 {
-            return Err(WasmSqliteError::Sqlite {
-                code: SQLITE_BUSY,
-                message: "durability requested inside an open transaction".into(),
-            });
+            return Err(WasmSqliteError::opfs_lock_contention(
+                SQLITE_BUSY,
+                "durability requested inside an open transaction",
+            ));
         }
         // SAFETY: `self.db` is a valid open `sqlite3*` handle in autocommit mode.
         let result = unsafe { sqlite3_db_cacheflush(self.db) };
@@ -1870,10 +1913,7 @@ impl SqliteConn {
             }
             for (offset, item) in chunk.iter().enumerate() {
                 let param_idx = i32::try_from(first_item_idx + offset).map_err(|_| {
-                    WasmSqliteError::Sqlite {
-                        code: SQLITE_RANGE,
-                        message: "batch delete parameter index overflow".into(),
-                    }
+                    WasmSqliteError::sqlite(SQLITE_RANGE, "batch delete parameter index overflow")
                 })?;
                 bind_text_static(self, stmt.stmt, param_idx, item)?;
             }
@@ -2694,10 +2734,10 @@ impl SqliteConn {
     /// encrypted OPFS SAH pool VFS.
     pub fn delete_opfs_database(db_path: &str) -> Result<(), WasmSqliteError> {
         if OPEN_DATABASES.with(|paths| paths.borrow().contains(db_path)) {
-            return Err(WasmSqliteError::Sqlite {
-                code: SQLITE_BUSY,
-                message: "Cannot delete an open OPFS database".into(),
-            });
+            return Err(WasmSqliteError::opfs_lock_contention(
+                SQLITE_BUSY,
+                "Cannot delete an open OPFS database",
+            ));
         }
         // SAFETY: `ENCRYPTED_OPFS_VFS_NAME` is a static NUL-terminated CStr.
         let vfs = unsafe { sqlite3_vfs_find(ENCRYPTED_OPFS_VFS_NAME.as_ptr()) };
@@ -2721,10 +2761,10 @@ impl SqliteConn {
                 }
             };
             if rc != SQLITE_OK && rc != SQLITE_IOERR_DELETE_NOENT {
-                return Err(WasmSqliteError::Sqlite {
-                    code: rc,
-                    message: format!("Failed to delete OPFS database path {candidate}"),
-                });
+                return Err(WasmSqliteError::sqlite(
+                    rc,
+                    format!("Failed to delete OPFS database path {candidate}"),
+                ));
             }
         }
         Ok(())
@@ -2804,7 +2844,7 @@ impl SqliteConn {
                 c_str.to_string_lossy().into_owned()
             }
         };
-        WasmSqliteError::Sqlite { code, message: msg }
+        WasmSqliteError::sqlite(code, msg)
     }
 
     pub fn delete_message(

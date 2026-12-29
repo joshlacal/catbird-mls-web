@@ -15,10 +15,11 @@ Engineering and coding-agent guidelines for `catbird-mls-web` (`CLAUDE.md` deleg
 Requires `wasm-pack` and the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`).
 
 ```bash
-./build.sh        # release — wasm-pack build --release, then wasm-opt -Oz if available
-./build-dev.sh    # dev — wasm-pack build --dev (faster, debug symbols)
-./test-native.sh  # native crate smoke tests; WASM-only dependencies excluded
-./test-wasm.sh    # wasm-bindgen tests in headless Firefox
+./build.sh               # release — wasm-pack build --release, then wasm-opt -Oz if available (pkg/)
+./build.sh --conformance # release + golden-conformance feature (pkg-conformance/)
+./build-dev.sh           # dev — wasm-pack build --dev (faster, debug symbols)
+./test-native.sh         # native crate smoke tests; WASM-only dependencies excluded
+./test-wasm.sh           # wasm-bindgen tests in headless Firefox
 ./test-tooling-config.sh # guard against Unix-only global Cargo overrides
 ```
 

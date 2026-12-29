@@ -84,6 +84,39 @@ pub(crate) fn build_typing_body(params: TypingBodyParams<'_>) -> Value {
     })
 }
 
+/// Extract fields from an inbound `blue.catbird.chat.defs#typingEvent` live-event
+/// payload, preserving `expiresAt` for client-side TTL management.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn parse_typing_event_payload(event_type: &str, payload: &Value) -> Value {
+    let cid = payload
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let sender_did = payload
+        .pointer("/signedTyping/body/actorDid")
+        .or_else(|| payload.get("actorDid"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let is_typing = payload
+        .pointer("/signedTyping/body/isTyping")
+        .or_else(|| payload.get("isTyping"))
+        .and_then(Value::as_bool);
+    let expires_at = payload
+        .get("expiresAt")
+        .or_else(|| payload.pointer("/signedTyping/expiresAt"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    json!({
+        "eventType": event_type,
+        "conversationId": cid,
+        "applied": 0u32,
+        "usedInlineEntry": false,
+        "typingSenderDid": sender_did,
+        "isTyping": is_typing,
+        "expiresAt": expires_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +181,47 @@ mod tests {
         assert_eq!(body["coordinates"], coords);
         assert_eq!(body["isTyping"], true);
         assert_eq!(body["signedAt"], "2026-12-27T12:00:00.000Z");
+    }
+
+    #[test]
+    fn parse_typing_event_payload_extracts_expires_at_and_sender_fields() {
+        let payload = json!({
+            "$type": "blue.catbird.chat.defs#typingEvent",
+            "typingId": "22222222-2222-4222-8222-222222222222",
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "actorDid": "did:plc:alice",
+            "actorDeviceId": "33333333-3333-4333-8333-333333333333",
+            "isTyping": true,
+            "expiresAt": "2026-12-28T12:00:08.000Z"
+        });
+        let outcome = parse_typing_event_payload("blue.catbird.chat.defs#typingEvent", &payload);
+        assert_eq!(outcome["eventType"], "blue.catbird.chat.defs#typingEvent");
+        assert_eq!(
+            outcome["conversationId"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(outcome["applied"], 0);
+        assert_eq!(outcome["usedInlineEntry"], false);
+        assert_eq!(outcome["typingSenderDid"], "did:plc:alice");
+        assert_eq!(outcome["isTyping"], true);
+        assert_eq!(outcome["expiresAt"], "2026-12-28T12:00:08.000Z");
+    }
+
+    #[test]
+    fn parse_typing_event_payload_handles_nested_signed_typing_and_missing_expires_at() {
+        let payload = json!({
+            "$type": "blue.catbird.chat.defs#typingEvent",
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "signedTyping": {
+                "body": {
+                    "actorDid": "did:plc:bob",
+                    "isTyping": false
+                }
+            }
+        });
+        let outcome = parse_typing_event_payload("blue.catbird.chat.defs#typingEvent", &payload);
+        assert_eq!(outcome["typingSenderDid"], "did:plc:bob");
+        assert_eq!(outcome["isTyping"], false);
+        assert!(outcome["expiresAt"].is_null());
     }
 }

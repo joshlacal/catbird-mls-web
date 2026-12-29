@@ -284,7 +284,7 @@ fn require_active_admin_in_roster(
     )))
 }
 
-/// Inputs for [`verify_commit_manifest_and_authorization`].
+/// Inputs for [`verify_commit_manifest_and_authorization_with`].
 pub struct CommitManifestVerification<'a> {
     pub cid: &'a str,
     pub kind: CommitKindPolicy,
@@ -300,7 +300,38 @@ pub struct CommitManifestVerification<'a> {
 /// Verify 1:1 agreement between OpenMLS `StagedCommit` proposals and `body["manifest"]`,
 /// forbid `changeParticipantRole`/`addParticipant` in Commit manifests, and enforce role,
 /// prior-`LeaveRequest`, and single-DID `LeafRecoveryFulfillment` invariants (`acf_5ce94929`).
+///
+/// Compatibility wrapper preserving the positional public Rust API; delegates to
+/// [`verify_commit_manifest_and_authorization_with`].
+#[allow(clippy::too_many_arguments)]
 pub fn verify_commit_manifest_and_authorization(
+    cid: &str,
+    kind: CommitKindPolicy,
+    entry_seq: i64,
+    body: &Value,
+    proposals: &StagedProposalSummary,
+    prior_group_leaves: &[(String, String)],
+    stored_roster: Option<&Value>,
+    verified_prior_leave: Option<&VerifiedLeaveRequestRecord>,
+    canonical_body_prior: Option<&Value>,
+) -> Result<(), CommitAuthError> {
+    verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+        cid,
+        kind,
+        entry_seq,
+        body,
+        proposals,
+        prior_group_leaves,
+        stored_roster,
+        verified_prior_leave,
+        canonical_body_prior,
+    })
+}
+
+/// Verify 1:1 agreement between OpenMLS `StagedCommit` proposals and `body["manifest"]`,
+/// forbid `changeParticipantRole`/`addParticipant` in Commit manifests, and enforce role,
+/// prior-`LeaveRequest`, and single-DID `LeafRecoveryFulfillment` invariants (`acf_5ce94929`).
+pub fn verify_commit_manifest_and_authorization_with(
     req: &CommitManifestVerification<'_>,
 ) -> Result<(), CommitAuthError> {
     let CommitManifestVerification {
@@ -1791,7 +1822,7 @@ pub fn matches_verified_own_pending_leave(
         && canonical_record_prior == canonical_local_coords
 }
 
-/// Inputs for [`validate_outbound_leave_fulfillment`].
+/// Inputs for [`validate_outbound_leave_fulfillment_with`].
 pub struct OutboundLeaveFulfillmentCheck<'a> {
     pub cid: &'a str,
     pub local_conversation_kind: Option<&'a str>,
@@ -1807,7 +1838,38 @@ pub struct OutboundLeaveFulfillmentCheck<'a> {
 /// Validate that a pending group leave request hint may be fulfilled by signing a
 /// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
 /// verified `VerifiedLeaveRequestRecord`.
+///
+/// Compatibility wrapper preserving the positional public Rust API; delegates to
+/// [`validate_outbound_leave_fulfillment_with`].
+#[allow(clippy::too_many_arguments)]
 pub fn validate_outbound_leave_fulfillment(
+    cid: &str,
+    local_conversation_kind: Option<&str>,
+    local_coords: Option<&Value>,
+    stored_roster: Option<&Value>,
+    own_did: &str,
+    requester_did: &str,
+    leave_request_id: &str,
+    verified_record: Option<&VerifiedLeaveRequestRecord>,
+    canonical_record_prior: Option<&Value>,
+) -> Result<(), CommitAuthError> {
+    validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+        cid,
+        local_conversation_kind,
+        local_coords,
+        stored_roster,
+        own_did,
+        requester_did,
+        leave_request_id,
+        verified_record,
+        canonical_record_prior,
+    })
+}
+
+/// Validate that a pending group leave request hint may be fulfilled by signing a
+/// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
+/// verified `VerifiedLeaveRequestRecord`.
+pub fn validate_outbound_leave_fulfillment_with(
     req: &OutboundLeaveFulfillmentCheck<'_>,
 ) -> Result<(), CommitAuthError> {
     let OutboundLeaveFulfillmentCheck {
@@ -2025,7 +2087,7 @@ mod tests {
 
         // 1. Non-admin Bob kicking Carol MUST fail InsufficientPermissions, and without a roster MUST fail RosterUnverified.
         assert!(matches!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2039,7 +2101,7 @@ mod tests {
             Err(CommitAuthError::RosterUnverified { .. })
         ));
         assert!(matches!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2065,7 +2127,7 @@ mod tests {
             { "$type": "blue.catbird.chat.defs#changeParticipantRole", "userDid": "did:plc:bob", "role": "admin" }
         ]);
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2083,7 +2145,7 @@ mod tests {
         let mut mismatched_manifest_body = kick_body.clone();
         mismatched_manifest_body["manifest"]["leafChanges"] = json!([]);
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2099,7 +2161,7 @@ mod tests {
 
         // 4. With Bob as active admin and 1:1 manifest, CommitTransition succeeds.
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2121,7 +2183,7 @@ mod tests {
             "userDid": "did:plc:carol",
         }]);
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::CommitTransition,
                 entry_seq: 5,
@@ -2146,7 +2208,7 @@ mod tests {
             "manifest": smuggled_remove_participant["manifest"],
         });
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::LeaveCommitFulfillment,
                 entry_seq: 5,
@@ -2169,7 +2231,7 @@ mod tests {
             cancelled: false,
         };
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::LeaveCommitFulfillment,
                 entry_seq: 5,
@@ -2187,7 +2249,7 @@ mod tests {
         let mut cancelled_req = valid_leave_req.clone();
         cancelled_req.cancelled = true;
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::LeaveCommitFulfillment,
                 entry_seq: 5,
@@ -2268,7 +2330,7 @@ mod tests {
             "did:plc:dave": { "role": "member", "status": "active" },
         });
         assert!(
-            verify_commit_manifest_and_authorization(&CommitManifestVerification {
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
                 kind: CommitKindPolicy::LeafRecoveryFulfillment,
                 entry_seq: 5,
@@ -3398,7 +3460,7 @@ mod tests {
 
         // Valid verified uncancelled record in a group passes.
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("group"),
                 local_coords: Some(&coords),
@@ -3414,7 +3476,7 @@ mod tests {
 
         // Missing verified record rejects.
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("group"),
                 local_coords: Some(&coords),
@@ -3432,7 +3494,7 @@ mod tests {
         let mut cancelled = valid_record.clone();
         cancelled.cancelled = true;
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("group"),
                 local_coords: Some(&coords),
@@ -3448,7 +3510,7 @@ mod tests {
 
         // Mismatched coordinate rejects.
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("group"),
                 local_coords: Some(&coords),
@@ -3464,7 +3526,7 @@ mod tests {
 
         // Non-group conversation kind rejects.
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("direct"),
                 local_coords: Some(&coords),
@@ -3484,7 +3546,7 @@ mod tests {
             "did:plc:bob": { "status": "active", "role": "admin" },
         });
         assert!(
-            validate_outbound_leave_fulfillment(&OutboundLeaveFulfillmentCheck {
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
                 cid,
                 local_conversation_kind: Some("group"),
                 local_coords: Some(&coords),

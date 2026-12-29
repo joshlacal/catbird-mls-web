@@ -4477,7 +4477,7 @@ impl WasmMlsClient {
             else {
                 continue;
             };
-            if crate::security_policy::validate_outbound_leave_fulfillment(
+            if crate::security_policy::validate_outbound_leave_fulfillment_with(
                 &crate::security_policy::OutboundLeaveFulfillmentCheck {
                     cid: &canonical_cid,
                     local_conversation_kind: local_kind.as_deref(),

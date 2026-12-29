@@ -656,7 +656,7 @@ impl WasmMlsClient {
         )
         .map_err(map_commit_auth_err)?;
         let roster = stored_roster(tx, ctx.cid)?;
-        crate::security_policy::verify_commit_manifest_and_authorization(
+        crate::security_policy::verify_commit_manifest_and_authorization_with(
             &crate::security_policy::CommitManifestVerification {
                 cid: ctx.cid,
                 kind: ctx.policy_kind,

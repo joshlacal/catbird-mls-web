@@ -421,5 +421,15 @@ mod tests {
         );
         // 6 new entries displaced the 6 oldest of the previous 100 (early-021..=early-026).
         assert_eq!(hits[99].message_id, "early-027");
+
+        // Verify metadata and content fields survive heap eviction/ranking intact.
+        assert_eq!(hits[0].conversation_id, "room-late");
+        assert_eq!(hits[0].conversation_name, "room-late");
+        assert_eq!(hits[0].sender_did, "did:plc:alice");
+        assert_eq!(hits[0].content, "needle late-newest-seq2");
+        assert_eq!(hits[99].conversation_id, "room-early");
+        assert_eq!(hits[99].conversation_name, "room-early");
+        assert_eq!(hits[99].sender_did, "did:plc:alice");
+        assert_eq!(hits[99].content, "needle early-027");
     }
 }

@@ -1479,17 +1479,19 @@ impl WasmMlsClient {
         };
         let row = self
             .send_media_attachment_message_impl(
-                &conversation_id,
-                &message_id,
-                &text,
-                &uploaded,
-                width,
-                height,
-                alt_text,
-                duration_ms,
-                waveform,
-                transcript,
-                reply,
+                crate::wasm_client_mutations::MediaAttachmentRequest {
+                    conversation_id: &conversation_id,
+                    message_id: &message_id,
+                    text: &text,
+                    uploaded: &uploaded,
+                    width,
+                    height,
+                    alt_text,
+                    duration_ms,
+                    waveform,
+                    transcript,
+                    reply,
+                },
             )
             .await
             .map_err(mls_to_js_err)?;

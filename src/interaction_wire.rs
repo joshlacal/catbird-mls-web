@@ -55,30 +55,32 @@ pub(crate) fn attach_optional_reply(
     Ok(())
 }
 
+/// Parameters for building a canonical `blue.catbird.chat.defs#typingBody` payload.
+pub(crate) struct TypingBodyParams<'a> {
+    pub typing_id: &'a str,
+    pub actor_did: &'a str,
+    pub actor_device_id: &'a str,
+    pub key_id: &'a str,
+    pub auth_generation: i64,
+    pub coordinates: Value,
+    pub is_typing: bool,
+    pub signed_at: &'a str,
+}
+
 /// Build the canonical `blue.catbird.chat.defs#typingBody` JSON object for
 /// `CanonicalOperation::PublishTyping` (`signedClearEphemeral1`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_typing_body(
-    typing_id: &str,
-    actor_did: &str,
-    actor_device_id: &str,
-    key_id: &str,
-    auth_generation: i64,
-    coordinates: Value,
-    is_typing: bool,
-    signed_at: &str,
-) -> Value {
+pub(crate) fn build_typing_body(params: TypingBodyParams<'_>) -> Value {
     json!({
         "$type": "blue.catbird.chat.defs#typingBody",
         "signatureDomain": TYPING_SIGNATURE_DOMAIN,
-        "typingId": typing_id,
-        "actorDid": actor_did,
-        "actorDeviceId": actor_device_id,
-        "keyId": key_id,
-        "authGeneration": auth_generation,
-        "coordinates": coordinates,
-        "isTyping": is_typing,
-        "signedAt": signed_at,
+        "typingId": params.typing_id,
+        "actorDid": params.actor_did,
+        "actorDeviceId": params.actor_device_id,
+        "keyId": params.key_id,
+        "authGeneration": params.auth_generation,
+        "coordinates": params.coordinates,
+        "isTyping": params.is_typing,
+        "signedAt": params.signed_at,
     })
 }
 
@@ -156,16 +158,16 @@ mod tests {
             "confirmationTag": { "$bytes": "AQID" },
             "lifecycle": "active"
         });
-        let body = build_typing_body(
-            "22222222-2222-4222-8222-222222222222",
-            "did:plc:alice",
-            "33333333-3333-4333-8333-333333333333",
-            "key-id-1",
-            1,
-            coords.clone(),
-            true,
-            "2026-12-27T12:00:00.000Z",
-        );
+        let body = build_typing_body(TypingBodyParams {
+            typing_id: "22222222-2222-4222-8222-222222222222",
+            actor_did: "did:plc:alice",
+            actor_device_id: "33333333-3333-4333-8333-333333333333",
+            key_id: "key-id-1",
+            auth_generation: 1,
+            coordinates: coords.clone(),
+            is_typing: true,
+            signed_at: "2026-12-27T12:00:00.000Z",
+        });
         assert_eq!(body["$type"], "blue.catbird.chat.defs#typingBody");
         assert_eq!(body["signatureDomain"], "CATBIRD-CHAT-TYPING\0");
         assert_eq!(body["typingId"], "22222222-2222-4222-8222-222222222222");

@@ -82,6 +82,33 @@ pub(crate) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String
     (display, frame_out)
 }
 
+/// Parameters for sending a media (image or audio) attachment message.
+pub(crate) struct MediaAttachmentRequest<'a> {
+    pub conversation_id: &'a str,
+    pub message_id: &'a str,
+    pub text: &'a str,
+    pub uploaded: &'a UploadedConversationAttachment,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub alt_text: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub waveform: Option<Vec<f32>>,
+    pub transcript: Option<String>,
+    pub reply: Option<Value>,
+}
+
+/// Parameters for creating a live MLS group conversation.
+struct GroupCreationRequest<'a> {
+    session_token: &'a str,
+    canonical_convo_id: &'a str,
+    convo_uuid: &'a uuid::Uuid,
+    sequencer_did: &'a str,
+    canonical_dev_id: &'a str,
+    peers: &'a [String],
+    title: Option<String>,
+    description: Option<String>,
+}
+
 /// Encrypted `account_meta` journal and global operation-id index for exact creation replay.
 pub(crate) fn group_creation_key(operation_id: &str) -> String {
     format!("group_creation:{operation_id}")
@@ -346,12 +373,14 @@ where
         prior_metadata,
         group,
         provider,
-        ctx.group_id,
-        ctx.convo_uuid,
-        ctx.prior_gen,
-        next_epoch,
-        &next_gch,
-        &next_ctag,
+        &wasm_archive_policy::EpochSnapshotTarget {
+            group_id: ctx.group_id,
+            convo_uuid: ctx.convo_uuid,
+            generation: ctx.prior_gen,
+            target_epoch: next_epoch,
+            next_gch: &next_gch,
+            next_ctag: &next_ctag,
+        },
     )?;
     Ok(StagedMlsCommit {
         commit_aad_val,
@@ -1498,31 +1527,33 @@ impl WasmMlsClient {
             )
             .await?;
 
-        self.create_group_conversation_live(
-            &session_token,
-            &canonical_convo_id,
-            &convo_uuid,
-            chat_wire::bare_sequencer_did(&sequencer_did),
-            &canonical_dev_id,
-            &peers,
+        self.create_group_conversation_live(GroupCreationRequest {
+            session_token: &session_token,
+            canonical_convo_id: &canonical_convo_id,
+            convo_uuid: &convo_uuid,
+            sequencer_did: chat_wire::bare_sequencer_did(&sequencer_did),
+            canonical_dev_id: &canonical_dev_id,
+            peers: &peers,
             title,
             description,
-        )
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_group_conversation_live(
         &self,
-        session_token: &str,
-        canonical_convo_id: &str,
-        convo_uuid: &uuid::Uuid,
-        sequencer_did: &str,
-        canonical_dev_id: &str,
-        peers: &[String],
-        title: Option<String>,
-        description: Option<String>,
+        req: GroupCreationRequest<'_>,
     ) -> Result<ConversationRow, MLSError> {
+        let GroupCreationRequest {
+            session_token,
+            canonical_convo_id,
+            convo_uuid,
+            sequencer_did,
+            canonical_dev_id,
+            peers,
+            title,
+            description,
+        } = req;
         let group_id_bytes = random_array::<32>()?.to_vec();
         let now_s = now_secs();
         let ts = now_ms();
@@ -2136,16 +2167,17 @@ impl WasmMlsClient {
         let typing_id = uuid::Uuid::new_v4().to_string();
         let key_id = derive_key_id(signer.public());
         let signed_at = chat_wire::now_rfc3339_millis();
-        let typing_body = crate::interaction_wire::build_typing_body(
-            &typing_id,
-            &self.account_did,
-            &canonical_dev_id,
-            &key_id,
-            auth_gen,
-            coords,
-            is_typing,
-            &signed_at,
-        );
+        let typing_body =
+            crate::interaction_wire::build_typing_body(crate::interaction_wire::TypingBodyParams {
+                typing_id: &typing_id,
+                actor_did: &self.account_did,
+                actor_device_id: &canonical_dev_id,
+                key_id: &key_id,
+                auth_generation: auth_gen,
+                coordinates: coords,
+                is_typing,
+                signed_at: &signed_at,
+            });
         let _ = self
             .submit_signed_chat_op(
                 &session_token,
@@ -2159,21 +2191,23 @@ impl WasmMlsClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_media_attachment_message_impl(
         &self,
-        conversation_id: &str,
-        message_id: &str,
-        text: &str,
-        uploaded: &UploadedConversationAttachment,
-        width: Option<u32>,
-        height: Option<u32>,
-        alt_text: Option<String>,
-        duration_ms: Option<u64>,
-        waveform: Option<Vec<f32>>,
-        transcript: Option<String>,
-        reply: Option<Value>,
+        req: MediaAttachmentRequest<'_>,
     ) -> Result<MessageRow, MLSError> {
+        let MediaAttachmentRequest {
+            conversation_id,
+            message_id,
+            text,
+            uploaded,
+            width,
+            height,
+            alt_text,
+            duration_ms,
+            waveform,
+            transcript,
+            reply,
+        } = req;
         let _ = uuid_v4(conversation_id, "conversationId")?;
         let _ = uuid_v4(message_id, "messageId")?;
         let sha256_hex = hex::encode(&uploaded.ciphertext_sha256);
@@ -4405,15 +4439,19 @@ impl WasmMlsClient {
                     continue;
                 }
             }
+            let leave_session = crate::wasm_client_sync::SyncSessionContext {
+                session_token,
+                canonical_dev_id,
+                signer,
+                auth_gen,
+            };
             let Ok(Some(record)) = self
                 .resolve_verified_prior_leave_request(
-                    session_token,
+                    &leave_session,
                     &convo.sequencer_did,
                     &canonical_cid,
                     leave_request_id,
                     i64::MAX,
-                    canonical_dev_id,
-                    signer,
                 )
                 .await
             else {
@@ -4424,16 +4462,18 @@ impl WasmMlsClient {
             else {
                 continue;
             };
-            if crate::security_policy::validate_outbound_leave_fulfillment(
-                &canonical_cid,
-                local_kind.as_deref(),
-                Some(&prior),
-                Some(&local_roster),
-                &self.account_did,
-                requester_did,
-                leave_request_id,
-                Some(&record),
-                Some(&canon_record_prior),
+            if crate::security_policy::validate_outbound_leave_fulfillment_with(
+                &crate::security_policy::OutboundLeaveFulfillmentCheck {
+                    cid: &canonical_cid,
+                    local_conversation_kind: local_kind.as_deref(),
+                    local_coords: Some(&prior),
+                    stored_roster: Some(&local_roster),
+                    own_did: &self.account_did,
+                    requester_did,
+                    leave_request_id,
+                    verified_record: Some(&record),
+                    canonical_record_prior: Some(&canon_record_prior),
+                },
             )
             .is_ok()
             {
@@ -4970,16 +5010,17 @@ mod tests {
             "confirmationTag": { "$bytes": bytes32 },
             "lifecycle": "active",
         });
-        let body = crate::interaction_wire::build_typing_body(
-            typing_id,
-            "did:plc:alice",
-            device_id,
-            &key_id,
-            1,
-            coords,
-            true,
-            "2026-12-27T12:00:00.000Z",
-        );
+        let body =
+            crate::interaction_wire::build_typing_body(crate::interaction_wire::TypingBodyParams {
+                typing_id,
+                actor_did: "did:plc:alice",
+                actor_device_id: device_id,
+                key_id: &key_id,
+                auth_generation: 1,
+                coordinates: coords,
+                is_typing: true,
+                signed_at: "2026-12-27T12:00:00.000Z",
+            });
         let prepared = chat_wire::sign_clean_chat_mutation(
             "did:plc:alice",
             device_id,

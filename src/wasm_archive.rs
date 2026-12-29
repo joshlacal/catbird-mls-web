@@ -102,6 +102,15 @@ fn new_recovery_generation() -> u64 {
     ((uuid::Uuid::new_v4().as_u128() as u64) >> 12).max(1)
 }
 
+/// Shared session, gateway, directory, signer, and space context for archiving a group batch.
+struct ArchiveGroupContext<'a> {
+    session_token: &'a str,
+    gateway: &'a Arc<WebArchiveGateway>,
+    directory: &'a CompositeDirectory,
+    signer: &'a Arc<WebArchiveSigner>,
+    space: &'a str,
+}
+
 /// The enrolled chat device key: Labyrinth transport key and request signer (`[CB-3]`).
 pub(crate) struct WebArchiveSigner {
     pub(crate) keys: SignatureKeyPair,
@@ -5227,14 +5236,18 @@ impl WasmMlsClient {
         let write_signed_at = chrono::DateTime::from_timestamp_millis(write_signed_at_ms)
             .ok_or_else(|| MLSError::Cryptography("invalid archive deletion clock".into()))?;
 
+        let deletion_session = crate::wasm_client_sync::SyncSessionContext {
+            session_token: &session_token,
+            canonical_dev_id: &own_device_id,
+            signer: &signer,
+            auth_gen: 0,
+        };
         if let Err(error) = self
             .publish_self_deletion_revocation_wasm(
-                &session_token,
-                &own_device_id,
+                &deletion_session,
                 &op_hex,
                 created_at,
                 write_signed_at,
-                &signer,
                 &signer_pk,
             )
             .await
@@ -5638,16 +5651,15 @@ impl WasmMlsClient {
                 (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
             > = BTreeMap::new();
             for ((cid, space, ..), items) in groups {
+                let archive_ctx = ArchiveGroupContext {
+                    session_token: &session_token,
+                    gateway: &gateway,
+                    directory: &directory,
+                    signer: &signer,
+                    space: &space,
+                };
                 match self
-                    .archive_group(
-                        &session_token,
-                        &gateway,
-                        &directory,
-                        &signer,
-                        &space,
-                        &items,
-                        &mut verified_peer_cache,
-                    )
+                    .archive_group(&archive_ctx, &items, &mut verified_peer_cache)
                     .await
                 {
                     Ok((count, dequeued_any)) => {
@@ -5708,17 +5720,19 @@ impl WasmMlsClient {
         first_error.map_or(Ok(flushed), Err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn archive_group(
         &self,
-        session_token: &str,
-        gateway: &Arc<WebArchiveGateway>,
-        directory: &CompositeDirectory,
-        signer: &Arc<WebArchiveSigner>,
-        space: &str,
+        ctx: &ArchiveGroupContext<'_>,
         items: &[(String, QueuedLabyrinthArchivePayload)],
         verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
     ) -> Result<(u32, bool), MLSError> {
+        let ArchiveGroupContext {
+            session_token,
+            gateway,
+            directory,
+            signer,
+            space,
+        } = *ctx;
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
         if !first.expected_member_dids.contains(&first.sender_did) {

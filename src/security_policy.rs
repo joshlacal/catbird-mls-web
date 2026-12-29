@@ -1013,7 +1013,7 @@ const ALLOWED_AUDIO_CODECS: &[&str] = &[
     "mp4a.40.29",
     "pcm",
 ];
-const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/webm;codecs=opus";
+const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/mp4";
 const DEFAULT_SAFE_IMAGE_MIME: &str = "image/jpeg";
 
 /// Validate and canonicalize an audio MIME type against [`ALLOWED_AUDIO_MIMES`].
@@ -2668,10 +2668,7 @@ mod tests {
         let out_audio = sanitize_inbound_media_embed_json(&crafted_audio);
         let parsed_audio: serde_json::Value = serde_json::from_str(&out_audio).unwrap();
         assert_eq!(parsed_audio["embed"]["data"]["blob_id"], "");
-        assert_eq!(
-            parsed_audio["embed"]["data"]["content_type"],
-            "audio/webm;codecs=opus"
-        );
+        assert_eq!(parsed_audio["embed"]["data"]["content_type"], "audio/mp4");
 
         // Malicious blob: blob_id and image/svg+xml MIME in image embed are neutralized
         let crafted_img = serde_json::json!({

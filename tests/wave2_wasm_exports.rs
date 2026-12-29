@@ -4242,10 +4242,7 @@ async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
     assert_eq!(restored_msgs[0].message_id, mid);
     let restored_val: Value = serde_json::from_str(&restored_msgs[0].plaintext_json).unwrap();
     assert_eq!(restored_val["embed"]["data"]["blob_id"], "");
-    assert_eq!(
-        restored_val["embed"]["data"]["content_type"],
-        "audio/webm;codecs=opus"
-    );
+    assert_eq!(restored_val["embed"]["data"]["content_type"], "audio/mp4");
     drop(alice_client);
 
     // Verify retained archive evidence keeps the unmodified authenticated source bytes alongside

@@ -17,6 +17,7 @@
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
 pub(crate) mod interaction_wire;
+pub(crate) mod message_search;
 pub mod protocol;
 pub mod security_policy;
 

@@ -149,6 +149,14 @@ fn deletion_inventory_page(
     Ok((entries, next))
 }
 
+fn is_application_entry(entry_type: &str, body_type: &str, body: &Value, entry: &Value) -> bool {
+    entry_type.ends_with("applicationMessageEntry")
+        || entry_type.ends_with("applicationEntry")
+        || body_type.ends_with("applicationSendBody")
+        || body.get("applicationMessage").is_some()
+        || entry.get("applicationMessage").is_some()
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WasmDidDocCacheMeta {
@@ -9555,27 +9563,10 @@ impl WasmMlsClient {
             .to_owned();
 
         if event_type.ends_with("typingEvent") {
-            let cid = payload
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let sender_did = payload
-                .pointer("/signedTyping/body/actorDid")
-                .or_else(|| payload.get("actorDid"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let is_typing = payload
-                .pointer("/signedTyping/body/isTyping")
-                .or_else(|| payload.get("isTyping"))
-                .and_then(Value::as_bool);
-            return Ok(json!({
-                "eventType": event_type,
-                "conversationId": cid,
-                "applied": 0u32,
-                "usedInlineEntry": false,
-                "typingSenderDid": sender_did,
-                "isTyping": is_typing,
-            }));
+            return Ok(crate::interaction_wire::parse_typing_event_payload(
+                &event_type,
+                payload,
+            ));
         }
         if event_type.ends_with("watermarkEvent") {
             return Ok(json!({
@@ -10132,11 +10123,7 @@ impl WasmMlsClient {
             if bt.ends_with("directRequestAcceptanceBody") {
                 return true;
             }
-            !(et.ends_with("applicationMessageEntry")
-                || et.ends_with("applicationEntry")
-                || bt.ends_with("applicationSendBody")
-                || bd.get("applicationMessage").is_some()
-                || entry.get("applicationMessage").is_some())
+            !is_application_entry(et, bt, bd, entry)
         });
         if has_non_application {
             if let Ok(roster) = self.cached_epoch_roster(&convo.group_id, convo.epoch) {
@@ -10310,11 +10297,8 @@ impl WasmMlsClient {
                     if cand_body_type.ends_with("directRequestAcceptanceBody") {
                         break;
                     }
-                    let cand_is_app = cand_type.ends_with("applicationMessageEntry")
-                        || cand_type.ends_with("applicationEntry")
-                        || cand_body_type.ends_with("applicationSendBody")
-                        || cand_raw_body.get("applicationMessage").is_some()
-                        || cand.get("applicationMessage").is_some();
+                    let cand_is_app =
+                        is_application_entry(cand_type, cand_body_type, cand_raw_body, cand);
                     if !cand_is_app
                         || cand.get("payloadPruned").and_then(Value::as_bool) == Some(true)
                     {
@@ -10640,11 +10624,7 @@ impl WasmMlsClient {
             let body = signed_req.get("body").unwrap_or(signed_req);
             let body_type = body.get("$type").and_then(|v| v.as_str()).unwrap_or("");
             let ts = now_ms();
-            let is_application = entry_type.ends_with("applicationMessageEntry")
-                || entry_type.ends_with("applicationEntry")
-                || body_type.ends_with("applicationSendBody")
-                || body.get("applicationMessage").is_some()
-                || entry.get("applicationMessage").is_some();
+            let is_application = is_application_entry(entry_type, body_type, body, entry);
             if entry_seq <= convo.last_seq && !is_application {
                 // A replayed control entry must not reapply its effects.
                 continue;

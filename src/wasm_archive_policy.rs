@@ -640,20 +640,7 @@ impl ParsedArchiveFrame {
     }
 
     pub(crate) fn tightens_policy(&self) -> bool {
-        let Some(Value::Object(obj)) = &self.value else {
-            return true;
-        };
-        if let Some(no_backup) = obj.get("noBackup") {
-            if no_backup.as_bool() != Some(false) {
-                return true;
-            }
-        }
-        if let Some(change) = obj.get("historyBackupChange") {
-            if change.as_bool() != Some(true) {
-                return true;
-            }
-        }
-        false
+        crate::security_policy::value_tightens_policy(self.value.as_ref())
     }
 
     pub(crate) fn no_backup(&self) -> bool {
@@ -691,10 +678,6 @@ pub(crate) fn is_frame_no_backup(frame_json: &str) -> bool {
     ParsedArchiveFrame::parse(frame_json).no_backup()
 }
 
-fn frame_no_backup(frame_json: &str) -> bool {
-    ParsedArchiveFrame::parse(frame_json).no_backup()
-}
-
 fn referenced_message_id(value: &Value) -> Option<&str> {
     [
         "/reaction/messageId",
@@ -726,7 +709,7 @@ fn target_no_backup_for_value(
                 && target.message_id == target_id
                 && target.seq > 0
             {
-                return Ok(frame_no_backup(&target.labyrinth_frame_json)
+                return Ok(is_frame_no_backup(&target.labyrinth_frame_json)
                     || !enabled_at_seq(tx, conversation_id, target.seq)?);
             }
         }

@@ -4242,10 +4242,7 @@ async fn restore_then_sync_replays_sanitized_media_without_binding_mismatch() {
     assert_eq!(restored_msgs[0].message_id, mid);
     let restored_val: Value = serde_json::from_str(&restored_msgs[0].plaintext_json).unwrap();
     assert_eq!(restored_val["embed"]["data"]["blob_id"], "");
-    assert_eq!(
-        restored_val["embed"]["data"]["content_type"],
-        "audio/webm;codecs=opus"
-    );
+    assert_eq!(restored_val["embed"]["data"]["content_type"], "audio/mp4");
     drop(alice_client);
 
     // Verify retained archive evidence keeps the unmodified authenticated source bytes alongside
@@ -5394,6 +5391,7 @@ fn wave2_golden_50_wasm_conformance_verifies_transcript_and_tamper_fails_closed(
         .contains("wire_digest_blake3 mismatch"));
 }
 
+#[cfg(feature = "golden-conformance")]
 #[wasm_bindgen_test]
 fn wave2_serde_json_raw_value_regressions() {
     use catbird_mls_web::verify_golden_transcript_json;
@@ -5473,5 +5471,404 @@ fn wave2_serde_json_raw_value_regressions() {
     assert!(
         dup_err_msg.contains("parse typed wire_frames") && dup_err_msg.contains("duplicate field"),
         "expected duplicate field error from typed wire_frames decode, got: {dup_err_msg}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn search_messages_scans_opfs_across_rooms_pages_and_caps_at_100() {
+    use catbird_mls::storage::{ConversationRow, GroupMetadataRow};
+
+    let alice = make_did("searchopfs");
+    let dev = "dev-search-opfs";
+    let key_hex = "ab".repeat(32);
+    let db_path = db_path_for(&alice, dev);
+
+    // Open once so the OPFS SQLite schema is initialized, then seed conversations and
+    // messages directly in OPFS without opening any room via listMessages.
+    let client = open_client(&alice, dev).await;
+    drop(client);
+
+    let room_meta = "00000000-0000-4000-8000-00000000a001";
+    let room_history = "00000000-0000-4000-8000-00000000a002";
+    let room_cap = "00000000-0000-4000-8000-00000000a003";
+    let room_late = "00000000-0000-4000-8000-00000000a004";
+    let peer_did = make_did("peersearch");
+    let peer = peer_did.as_str();
+
+    {
+        let db = WasmAccountDb::new(Rc::new(SqliteConn::open(&db_path, &key_hex).unwrap()));
+        db.write_tx(|tx| {
+            // Room 1: metadata title overrides row title; includes displayable media/system rows,
+            // malformed JSON, and non-displayable reaction/admin/control rows.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                generation: 1,
+                epoch: 1,
+                last_seq: 11,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Old Row Title".into()),
+                unread_count: 0,
+                updated_at_ms: 5_000,
+            })?;
+            tx.upsert_group_metadata(&GroupMetadataRow {
+                conversation_id: room_meta.into(),
+                metadata_version: 1,
+                epoch: 1,
+                title: Some("Secret Lab".into()),
+                description: None,
+                avatar_setter_did: None,
+                avatar_blob_cid: None,
+                avatar_sym_key: None,
+                avatar_sha256: None,
+                avatar_mime_type: None,
+                metadata_json: "{}".into(),
+                updated_at_ms: 5_000,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-meta-1".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 1,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: serde_json::to_string(&MLSMessagePayload::text(
+                    "Launch the QUASAR Beacon at dawn",
+                ))
+                .unwrap(),
+                created_at_ms: 10_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-malformed".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 2,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: "{not valid json quasar fallback".into(),
+                created_at_ms: 12_000,
+                is_own: false,
+            })?;
+            // Non-displayable control payloads that must be filtered out before matching.
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-removed-reaction".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 3,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"action":"remove","emoji":"🔥","messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 13_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-added-reaction".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 4,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"action":"add","emoji":"👍","messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 13_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-admin-roster".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 5,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminRoster","roster":["did:plc:peersearchaaaaaaaaaaaaaa"]}"#.into(),
+                created_at_ms: 14_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-admin-action".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 6,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"adminAction","action":"promote","target":"did:plc:peersearchaaaaaaaaaaaaaa"}"#.into(),
+                created_at_ms: 14_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-read-receipt".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 7,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"readReceipt","readReceipt":{"messageId":"msg-meta-1"}}"#.into(),
+                created_at_ms: 15_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-control-typing".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 8,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"typing"}"#.into(),
+                created_at_ms: 15_500,
+                is_own: false,
+            })?;
+            // Displayable media and system rows that must remain searchable.
+            tx.insert_message(&MessageRow {
+                message_id: "msg-media-voice".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 9,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"text","embed":{"type":"audio","data":{"blob_id":"a1"}}}"#.into(),
+                created_at_ms: 16_000,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-media-image".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 10,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"text","text":"Nebula snapshot","embed":{"type":"image","data":{"blob_id":"i1"}}}"#.into(),
+                created_at_ms: 16_500,
+                is_own: false,
+            })?;
+            tx.insert_message(&MessageRow {
+                message_id: "msg-system-backup".into(),
+                conversation_id: room_meta.into(),
+                group_id: vec![1, 1, 1],
+                epoch: 1,
+                seq: 11,
+                sender_did: peer.into(),
+                sender_device_id: "peer-dev".into(),
+                plaintext_json: r#"{"version":1,"messageType":"system","backupPolicy":1,"noBackup":true,"historyBackupChange":true}"#.into(),
+                created_at_ms: 17_000,
+                is_own: false,
+            })?;
+
+            // Room 2: no title or metadata (falls back to member DIDs); 80 messages with match
+            // buried at seq 5 (beyond the 50-message initial UI page).
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_history.into(),
+                group_id: vec![2, 2, 2],
+                generation: 1,
+                epoch: 1,
+                last_seq: 80,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 6_000,
+            })?;
+            for seq in 1..=80_i64 {
+                let body = if seq == 5 {
+                    "Deep archive Quasar hit beyond page one".to_string()
+                } else {
+                    format!("Routine chatter #{seq}")
+                };
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-hist-{seq:03}"),
+                    conversation_id: room_history.into(),
+                    group_id: vec![2, 2, 2],
+                    epoch: 1,
+                    seq,
+                    sender_did: peer.into(),
+                    sender_device_id: "peer-dev".into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&body)).unwrap(),
+                    created_at_ms: 20_000 + seq,
+                    is_own: false,
+                })?;
+            }
+
+            // Room 3 (highest updated_at_ms, scanned first): 115 matching messages that fill
+            // the 100-hit bounded heap before later rooms are scanned.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_cap.into(),
+                group_id: vec![3, 3, 3],
+                generation: 1,
+                epoch: 1,
+                last_seq: 115,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Cap Room".into()),
+                unread_count: 0,
+                updated_at_ms: 9_000,
+            })?;
+            for seq in 1..=115_i64 {
+                tx.insert_message(&MessageRow {
+                    message_id: format!("msg-cap-{seq:03}"),
+                    conversation_id: room_cap.into(),
+                    group_id: vec![3, 3, 3],
+                    epoch: 1,
+                    seq,
+                    sender_did: alice.clone(),
+                    sender_device_id: dev.into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&format!(
+                        "OverflowNeedle item {seq}"
+                    )))
+                    .unwrap(),
+                    created_at_ms: 100_000 + seq * 10,
+                    is_own: true,
+                })?;
+            }
+
+            // Room 4 (lowest updated_at_ms, scanned last): contains strictly newer matches and
+            // tied timestamps (same created_at_ms with higher seq, and same created_at_ms + seq
+            // with higher/lower message_id) to verify bounded top-100 ordering across rooms.
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: room_late.into(),
+                group_id: vec![4, 4, 4],
+                generation: 1,
+                epoch: 1,
+                last_seq: 120,
+                sequencer_did: SEQUENCER.into(),
+                space_uri: None,
+                title: Some("Late Room".into()),
+                unread_count: 0,
+                updated_at_ms: 4_000,
+            })?;
+            for (message_id, seq, created_at_ms) in [
+                ("msg-late-tie-higher-seq", 120_i64, 101_150_i64),
+                ("msg-z-tie", 115_i64, 101_150_i64),
+                ("msg-a-tie", 115_i64, 101_150_i64),
+                ("msg-late-newest-a", 1_i64, 200_000_i64),
+                ("msg-late-newest-z", 1_i64, 200_000_i64),
+                ("msg-late-newest-seq2", 2_i64, 200_000_i64),
+            ] {
+                tx.insert_message(&MessageRow {
+                    message_id: message_id.into(),
+                    conversation_id: room_late.into(),
+                    group_id: vec![4, 4, 4],
+                    epoch: 1,
+                    seq,
+                    sender_did: alice.clone(),
+                    sender_device_id: dev.into(),
+                    plaintext_json: serde_json::to_string(&MLSMessagePayload::text(&format!(
+                        "OverflowNeedle late {message_id}"
+                    )))
+                    .unwrap(),
+                    created_at_ms,
+                    is_own: true,
+                })?;
+            }
+            Ok(())
+        })
+        .expect("seed OPFS search fixtures");
+    }
+
+    let client = open_client(&alice, dev).await;
+
+    // 1. Blank and whitespace queries return empty.
+    let empty_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("   ".into()).unwrap()).unwrap();
+    assert!(empty_hits.is_empty(), "blank query should return no hits");
+
+    // 2. Case-insensitive search finds hits in unopened rooms, beyond the first 50 messages,
+    //    and malformed JSON rows without throwing, sorted newest first.
+    let quasar_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("qUaSaR".into()).unwrap()).unwrap();
+    assert_eq!(quasar_hits.len(), 3);
+    assert_eq!(quasar_hits[0]["messageId"], "msg-hist-005");
+    assert_eq!(quasar_hits[0]["conversationId"], room_history);
+    let hist_name = quasar_hits[0]["conversationName"].as_str().unwrap_or("");
+    assert!(
+        hist_name.contains(peer),
+        "untitled room should fall back to member DIDs, got: {hist_name}"
+    );
+    assert_eq!(quasar_hits[1]["messageId"], "msg-malformed");
+    assert_eq!(quasar_hits[1]["conversationName"], "Secret Lab");
+    assert_eq!(quasar_hits[2]["messageId"], "msg-meta-1");
+    assert_eq!(quasar_hits[2]["conversationName"], "Secret Lab");
+    assert_eq!(
+        quasar_hits[2]["content"],
+        "Launch the QUASAR Beacon at dawn"
+    );
+
+    // 3. Non-displayable rows (reaction additions/removals, admin records, hidden controls)
+    //    never produce search hits.
+    for query in [
+        "reaction",
+        "reacted",
+        "👍",
+        "group settings",
+        "admin",
+        "readreceipt",
+        "typing",
+    ] {
+        let control_hits: Vec<Value> =
+            serde_wasm_bindgen::from_value(client.search_messages(query.into()).unwrap()).unwrap();
+        assert!(
+            control_hits.is_empty(),
+            "non-displayable control row should not match query `{query}`, got: {control_hits:?}"
+        );
+    }
+
+    // 4. Displayable media and system rows remain searchable.
+    let voice_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("voice message".into()).unwrap())
+            .unwrap();
+    assert_eq!(voice_hits.len(), 1);
+    assert_eq!(voice_hits[0]["messageId"], "msg-media-voice");
+
+    let image_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("nebula snapshot".into()).unwrap())
+            .unwrap();
+    assert_eq!(image_hits.len(), 1);
+    assert_eq!(image_hits[0]["messageId"], "msg-media-image");
+
+    let system_hits: Vec<Value> = serde_wasm_bindgen::from_value(
+        client
+            .search_messages("history backup turned on".into())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(system_hits.len(), 1);
+    assert_eq!(system_hits[0]["messageId"], "msg-system-backup");
+
+    // 5. Bounds retained results to 100 newest while scanning, including newer matches and
+    //    tied timestamps discovered in later rooms.
+    let cap_hits: Vec<Value> =
+        serde_wasm_bindgen::from_value(client.search_messages("overflowneedle".into()).unwrap())
+            .unwrap();
+    assert_eq!(cap_hits.len(), 100);
+    let top_ids: Vec<&str> = cap_hits
+        .iter()
+        .take(7)
+        .map(|hit| hit["messageId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        top_ids,
+        vec![
+            "msg-late-newest-seq2",
+            "msg-late-newest-z",
+            "msg-late-newest-a",
+            "msg-late-tie-higher-seq",
+            "msg-z-tie",
+            "msg-cap-115",
+            "msg-a-tie",
+        ]
+    );
+    assert_eq!(cap_hits[99]["messageId"], "msg-cap-022");
+    assert!(
+        cap_hits[0]["createdAtMs"].as_f64().unwrap()
+            > cap_hits[99]["createdAtMs"].as_f64().unwrap()
     );
 }

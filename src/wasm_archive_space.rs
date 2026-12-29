@@ -12,6 +12,7 @@
 //!   CIDv1 raw SHA-256 blob verification, and monotonic `D-5` `writer_rev_floors`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use atproto_spaces::{
     did_resolver::DidDocument,
@@ -23,7 +24,10 @@ use atproto_spaces::{
         ACCEPT_SIGNATURE_HEADER, COMMIT_MAC_HEADER, RECORD_MAC_HEADER, SIGNATURE_HEADER,
         SIGNATURE_INPUT_HEADER,
     },
-    star::{read_star_repo_authenticated, validate_canonical_dagcbor_record, ParsedStarRepo},
+    star::{
+        read_star_repo_authenticated, validate_canonical_dagcbor_record, ParsedStarRepo,
+        VerifiedStarRecord,
+    },
     sync_engine::WriterSyncState,
     tokens::{verify_space_token, SpaceKeyResolver, SpaceTokenKind, SpaceVerifyingKey},
     SpaceUri,
@@ -35,6 +39,7 @@ use catbird_mls::labyrinth::space::{thread_placement_key, ThreadPlacement};
 use catbird_mls::labyrinth::{LabyrinthSpaceRequest, LabyrinthSpaceResponse};
 use catbird_mls::storage::driver_wasm::WasmSqlBackend as _;
 use catbird_mls::MLSError;
+use futures_util::stream::{self, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +57,8 @@ const MAX_BODY: usize = catbird_mls::labyrinth::space::MAX_SPACE_XRPC_RESPONSE_B
 const MAX_INVENTORY_PAGES: usize = 1_000;
 const MAX_INVENTORY_WRITERS: usize = 100_000;
 const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_SPACE_READS: usize = 6;
+const CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
 const SPACE_DENIAL_TYP: &str = "catbird-space-denial+jwt";
 const SPACE_DENIAL_REASON: &str = "notActiveMember";
 const SPACE_DENIAL_MAX_LIFETIME_SECS: u64 = 60;
@@ -85,7 +92,7 @@ struct ReadContext {
     writer_pds: Option<String>,
     personal: bool,
     kem_key: Option<String>,
-    credential: Credential,
+    credential: Rc<Credential>,
 }
 
 struct AuthorityKeys<'a> {
@@ -289,10 +296,14 @@ impl WebArchiveGateway {
             if let Some(content_type) = request.content_type {
                 headers.push(("content-type".into(), content_type));
             }
-            return self
+            let response = self
                 .pds_space_http(&request.method, &request.path, headers, request.body)
                 .await
-                .and_then(bounded);
+                .and_then(bounded)?;
+            if request.method == "POST" {
+                self.verified_inventories.borrow_mut().clear();
+            }
+            return Ok(response);
         }
         if request.method != "GET" || request.body.is_some() {
             return Err("wasm_space_invalid_read_method".into());
@@ -341,6 +352,31 @@ impl WebArchiveGateway {
         } else if space.space_type != "blue.catbird.partridge.conversation" {
             return Err("wasm_space_unsupported_space_type".into());
         }
+        // Serve verified conversation snapshots immediately without live DID lookups when
+        // both the verified inventory and a live cached Space credential are present.
+        if !personal
+            && space.space_type == "blue.catbird.partridge.conversation"
+            && matches!(request.nsid.as_str(), GET_RECORD | LIST_RECORDS)
+            && self.inventory_verified(&space)
+        {
+            if let Some(expires_at) = self.cached_space_credential_expires_at(&space, false) {
+                let mut cached = LabyrinthSpaceResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    headers: vec![],
+                    body: vec![],
+                };
+                if request.nsid == GET_RECORD {
+                    self.release_verified_inventory_record(&space, &writer, &params, &mut cached)?;
+                } else {
+                    self.release_verified_inventory_records(&space, &writer, &params, &mut cached)?;
+                }
+                if expires_at <= now_secs() {
+                    return Err("wasm_space_credential_expired".into());
+                }
+                return bounded(cached);
+            }
+        }
         let authority = self.space_document(&space.authority).await?;
         let authority_kem = authority.atproto_kem_did_key.clone();
         let (kem_key, writer_pds) = if writer == authority.id {
@@ -366,7 +402,7 @@ impl WebArchiveGateway {
             writer_pds,
             personal,
             kem_key,
-            credential,
+            credential: Rc::new(credential),
         };
         if context.space.space_type == "blue.catbird.partridge.conversation"
             && matches!(request.nsid.as_str(), GET_RECORD | LIST_RECORDS)
@@ -400,9 +436,19 @@ impl WebArchiveGateway {
                     body: vec![],
                 };
                 if request.nsid == GET_RECORD {
-                    self.release_verified_inventory_record(&context, &params, &mut cached)?;
+                    self.release_verified_inventory_record(
+                        &context.space,
+                        &context.writer,
+                        &params,
+                        &mut cached,
+                    )?;
                 } else {
-                    self.release_verified_inventory_records(&context, &params, &mut cached)?;
+                    self.release_verified_inventory_records(
+                        &context.space,
+                        &context.writer,
+                        &params,
+                        &mut cached,
+                    )?;
                 }
                 self.space_credential_live(&context)?;
                 return bounded(cached);
@@ -503,6 +549,7 @@ impl WebArchiveGateway {
                         negotiated
                             .as_ref()
                             .ok_or("wasm_space_missing_request_secret")?,
+                        !params.contains_key("cursor"),
                     )
                     .await?;
                 self.observe_writer_rev(&context.space.raw, &context.writer, &head.rev)?;
@@ -645,10 +692,11 @@ impl WebArchiveGateway {
             .mint_ds_auth_token(&self.session_token, nsid)
             .await
             .map_err(|e| e.to_string())?;
+        let url = format!("{}/xrpc/{nsid}", self.client.ds_base());
         let req = self
             .client
             .http
-            .post(format!("{}/xrpc/{nsid}", self.client.ds_base()))
+            .post(&url)
             .bearer_auth(token)
             .header("content-type", "application/json")
             .body(body);
@@ -821,7 +869,7 @@ impl WebArchiveGateway {
             .await?
         {
             Ok(fresh_cred) => {
-                context.credential = fresh_cred;
+                context.credential = Rc::new(fresh_cred);
                 Ok(Ok(()))
             }
             Err(denied) => Ok(Err(denied)),
@@ -858,13 +906,26 @@ impl WebArchiveGateway {
         self.client.space_credential_cache.borrow_mut().remove(&key);
     }
 
+    fn cached_space_credential_expires_at(&self, space: &SpaceUri, personal: bool) -> Option<u64> {
+        let cache_key = self.space_credential_cache_key(space, personal);
+        let now = now_secs();
+        let cache = self.client.space_credential_cache.borrow();
+        let cached = cache.get(&cache_key)?;
+        if now.saturating_add(CREDENTIAL_SAFETY_MARGIN_SECS) < cached.expires_at
+            && P256SecretKey::from_slice(cached.key_bytes.as_ref()).is_ok()
+        {
+            Some(cached.expires_at)
+        } else {
+            None
+        }
+    }
+
     async fn space_credential(
         &self,
         space: &SpaceUri,
         personal: bool,
         authority: DidDocument,
     ) -> Result<Result<(Credential, bool), LabyrinthSpaceResponse>, String> {
-        const CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
         let cache_key = self.space_credential_cache_key(space, personal);
         let now = now_secs();
         if let Some(cached) = self
@@ -902,7 +963,6 @@ impl WebArchiveGateway {
         personal: bool,
         authority: DidDocument,
     ) -> Result<Result<Credential, LabyrinthSpaceResponse>, String> {
-        const CREDENTIAL_SAFETY_MARGIN_SECS: u64 = 30;
         const MAX_CACHED_SPACE_CREDENTIALS: usize = 128;
         let (key, key_bytes) = Self::space_key()?;
         let kid = encode_p256_did_key(&key.public_key());
@@ -1485,24 +1545,52 @@ impl WebArchiveGateway {
 
         let mut verified = VerifiedArchiveInventory::default();
         let mut verified_bytes = 0usize;
-        for row in &active_repos {
-            context.writer = row.did.clone();
-            context.kem_key = if row.did == authority {
-                authority_kem.clone()
-            } else {
-                self.space_document(&row.did).await?.atproto_kem_did_key
-            };
-            let (records, writer_bytes) = self.verify_inventory_writer(context, row).await?;
+        let base_space = context.space.clone();
+        let base_personal = context.personal;
+        let base_credential = Rc::clone(&context.credential);
+        let mut writer_stream = stream::iter(active_repos.iter())
+            .map(|row| {
+                let authority = authority.clone();
+                let authority_kem = authority_kem.clone();
+                let space = base_space.clone();
+                let credential = Rc::clone(&base_credential);
+                async move {
+                    let kem_key = if row.did == authority {
+                        authority_kem
+                    } else {
+                        self.space_document(&row.did).await?.atproto_kem_did_key
+                    };
+                    let writer_ctx = ReadContext {
+                        space,
+                        writer: row.did.clone(),
+                        writer_pds: None,
+                        personal: base_personal,
+                        kem_key,
+                        credential,
+                    };
+                    let (records, writer_bytes) =
+                        self.verify_inventory_writer(&writer_ctx, row).await?;
+                    Ok::<(String, Vec<VerifiedArchiveRecord>, usize), String>((
+                        row.did.clone(),
+                        records,
+                        writer_bytes,
+                    ))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_SPACE_READS);
+        while let Some(result) = writer_stream.next().await {
+            let (did, records, writer_bytes) = result?;
             verified_bytes = verified_bytes
                 .checked_add(writer_bytes)
                 .ok_or("wasm_space_inventory_cache_bytes_overflow")?;
             if verified_bytes > MAX_INVENTORY_BYTES {
                 return Err("wasm_space_inventory_cache_bytes_exceeded".into());
             }
-            if verified.writers.insert(row.did.clone(), records).is_some() {
+            if verified.writers.insert(did, records).is_some() {
                 return Err("wasm_space_inventory_duplicate_writer".into());
             }
         }
+        drop(writer_stream);
         self.verified_inventories
             .borrow_mut()
             .insert(context.space.raw.clone(), verified);
@@ -1524,7 +1612,7 @@ impl WebArchiveGateway {
 
     async fn verify_inventory_writer(
         &self,
-        context: &mut ReadContext,
+        context: &ReadContext,
         row: &ActiveInventoryRepo,
     ) -> Result<(Vec<VerifiedArchiveRecord>, usize), String> {
         let expected_data = row.data;
@@ -1574,6 +1662,7 @@ impl WebArchiveGateway {
                 ops_negotiated
                     .as_ref()
                     .ok_or("wasm_space_missing_request_secret")?,
+                true,
             )
             .await?;
         if head.rev != row.repo_rev || head.data.as_slice() != expected_data.as_slice() {
@@ -1586,46 +1675,14 @@ impl WebArchiveGateway {
             if !coordinates.insert((record.collection.clone(), record.rkey.clone())) {
                 return Err("wasm_space_inventory_duplicate_record".into());
             }
-            let get_params = BTreeMap::from([
-                ("space".into(), context.space.raw.clone()),
-                ("repo".into(), row.did.clone()),
-                ("collection".into(), record.collection.clone()),
-                ("rkey".into(), record.rkey.clone()),
-            ]);
-            let (record_response, record_negotiated) = self
-                .space_read(
-                    context,
-                    GET_RECORD,
-                    &query_path(GET_RECORD, &get_params),
-                    vec![],
-                    Some(MacProfile::Record),
-                )
-                .await?;
-            require_success(&record_response, "inventory getRecord")?;
-            let (full, value) = verify_record(
-                context,
-                &get_params,
-                &record_response,
-                record_negotiated
-                    .as_ref()
-                    .ok_or("wasm_space_missing_request_secret")?,
-            )?;
-            let cid = record.cid.to_string();
-            if full.cid.as_str() != cid {
-                return Err("wasm_space_inventory_record_cid_mismatch".into());
-            }
+            let (verified_record, record_bytes) = decode_verified_star_record(record)?;
             cached_bytes = cached_bytes
-                .checked_add(record_response.body.len())
-                .and_then(|size| size.checked_add(record.collection.len()))
-                .and_then(|size| size.checked_add(record.rkey.len()))
-                .and_then(|size| size.checked_add(cid.len()))
+                .checked_add(record_bytes)
                 .ok_or("wasm_space_inventory_cache_bytes_overflow")?;
-            records.push(VerifiedArchiveRecord {
-                collection: record.collection,
-                rkey: record.rkey,
-                cid,
-                value,
-            });
+            if cached_bytes > MAX_INVENTORY_BYTES {
+                return Err("wasm_space_inventory_cache_bytes_exceeded".into());
+            }
+            records.push(verified_record);
         }
         records.sort_by(|left, right| {
             (&left.collection, &left.rkey).cmp(&(&right.collection, &right.rkey))
@@ -1635,7 +1692,8 @@ impl WebArchiveGateway {
 
     fn release_verified_inventory_record(
         &self,
-        context: &ReadContext,
+        space: &SpaceUri,
+        writer: &str,
         params: &BTreeMap<String, String>,
         response: &mut LabyrinthSpaceResponse,
     ) -> Result<(), String> {
@@ -1649,9 +1707,9 @@ impl WebArchiveGateway {
         let collection = required(params, "collection")?;
         let rkey = required(params, "rkey")?;
         let inventory = inventories
-            .get(&context.space.raw)
+            .get(&space.raw)
             .ok_or("wasm_space_inventory_snapshot_missing")?;
-        let record = inventory.writers.get(&context.writer).and_then(|records| {
+        let record = inventory.writers.get(writer).and_then(|records| {
             records
                 .iter()
                 .find(|record| record.collection == collection && record.rkey == rkey)
@@ -1664,9 +1722,8 @@ impl WebArchiveGateway {
             .map_err(|error| format!("wasm_space_encode_record_absence: {error}"))?;
             return Ok(());
         };
-        let uri = context
-            .space
-            .record_uri(&context.writer, collection, rkey)
+        let uri = space
+            .record_uri(writer, collection, rkey)
             .map_err(|error| format!("wasm_space_record_coordinates: {error}"))?;
         response.body = serde_json::to_vec(&serde_json::json!({
             "uri": uri,
@@ -1679,7 +1736,8 @@ impl WebArchiveGateway {
 
     fn release_verified_inventory_records(
         &self,
-        context: &ReadContext,
+        space: &SpaceUri,
+        writer: &str,
         params: &BTreeMap<String, String>,
         response: &mut LabyrinthSpaceResponse,
     ) -> Result<(), String> {
@@ -1693,11 +1751,11 @@ impl WebArchiveGateway {
         }
         let inventories = self.verified_inventories.borrow();
         let inventory = inventories
-            .get(&context.space.raw)
+            .get(&space.raw)
             .ok_or("wasm_space_inventory_snapshot_missing")?;
         let records = inventory
             .writers
-            .get(&context.writer)
+            .get(writer)
             .map(Vec::as_slice)
             .unwrap_or_default();
         let limit = params
@@ -1778,7 +1836,12 @@ impl WebArchiveGateway {
         response: &mut LabyrinthSpaceResponse,
     ) -> Result<(), String> {
         if context.space.space_type == "blue.catbird.partridge.conversation" {
-            return self.release_verified_inventory_records(context, params, response);
+            return self.release_verified_inventory_records(
+                &context.space,
+                &context.writer,
+                params,
+                response,
+            );
         }
         let page: ListedPage = decode(&response.body, "listRecords envelope")?;
         let limit = params
@@ -1797,7 +1860,6 @@ impl WebArchiveGateway {
             _ => return Err("wasm_space_invalid_exclude_values".into()),
         };
         let mut seen = BTreeSet::new();
-        let mut authenticated = Vec::with_capacity(page.records.len());
         for stub in &page.records {
             let expected_uri = context
                 .space
@@ -1833,30 +1895,39 @@ impl WebArchiveGateway {
             {
                 return Err("wasm_space_list_coordinate_mismatch".into());
             }
-            let get_params = BTreeMap::from([
-                ("space".into(), context.space.raw.clone()),
-                ("repo".into(), context.writer.clone()),
-                ("collection".into(), stub.collection.clone()),
-                ("rkey".into(), stub.rkey.clone()),
-            ]);
-            let path = query_path(GET_RECORD, &get_params);
-            let (record_response, negotiated) = self
-                .space_read(context, GET_RECORD, &path, vec![], Some(MacProfile::Record))
-                .await?;
-            require_success(&record_response, "listed getRecord")?;
-            let (full, value) = verify_record(
-                context,
-                &get_params,
-                &record_response,
-                negotiated
-                    .as_ref()
-                    .ok_or("wasm_space_missing_request_secret")?,
-            )?;
-            if full.cid.as_str() != stub.cid {
-                return Err("wasm_space_list_cid_mismatch".into());
-            }
-            authenticated.push((full, value));
         }
+        let mut authenticated = Vec::with_capacity(page.records.len());
+        let mut fetch_stream = stream::iter(page.records.iter())
+            .map(|stub| async move {
+                let get_params = BTreeMap::from([
+                    ("space".into(), context.space.raw.clone()),
+                    ("repo".into(), context.writer.clone()),
+                    ("collection".into(), stub.collection.clone()),
+                    ("rkey".into(), stub.rkey.clone()),
+                ]);
+                let path = query_path(GET_RECORD, &get_params);
+                let (record_response, negotiated) = self
+                    .space_read(context, GET_RECORD, &path, vec![], Some(MacProfile::Record))
+                    .await?;
+                require_success(&record_response, "listed getRecord")?;
+                let (full, value) = verify_record(
+                    context,
+                    &get_params,
+                    &record_response,
+                    negotiated
+                        .as_ref()
+                        .ok_or("wasm_space_missing_request_secret")?,
+                )?;
+                if full.cid.as_str() != stub.cid {
+                    return Err("wasm_space_list_cid_mismatch".into());
+                }
+                Ok::<(GetRecordOutput, Value), String>((full, value))
+            })
+            .buffered(MAX_CONCURRENT_SPACE_READS);
+        while let Some(result) = fetch_stream.next().await {
+            authenticated.push(result?);
+        }
+        drop(fetch_stream);
         let full_page: ListRecordsOutput = decode(&response.body, "listRecords values")?;
         let mut records = Vec::with_capacity(authenticated.len());
         for ((listed, (verified, value)), stub) in full_page
@@ -1897,6 +1968,7 @@ impl WebArchiveGateway {
         context: &ReadContext,
         response: &mut LabyrinthSpaceResponse,
         negotiated: &NegotiatedMacSecret,
+        initial_cursor_is_none: bool,
     ) -> Result<Commit, String> {
         let requested_head: CommitEnvelope = decode(&response.body, "listRepoOps commit envelope")?;
         check_cursor(requested_head.cursor.as_deref())?;
@@ -1926,46 +1998,55 @@ impl WebArchiveGateway {
         let mut cursor: Option<String> = None;
         let mut cursors = BTreeSet::new();
         let mut total_bytes = 0usize;
-        for _ in 0..50 {
-            let mut params = BTreeMap::from([
-                ("space".into(), context.space.raw.clone()),
-                ("repo".into(), context.writer.clone()),
-                ("excludeValues".into(), "true".into()),
-                ("limit".into(), "1000".into()),
-            ]);
-            if let Some(cursor) = &cursor {
-                params.insert("cursor".into(), cursor.clone());
-            }
-            let (page_response, page_negotiated) = self
-                .space_read(
-                    context,
-                    LIST_OPS,
-                    &query_path(LIST_OPS, &params),
-                    vec![],
-                    Some(MacProfile::Commit),
-                )
-                .await?;
-            require_success(&page_response, "listRepoOps replay")?;
-            total_bytes += page_response.body.len();
+        for page_idx in 0..50 {
+            let fetched_page = if page_idx == 0 && initial_cursor_is_none {
+                None
+            } else {
+                let mut params = BTreeMap::from([
+                    ("space".into(), context.space.raw.clone()),
+                    ("repo".into(), context.writer.clone()),
+                    ("excludeValues".into(), "true".into()),
+                    ("limit".into(), "1000".into()),
+                ]);
+                if let Some(cursor) = &cursor {
+                    params.insert("cursor".into(), cursor.clone());
+                }
+                let (page_response, page_negotiated) = self
+                    .space_read(
+                        context,
+                        LIST_OPS,
+                        &query_path(LIST_OPS, &params),
+                        vec![],
+                        Some(MacProfile::Commit),
+                    )
+                    .await?;
+                require_success(&page_response, "listRepoOps replay")?;
+                Some((page_response, page_negotiated))
+            };
+            let (page_response_ref, page_negotiated_ref, already_verified_commit) =
+                match &fetched_page {
+                    Some((resp, neg)) => (
+                        resp,
+                        neg.as_ref().ok_or("wasm_space_missing_request_secret")?,
+                        false,
+                    ),
+                    None => (&*response, negotiated, true),
+                };
+            total_bytes += page_response_ref.body.len();
             if total_bytes > 64 * 1024 * 1024 {
                 return Err("wasm_space_ops_replay_bytes_exceeded".into());
             }
             let envelope: CommitEnvelope =
-                decode(&page_response.body, "listRepoOps replay envelope")?;
+                decode(&page_response_ref.body, "listRepoOps replay envelope")?;
             if let Some(commit) = &envelope.commit {
                 if envelope.cursor.is_some() {
                     return Err("wasm_space_commit_before_oplog_head".into());
                 }
-                verify_commit(
-                    context,
-                    &page_response,
-                    page_negotiated
-                        .as_ref()
-                        .ok_or("wasm_space_missing_request_secret")?,
-                    commit,
-                )?;
+                if !already_verified_commit {
+                    verify_commit(context, page_response_ref, page_negotiated_ref, commit)?;
+                }
             }
-            let page: OpsPage = decode(&page_response.body, "listRepoOps replay coordinates")?;
+            let page: OpsPage = decode(&page_response_ref.body, "listRepoOps replay coordinates")?;
             if page.ops.len() > 1000 {
                 return Err("wasm_space_ops_limit_exceeded".into());
             }
@@ -2079,6 +2160,38 @@ impl WebArchiveGateway {
         }
         Err("wasm_space_oplog_page_limit_exceeded".into())
     }
+}
+
+pub(crate) fn decode_verified_star_record(
+    record: VerifiedStarRecord,
+) -> Result<(VerifiedArchiveRecord, usize), String> {
+    validate_canonical_dagcbor_record(&record.record_dagcbor)
+        .map_err(|e| format!("wasm_space_invalid_star_record: {e}"))?;
+    if compute_dagcbor_cid(&record.record_dagcbor) != record.cid {
+        return Err("wasm_space_inventory_record_cid_mismatch".into());
+    }
+    let decoded: petrel_core::Value = petrel_core::from_dag_cbor(&record.record_dagcbor)
+        .map_err(|e| format!("wasm_space_decode_star_record: {e}"))?;
+    let json_bytes = petrel_core::to_json(&decoded)
+        .map_err(|e| format!("wasm_space_encode_star_record_json: {e}"))?;
+    let value: Value = serde_json::from_slice(&json_bytes)
+        .map_err(|e| format!("wasm_space_parse_star_record_json: {e}"))?;
+    let cid = record.cid.to_string();
+    let cached_bytes = json_bytes
+        .len()
+        .checked_add(record.collection.len())
+        .and_then(|size| size.checked_add(record.rkey.len()))
+        .and_then(|size| size.checked_add(cid.len()))
+        .ok_or("wasm_space_inventory_cache_bytes_overflow")?;
+    Ok((
+        VerifiedArchiveRecord {
+            collection: record.collection,
+            rkey: record.rkey,
+            cid,
+            value,
+        },
+        cached_bytes,
+    ))
 }
 
 fn verify_record(
@@ -2380,8 +2493,9 @@ pub(crate) fn map_inventory_error(error: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_space_not_found, map_inventory_error};
-    use catbird_mls::labyrinth::LabyrinthSpaceResponse;
+    use super::*;
+    use atproto_spaces::star::VerifiedStarRecord;
+    use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     fn space_response(status: u16, body: &str) -> LabyrinthSpaceResponse {
@@ -2429,5 +2543,335 @@ mod tests {
             200,
             r#"{"error":"SpaceNotFound"}"#,
         )));
+    }
+
+    #[wasm_bindgen_test]
+    fn decode_verified_star_record_validates_cbor_and_cid() {
+        let json_val = serde_json::json!({
+            "$type": "blue.catbird.partridge.batch",
+            "seq": 42,
+            "payload": { "$bytes": "AQIDBA" },
+        });
+        let petrel_val: petrel_core::Value =
+            serde_json::from_value(json_val.clone()).expect("valid ATProto value");
+        let dagcbor = petrel_core::to_dag_cbor(&petrel_val).expect("canonical DAG-CBOR");
+        let cid = compute_dagcbor_cid(&dagcbor);
+
+        let record = VerifiedStarRecord {
+            path: "blue.catbird.partridge.batch/rec1".into(),
+            collection: "blue.catbird.partridge.batch".into(),
+            rkey: "rec1".into(),
+            cid,
+            record_dagcbor: dagcbor.clone(),
+        };
+        let (verified, bytes) = decode_verified_star_record(record).expect("valid STAR record");
+        assert_eq!(verified.collection, "blue.catbird.partridge.batch");
+        assert_eq!(verified.rkey, "rec1");
+        assert_eq!(verified.cid, cid.to_string());
+        assert_eq!(verified.value, json_val);
+        assert!(bytes > 0);
+
+        // Tampered record bytes must fail CID verification.
+        let mut tampered = dagcbor.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let err = decode_verified_star_record(VerifiedStarRecord {
+            path: "blue.catbird.partridge.batch/rec1".into(),
+            collection: "blue.catbird.partridge.batch".into(),
+            rkey: "rec1".into(),
+            cid,
+            record_dagcbor: tampered,
+        })
+        .err()
+        .expect("tampered bytes must fail");
+        assert!(
+            err.contains("wasm_space_inventory_record_cid_mismatch")
+                || err.contains("wasm_space_invalid_star_record"),
+            "unexpected error: {err}"
+        );
+
+        // Mismatched CID with valid canonical DAG-CBOR must fail CID verification.
+        let other_val: petrel_core::Value = serde_json::from_value(
+            serde_json::json!({"$type": "blue.catbird.partridge.batch", "seq": 99}),
+        )
+        .expect("valid ATProto value");
+        let other_cid = compute_dagcbor_cid(&petrel_core::to_dag_cbor(&other_val).unwrap());
+        let err = decode_verified_star_record(VerifiedStarRecord {
+            path: "blue.catbird.partridge.batch/rec1".into(),
+            collection: "blue.catbird.partridge.batch".into(),
+            rkey: "rec1".into(),
+            cid: other_cid,
+            record_dagcbor: dagcbor,
+        })
+        .err()
+        .expect("mismatched CID must fail");
+        assert_eq!(err, "wasm_space_inventory_record_cid_mismatch");
+
+        // Non-canonical / non-map CBOR (integer 0x01) must fail canonical validation.
+        let non_map = vec![0x01];
+        let non_map_cid = compute_dagcbor_cid(&non_map);
+        let err = decode_verified_star_record(VerifiedStarRecord {
+            path: "blue.catbird.partridge.batch/rec1".into(),
+            collection: "blue.catbird.partridge.batch".into(),
+            rkey: "rec1".into(),
+            cid: non_map_cid,
+            record_dagcbor: non_map,
+        })
+        .err()
+        .expect("non-map CBOR must fail");
+        assert!(
+            err.contains("wasm_space_invalid_star_record"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn execute_authenticated_space_serves_cached_conversation_without_network() {
+        let client = crate::WasmMlsClient::open_in_memory_for_test(
+            "did:plc:aliceaaaaaaaaaaaaaaaaaaa".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            "did:web:ds.catbird.test".into(),
+            "https://ds.catbird.test".into(),
+            "https://pds.catbird.test".into(),
+            "11".repeat(32),
+        )
+        .expect("open in-memory client");
+        client.set_auth_token(Some("session-token-1".into()));
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::protocol::CIPHERSUITE.signature_algorithm(),
+        )
+        .expect("generate signer");
+        let db = client.require_db_mls().expect("db");
+        let ts = now_secs() as i64 * 1000;
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state(
+                "device_signer_json",
+                &serde_json::to_vec(&signer).expect("serialize signer"),
+                ts,
+            )?;
+            tx.put_account_meta("auth_generation", "1", ts)?;
+            Ok(())
+        })
+        .expect("seed enrolled signer");
+        let (_, gateway) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("build archive gateway");
+
+        let space_uri =
+            "at:space/did:web:ds.catbird.test/blue.catbird.partridge.conversation/conv1";
+        let parsed_space = SpaceUri::parse(space_uri).expect("space uri");
+        let writer = "did:plc:bobaaaaaaaaaaaaaaaaaaaaa";
+        let record_val = serde_json::json!({
+            "$type": "blue.catbird.partridge.batch",
+            "seq": 7,
+        });
+        let mut inventory = VerifiedArchiveInventory::default();
+        inventory.writers.insert(
+            writer.into(),
+            vec![VerifiedArchiveRecord {
+                collection: "blue.catbird.partridge.batch".into(),
+                rkey: "rec7".into(),
+                cid: "bafyreitestcid7".into(),
+                value: record_val.clone(),
+            }],
+        );
+        gateway
+            .verified_inventories
+            .borrow_mut()
+            .insert(space_uri.into(), inventory);
+
+        let cred_key = gateway.space_credential_cache_key(&parsed_space, false);
+        gateway.client.space_credential_cache.borrow_mut().insert(
+            cred_key.clone(),
+            crate::wasm_client::CachedSpaceCredential {
+                jwt: Zeroizing::new("cached.space.jwt".into()),
+                key_bytes: Zeroizing::new([7u8; 32]),
+                expires_at: now_secs() + 600,
+            },
+        );
+
+        let get_resp = gateway
+            .execute_authenticated_space(LabyrinthSpaceRequest {
+                method: "GET".into(),
+                nsid: GET_RECORD.into(),
+                path: format!(
+                    "/xrpc/{GET_RECORD}?space={}&repo={}&collection={}&rkey=rec7",
+                    chat_wire::urlencode_form_component(space_uri),
+                    chat_wire::urlencode_form_component(writer),
+                    chat_wire::urlencode_form_component("blue.catbird.partridge.batch"),
+                ),
+                content_type: None,
+                headers: vec![],
+                body: None,
+            })
+            .await
+            .expect("cached conversation GET_RECORD must succeed offline");
+        assert_eq!(get_resp.status, 200);
+        let get_json: Value = serde_json::from_slice(&get_resp.body).expect("json");
+        assert_eq!(get_json["value"], record_val);
+        assert_eq!(get_json["cid"], "bafyreitestcid7");
+
+        let list_resp = gateway
+            .execute_authenticated_space(LabyrinthSpaceRequest {
+                method: "GET".into(),
+                nsid: LIST_RECORDS.into(),
+                path: format!(
+                    "/xrpc/{LIST_RECORDS}?space={}&repo={}&collection={}",
+                    chat_wire::urlencode_form_component(space_uri),
+                    chat_wire::urlencode_form_component(writer),
+                    chat_wire::urlencode_form_component("blue.catbird.partridge.batch"),
+                ),
+                content_type: None,
+                headers: vec![],
+                body: None,
+            })
+            .await
+            .expect("cached conversation LIST_RECORDS must succeed offline");
+        assert_eq!(list_resp.status, 200);
+        let list_json: Value = serde_json::from_slice(&list_resp.body).expect("json");
+        assert_eq!(list_json["records"].as_array().map(Vec::len), Some(1));
+        assert_eq!(list_json["records"][0]["value"], record_val);
+
+        // Expiring the cached Space credential must bypass the fast path.
+        gateway
+            .client
+            .space_credential_cache
+            .borrow_mut()
+            .get_mut(&cred_key)
+            .expect("cached cred")
+            .expires_at = now_secs() + CREDENTIAL_SAFETY_MARGIN_SECS;
+        assert!(gateway
+            .cached_space_credential_expires_at(&parsed_space, false)
+            .is_none());
+    }
+
+    #[wasm_bindgen(inline_js = r#"
+let prevFetch;
+let relayFx;
+export function installRelaySingleUseFixture() {
+  prevFetch = globalThis.fetch;
+  relayFx = { seq: 0, authCalls: 0, relayCalls: 0, used: new Set(), bearers: [] };
+  globalThis.fetch = async (request) => {
+    const reply = (body, status = 200) => {
+      const r = new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+      Object.defineProperty(r, 'url', { value: request.url });
+      return r;
+    };
+    const url = new URL(request.url);
+    const nsid = url.pathname.replace('/xrpc/', '');
+    if (nsid === 'com.atproto.server.getServiceAuth') {
+      if (url.searchParams.get('lxm') !== 'blue.catbird.chat.relaySpaceRead') {
+        return reply({ error: 'InvalidRequest', message: 'unexpected lxm' }, 400);
+      }
+      relayFx.authCalls += 1;
+      relayFx.seq += 1;
+      return reply({ token: `relay-single-use-${relayFx.seq}` });
+    }
+    if (nsid === 'blue.catbird.chat.relaySpaceRead') {
+      relayFx.relayCalls += 1;
+      const auth = request.headers.get('authorization') || '';
+      relayFx.bearers.push(auth);
+      if (!auth.startsWith('Bearer relay-single-use-') || relayFx.used.has(auth)) {
+        return reply({ error: 'InvalidToken', message: 'ENFORCE_JTI replay rejected' }, 401);
+      }
+      relayFx.used.add(auth);
+      return reply({ ok: true, attempt: relayFx.relayCalls });
+    }
+    return reply({ error: 'NotFound', message: nsid }, 404);
+  };
+}
+export function relayFixtureStatsJson() {
+  return JSON.stringify({
+    authCalls: relayFx.authCalls,
+    relayCalls: relayFx.relayCalls,
+    bearers: relayFx.bearers,
+  });
+}
+export function restoreRelaySingleUseFixture() {
+  globalThis.fetch = prevFetch;
+}
+"#)]
+    extern "C" {
+        fn installRelaySingleUseFixture();
+        fn relayFixtureStatsJson() -> String;
+        fn restoreRelaySingleUseFixture();
+    }
+
+    struct RestoreRelaySingleUseFixture;
+    impl Drop for RestoreRelaySingleUseFixture {
+        fn drop(&mut self) {
+            restoreRelaySingleUseFixture();
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn relay_space_read_issues_fresh_single_use_credentials_per_request() {
+        installRelaySingleUseFixture();
+        let _restore = RestoreRelaySingleUseFixture;
+
+        let client = crate::WasmMlsClient::open_in_memory_for_test(
+            "did:plc:aliceaaaaaaaaaaaaaaaaaaa".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            "did:web:ds.catbird.test".into(),
+            "https://ds.catbird.test".into(),
+            "https://pds.catbird.test".into(),
+            "22".repeat(32),
+        )
+        .expect("open in-memory client");
+        client.set_auth_token(Some("session-token-1".into()));
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::protocol::CIPHERSUITE.signature_algorithm(),
+        )
+        .expect("generate signer");
+        let db = client.require_db_mls().expect("db");
+        let ts = now_secs() as i64 * 1000;
+        db.write_tx(|tx| {
+            tx.put_labyrinth_state(
+                "device_signer_json",
+                &serde_json::to_vec(&signer).expect("serialize signer"),
+                ts,
+            )?;
+            tx.put_account_meta("auth_generation", "1", ts)?;
+            Ok(())
+        })
+        .expect("seed enrolled signer");
+        let (_, gateway) = client
+            .wasm_archive_deps_with_gateway()
+            .expect("build archive gateway");
+
+        let first = gateway
+            .ds_space_post(
+                "blue.catbird.chat.relaySpaceRead",
+                br#"{"read":1}"#.to_vec(),
+            )
+            .await
+            .expect("first relaySpaceRead must succeed");
+        assert_eq!(first.status, 200);
+
+        let second = gateway
+            .ds_space_post(
+                "blue.catbird.chat.relaySpaceRead",
+                br#"{"read":2}"#.to_vec(),
+            )
+            .await
+            .expect("second consecutive relaySpaceRead must succeed on first attempt");
+        assert_eq!(second.status, 200);
+
+        let stats: Value = serde_json::from_str(&relayFixtureStatsJson()).expect("stats json");
+        assert_eq!(stats["authCalls"].as_u64(), Some(2));
+        assert_eq!(stats["relayCalls"].as_u64(), Some(2));
+        let bearers: Vec<&str> = stats["bearers"]
+            .as_array()
+            .expect("bearers array")
+            .iter()
+            .map(|v| v.as_str().expect("bearer string"))
+            .collect();
+        assert_eq!(
+            bearers,
+            vec!["Bearer relay-single-use-1", "Bearer relay-single-use-2"]
+        );
     }
 }

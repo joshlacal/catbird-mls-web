@@ -244,6 +244,10 @@ export function setEntriesPageLimit(limit) {
   ds.entriesPageLimit = Number(limit) || 0;
 }
 
+export function putPerfPdsRecord(repo, collection, rkey, recordJson) {
+  ds.records[`at://${repo}/${collection}/${rkey}`] = JSON.parse(recordJson);
+}
+
 export function perfNowMs() {
   return globalThis.performance.now();
 }
@@ -266,6 +270,7 @@ extern "C" {
     fn getAckedSeq(cid: &str, dev_id: &str) -> i32;
     fn setOmitInlineState(flag: bool);
     fn setEntriesPageLimit(limit: u32);
+    fn putPerfPdsRecord(repo: &str, collection: &str, rkey: &str, record_json: &str);
     fn setStrictLegacy(flag: bool);
     fn setInventoryFault(code: &str, status: u16, retry: &str);
     fn advancePerfClock(ms: i32);
@@ -428,6 +433,16 @@ fn seed_one_group(
             tx.put_account_meta(
                 &format!("conversation_coords:{cid}"),
                 &coordinates.to_string(),
+                0,
+            )?;
+            tx.put_account_meta(&format!("conversation_kind:{cid}"), "group", 0)?;
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(cid),
+                &json!({
+                    alice_did: { "status": "active", "role": "admin" },
+                    bob_did: { "status": "active", "role": "member" },
+                })
+                .to_string(),
                 0,
             )?;
             tx.put_account_meta(
@@ -1234,5 +1249,370 @@ async fn round2_wire_protocol_speedups_and_jti_invariants() {
         wp1_ms,
         warm_send_ms,
         wp3_reply_ms,
+    );
+}
+
+#[wasm_bindgen_test]
+async fn sync_vs_sync_for_poll_cache_and_revocation_freshness() {
+    let _guard = install_perf_ds();
+    let alice_did = fresh_plc_did("pollalice");
+    let bob_did = fresh_plc_did("pollbob");
+
+    enroll(&alice_did, ALICE_DEVICE).await;
+    enroll(&bob_did, BOB_DEVICE).await;
+
+    let cid = uuid::Uuid::new_v4().to_string();
+    let alice_signer = {
+        let alice_db = account_db(&alice_did);
+        let bob_db = account_db(&bob_did);
+        seed_one_group(&alice_did, &alice_db, &bob_did, &bob_db, &cid, "Poll Room");
+        device_signer(&alice_db)
+    };
+
+    let alice = open_client(&alice_did, ALICE_DEVICE).await;
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+
+    // 1. Cold `syncForPoll()`: applies message 1 and populates `pds_device_key_cache` for Alice.
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "poll-msg-1".into(),
+        )
+        .await
+        .unwrap();
+    resetPerfCounts();
+    assert_eq!(bob.sync_for_poll().await.unwrap(), 1);
+    let cold_poll_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        cold_poll_counts["com.atproto.repo.listRecords"].as_u64(),
+        Some(2),
+        "cold syncForPoll must fetch Alice's PDS device + revocation records once: {cold_poll_counts}"
+    );
+
+    // 2. Warm `syncForPoll()` within TTL: retains `pds_device_key_cache` for ordinary application reads (0 listRecords).
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "poll-msg-2".into(),
+        )
+        .await
+        .unwrap();
+    resetPerfCounts();
+    assert_eq!(bob.sync_for_poll().await.unwrap(), 1);
+    let warm_poll_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        warm_poll_counts.get("com.atproto.repo.listRecords"),
+        None,
+        "warm syncForPoll must reuse fresh pds_device_key_cache for ordinary applicationEntry reads: {warm_poll_counts}"
+    );
+
+    // 3. Explicit `sync()`: clears `pds_device_key_cache` and re-verifies Alice's PDS keys live.
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "sync-msg-3".into(),
+        )
+        .await
+        .unwrap();
+    resetPerfCounts();
+    assert_eq!(bob.sync().await.unwrap(), 1);
+    let explicit_sync_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        explicit_sync_counts["com.atproto.repo.listRecords"].as_u64(),
+        Some(2),
+        "explicit sync() must clear pds_device_key_cache and re-verify Alice's PDS keys live: {explicit_sync_counts}"
+    );
+
+    // 4. Subsequent `syncForPoll()` reuses the warm cache populated by step 3 (0 listRecords).
+    alice
+        .send_message(
+            cid.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            "poll-msg-4".into(),
+        )
+        .await
+        .unwrap();
+    resetPerfCounts();
+    assert_eq!(bob.sync_for_poll().await.unwrap(), 1);
+    let warm_poll2_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        warm_poll2_counts.get("com.atproto.repo.listRecords"),
+        None,
+        "syncForPoll after sync() must reuse warm cache for ordinary applicationEntry reads: {warm_poll2_counts}"
+    );
+
+    // 5. Publish a verified PDS device revocation for Alice's device right after the cached read
+    //    (without advancing the clock or calling `sync()`).
+    let rev_body_bytes = chat_wire::build_pds_device_revocation_create_record_body_at(
+        &alice_did,
+        ALICE_DEVICE,
+        ALICE_DEVICE,
+        "2026-12-10T00:00:00.000Z",
+        &alice_signer,
+        None,
+    )
+    .unwrap();
+    let rev_body: Value = serde_json::from_slice(&rev_body_bytes).unwrap();
+    let rev_rkey = rev_body["rkey"].as_str().unwrap_or(ALICE_DEVICE);
+    putPerfPdsRecord(
+        &alice_did,
+        "blue.catbird.chat.deviceRevocation",
+        rev_rkey,
+        &rev_body["record"].to_string(),
+    );
+
+    // 6. Membership check (`add_group_members` -> `verify_peer_device_keys_batch`) and recovery
+    //    device check (`pds_device_key`) MUST observe the revocation immediately despite the warm cache.
+    resetPerfCounts();
+    let add_err = bob
+        .add_group_members(
+            cid.clone(),
+            serde_wasm_bindgen::to_value(&vec![alice_did.clone()]).unwrap(),
+        )
+        .await
+        .expect_err("membership change must observe PDS revocation following a cached read");
+    let add_err_msg = add_err
+        .as_string()
+        .unwrap_or_else(|| format!("{add_err:?}"));
+    assert!(
+        add_err_msg.contains("revoked"),
+        "expected revocation error from add_group_members, got: {add_err_msg}"
+    );
+    let rev_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        rev_counts["com.atproto.repo.listRecords"].as_u64(),
+        Some(2),
+        "add_group_members must perform live PDS verification: {rev_counts}"
+    );
+
+    let rec_err = bob
+        .test_pds_device_key(&alice_did, ALICE_DEVICE)
+        .await
+        .expect_err("recovery/control pds_device_key check must reject revoked device");
+    assert!(
+        rec_err.contains("revoked") || rec_err.contains("not a PDS-authorized device"),
+        "expected revocation/unauthorized error from pds_device_key, got: {rec_err}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn per_nsid_token_pool_pipelining_and_invalidation() {
+    let _guard = install_perf_ds();
+    let alice_did = fresh_plc_did("poolalice");
+    let bob_did = fresh_plc_did("poolbob");
+
+    enroll(&alice_did, ALICE_DEVICE).await;
+    enroll(&bob_did, BOB_DEVICE).await;
+
+    // Seed 8 conversations (> MAX_CONCURRENT_ROOM_TASKS = 6) so multi-room sweeps exercise
+    // both initial bounded pre-warming and mid-sweep replenishment.
+    let cids: Vec<String> = (0..8).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    {
+        let alice_db = account_db(&alice_did);
+        let bob_db = account_db(&bob_did);
+        for (idx, cid) in cids.iter().enumerate() {
+            seed_one_group(
+                &alice_did,
+                &alice_db,
+                &bob_did,
+                &bob_db,
+                cid,
+                &format!("Pool Room {idx}"),
+            );
+        }
+    }
+
+    let alice = open_client(&alice_did, ALICE_DEVICE).await;
+    let mut bob = open_client(&bob_did, BOB_DEVICE).await;
+    let cid0 = &cids[0];
+
+    // 1. Pooled single-use token consumption for a non-send NSID under ENFORCE_JTI.
+    resetPerfCounts();
+    assert_eq!(
+        bob.warm_service_auth_for_nsid_test("blue.catbird.chat.getEntries", 2)
+            .await,
+        2
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        2
+    );
+    let warm_counts: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        warm_counts["getServiceAuth:blue.catbird.chat.getEntries"].as_u64(),
+        Some(2)
+    );
+
+    // First two getEntries calls consume the 2 pooled tokens with 0 getServiceAuth RTTs and 0 JTI reuse.
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid0.clone()).await.unwrap(), 0);
+    let hit1: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        hit1.get("getServiceAuth:blue.catbird.chat.getEntries"),
+        None,
+        "1st pooled getEntries call must consume a pre-warmed token with 0 auth RTTs"
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        1
+    );
+
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid0.clone()).await.unwrap(), 0);
+    let hit2: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        hit2.get("getServiceAuth:blue.catbird.chat.getEntries"),
+        None,
+        "2nd pooled getEntries call must consume the 2nd single-use token with 0 auth RTTs"
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        0
+    );
+
+    // 3rd call misses the empty pool and mints fresh.
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid0.clone()).await.unwrap(), 0);
+    let miss: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        miss["getServiceAuth:blue.catbird.chat.getEntries"].as_u64(),
+        Some(1),
+        "empty pool must fall back to mint_fresh_ds_auth_token"
+    );
+
+    // 2. Per-NSID cap (MAX_CONCURRENT_ROOM_TASKS = 6) + 40-second expiry eviction.
+    assert_eq!(
+        bob.warm_service_auth_for_nsid_test("blue.catbird.chat.getEntries", 10)
+            .await,
+        6,
+        "per-NSID pre-warm must cap at MAX_CONCURRENT_ROOM_TASKS (6)"
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        6
+    );
+    advancePerfClock(40_000);
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        0,
+        "tokens aged >= 40s must be evicted on access"
+    );
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid0.clone()).await.unwrap(), 0);
+    let after_expiry: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        after_expiry["getServiceAuth:blue.catbird.chat.getEntries"].as_u64(),
+        Some(1),
+        "expired pooled tokens must never be sent; sync must mint fresh"
+    );
+    advancePerfClock(0);
+
+    // 3. Session-change invalidation clears pooled tokens across every NSID.
+    assert!(bob.warm_send_service_auth().await.unwrap());
+    assert_eq!(
+        bob.warm_service_auth_for_nsid_test("blue.catbird.chat.getEntries", 2)
+            .await,
+        2
+    );
+    assert_eq!(
+        bob.warm_service_auth_for_nsid_test("blue.catbird.chat.getConversationState", 1)
+            .await,
+        1
+    );
+    bob.set_auth_token(Some("rotated-pool-session".into()));
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.sendMessage"),
+        0
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        0
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getConversationState"),
+        0
+    );
+
+    // 4. Multi-page getEntries catch-up (3 pages) overlaps 1-token lookahead with zero JTI replay errors.
+    for i in 0..3 {
+        alice
+            .send_message(
+                cid0.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                format!("pipelined-page-{i}"),
+            )
+            .await
+            .unwrap();
+    }
+    setEntriesPageLimit(1);
+    resetPerfCounts();
+    assert_eq!(bob.sync_conversation(cid0.clone()).await.unwrap(), 3);
+    let paged: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        paged["blue.catbird.chat.getEntries"].as_u64(),
+        Some(3),
+        "3-entry catch-up with page limit 1 must fetch 3 pages"
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        1,
+        "lookahead pipelining on page_index > 0 must leave 1 fresh lookahead token in the pool"
+    );
+    setEntriesPageLimit(0);
+
+    // 5. Multi-room concurrent sync() and fulfill_pending_group_leaves() sweeps across 8 rooms
+    // (> MAX_CONCURRENT_ROOM_TASKS = 6) with zero JTI reuse and zero RefCell borrow panics.
+    for (idx, cid) in cids.iter().enumerate() {
+        alice
+            .send_message(
+                cid.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                format!("multi-room-msg-{idx}"),
+            )
+            .await
+            .unwrap();
+    }
+    bob.set_auth_token(Some("multi-room-session".into()));
+    resetPerfCounts();
+    assert_eq!(bob.sync().await.unwrap(), 8);
+    let multi_sync: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(multi_sync["blue.catbird.chat.getEntries"].as_u64(), Some(8));
+    assert_eq!(
+        multi_sync["getServiceAuth:blue.catbird.chat.getEntries"].as_u64(),
+        Some(8),
+        "8-room sweep must mint exactly 8 single-use getEntries tokens with zero over-minting"
+    );
+
+    resetPerfCounts();
+    assert_eq!(bob.fulfill_pending_group_leaves().await.unwrap(), 0);
+    let multi_leaves: Value = serde_json::from_str(&getPerfCountsJson()).unwrap();
+    assert_eq!(
+        multi_leaves["blue.catbird.chat.getConversationState"].as_u64(),
+        Some(8)
+    );
+    assert_eq!(
+        multi_leaves["getServiceAuth:blue.catbird.chat.getConversationState"].as_u64(),
+        Some(8),
+        "8-room leave sweep must mint exactly 8 single-use getConversationState tokens with zero over-minting"
+    );
+
+    // 6. Teardown via close() clears all pooled tokens across every NSID.
+    assert!(bob.warm_send_service_auth().await.unwrap());
+    assert_eq!(
+        bob.warm_service_auth_for_nsid_test("blue.catbird.chat.getEntries", 2)
+            .await,
+        2
+    );
+    bob.close();
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.sendMessage"),
+        0
+    );
+    assert_eq!(
+        bob.pooled_service_auth_count_test("blue.catbird.chat.getEntries"),
+        0
     );
 }

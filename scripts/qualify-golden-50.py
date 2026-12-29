@@ -45,7 +45,7 @@ try {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pkg", type=Path, default=ROOT / "pkg")
+    parser.add_argument("--pkg", type=Path, default=ROOT / "pkg-conformance")
     parser.add_argument("--fixtures", type=Path, default=ROOT.parent / "catbird-sim/fixtures/golden_50")
     parser.add_argument("--firefox", default=shutil.which("firefox") or "/Applications/Firefox.app/Contents/MacOS/firefox")
     args = parser.parse_args()

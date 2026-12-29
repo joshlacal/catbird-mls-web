@@ -3,6 +3,7 @@
 //! Every network call executes strictly outside `WasmAccountDb::write_tx` (`I6`).
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -223,6 +224,34 @@ pub(crate) struct CommitTransitionSpec {
     pub(crate) leave_request_id: Option<String>,
     pub(crate) recovery_request_id: Option<String>,
     pub(crate) removed_participant_did: Option<String>,
+}
+
+struct SubmitTokenWarming<'a> {
+    nsid: &'a str,
+    estimated_commits: usize,
+    remaining_commits: &'a std::cell::Cell<usize>,
+}
+
+struct RemoveMembersCommitParams<'a> {
+    conversation_id: &'a str,
+    convo_uuid: &'a uuid::Uuid,
+    group_id: &'a [u8],
+    prior: Value,
+    prior_gen: i64,
+    prior_sv: i64,
+    prior_epoch: u64,
+    prior_gch: &'a [u8],
+    prior_ctag: &'a [u8],
+    session_token: &'a str,
+    canonical_dev_id: &'a str,
+    signer: &'a SignatureKeyPair,
+    auth_gen: i64,
+    token_warming: Option<SubmitTokenWarming<'a>>,
+}
+
+enum MemberRemovalCommitOutcome {
+    NoTargets,
+    Submitted(Result<bool, MLSError>),
 }
 
 /// Shared inputs for assembling a signed Commit transition body and its journaled
@@ -1462,10 +1491,12 @@ impl WasmMlsClient {
         }
 
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for all participants up front.
-        for did in std::iter::once(&self.account_did).chain(&peers) {
-            self.verify_peer_device_keys_via_pds(&session_token, did)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(
+                &session_token,
+                std::iter::once(self.account_did.clone()).chain(peers.iter().cloned()),
+            )
+            .await?;
 
         self.create_group_conversation_live(
             &session_token,
@@ -1968,11 +1999,9 @@ impl WasmMlsClient {
             .backend()
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(format!("missing {conversation_id}")))?;
-        for peer in &peers {
-            let _ = self
-                .verify_peer_device_keys_via_pds(&session_token, peer)
-                .await?;
-        }
+        let _ = self
+            .verify_peer_device_keys_batch(&session_token, peers.iter().cloned())
+            .await?;
         let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
         let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
         let mut next_coords = prior_coords.clone();
@@ -2860,10 +2889,8 @@ impl WasmMlsClient {
         let prior_gen = prior_coords["generation"].as_i64().unwrap_or(0);
         let prior_gch = chat_wire::json_bytes(&prior_coords["groupContextHash"])?;
         let prior_ctag = chat_wire::json_bytes(&prior_coords["confirmationTag"])?;
-        let transition_uuid = uuid::Uuid::new_v4();
-        let transition_id = transition_uuid.to_string();
 
-        let maybe_commit = {
+        let (signer, auth_gen) = {
             let backend = db.backend();
             if let Some(signer_raw) = backend.get_labyrinth_state("device_signer_json")? {
                 let signer: SignatureKeyPair = serde_json::from_slice(&signer_raw)
@@ -2873,128 +2900,87 @@ impl WasmMlsClient {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(1)
                     .max(1);
-                let overlay = KvWriteOverlay::new(backend);
-                let staged_opt = {
-                    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
-                    if let Some(mut group) =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                    {
-                        let prefix = format!("{target_did}#");
-                        let mut target_leaves = Vec::new();
-                        let mut removed_leaves = Vec::new();
-                        for m in group.members() {
-                            if let Ok(id_str) =
-                                std::str::from_utf8(m.credential.serialized_content())
-                            {
-                                if let Some(dev_part) = id_str.strip_prefix(&prefix) {
-                                    target_leaves.push(m.index);
-                                    removed_leaves.push(json!({
-                                        "$type": "blue.catbird.chat.defs#removeLeaf",
-                                        "userDid": target_did,
-                                        "deviceId": dev_part,
-                                    }));
-                                }
-                            }
-                        }
-                        if target_leaves.is_empty() {
-                            None
-                        } else {
-                            let stage_ctx = CommitStageContext {
-                                conversation_id,
-                                convo_uuid: &convo_uuid,
-                                group_id: &convo.group_id,
-                                transition_uuid: &transition_uuid,
-                                prior_gen,
-                                prior_sv,
-                                prior_epoch,
-                                prior_gch: &prior_gch,
-                                prior_ctag: &prior_ctag,
-                            };
-                            let staged = stage_mls_commit_in_overlay(
-                                backend,
-                                &mut group,
-                                &provider,
-                                &stage_ctx,
-                                |group, provider| {
-                                    let (commit_msg, _, _) = group
-                                        .remove_members(provider, &signer, &target_leaves)
-                                        .map_err(|e| {
-                                            MLSError::Cryptography(format!("remove_members: {e:?}"))
-                                        })?;
-                                    Ok((commit_msg, None))
-                                },
-                            )?;
-                            Some((staged, removed_leaves))
-                        }
-                    } else {
-                        return Err(MLSError::group_not_found("missing MlsGroup"));
-                    }
-                };
-                staged_opt.map(|(staged, removed_leaves)| {
-                    (
-                        signer,
-                        auth_gen,
-                        staged,
-                        removed_leaves,
-                        overlay.into_batch(),
-                    )
-                })
+                (signer, auth_gen)
             } else {
                 return Err(MLSError::InvalidState("WasmMlsClient not enrolled".into()));
             }
         };
 
-        if let Some((signer, auth_gen, staged, removed_leaves, kv_batch)) = maybe_commit {
-            let (body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
-                conversation_id,
-                transition_id,
-                group_id: &convo.group_id,
-                prior_gen,
-                prior_sv,
-                prior: prior_coords,
-                actor_did: &self.account_did,
-                actor_device_id: &canonical_dev_id,
-                signer_public_key: signer.public(),
-                auth_gen,
-                staged,
-                kv_batch,
-                spec: CommitTransitionSpec {
-                    body_type: "blue.catbird.chat.defs#commitTransitionBody",
-                    signature_domain: "CATBIRD-CHAT-COMMIT\0",
-                    manifest: json!({
-                        "participantChanges": [],
-                        "leafChanges": removed_leaves,
-                    }),
-                    leave_request_id: None,
-                    recovery_request_id: None,
-                    removed_participant_did: Some(target_did.to_string()),
-                },
-            })?;
-            let applied = self
-                .submit_own_commit(
-                    &session_token,
-                    &canonical_dev_id,
+        let outcome = self
+            .stage_and_submit_member_removal(
+                RemoveMembersCommitParams {
+                    conversation_id,
+                    convo_uuid: &convo_uuid,
+                    group_id: &convo.group_id,
+                    prior: prior_coords,
+                    prior_gen,
+                    prior_sv,
+                    prior_epoch,
+                    prior_gch: &prior_gch,
+                    prior_ctag: &prior_ctag,
+                    session_token: &session_token,
+                    canonical_dev_id: &canonical_dev_id,
+                    signer: &signer,
                     auth_gen,
-                    &signer,
-                    &body,
-                    pending,
-                )
-                .await?;
-            if !applied {
-                if let Some(convo_now) = db.backend().get_conversation(conversation_id)? {
-                    self.sync_conversation_entries(
-                        &session_token,
-                        &canonical_dev_id,
-                        &signer,
-                        &convo_now,
-                    )
-                    .await?;
+                    token_warming: None,
+                },
+                true,
+                |group| {
+                    let prefix = format!("{target_did}#");
+                    let mut target_leaves = Vec::new();
+                    let mut removed_leaves = Vec::new();
+                    for m in group.members() {
+                        if let Ok(id_str) = std::str::from_utf8(m.credential.serialized_content()) {
+                            if let Some(dev_part) = id_str.strip_prefix(&prefix) {
+                                target_leaves.push(m.index);
+                                removed_leaves.push(json!({
+                                    "$type": "blue.catbird.chat.defs#removeLeaf",
+                                    "userDid": target_did,
+                                    "deviceId": dev_part,
+                                }));
+                            }
+                        }
+                    }
+                    if target_leaves.is_empty() {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        target_leaves,
+                        CommitTransitionSpec {
+                            body_type: "blue.catbird.chat.defs#commitTransitionBody",
+                            signature_domain: "CATBIRD-CHAT-COMMIT\0",
+                            manifest: json!({
+                                "participantChanges": [],
+                                "leafChanges": removed_leaves,
+                            }),
+                            leave_request_id: None,
+                            recovery_request_id: None,
+                            removed_participant_did: Some(target_did.to_string()),
+                        },
+                    )))
+                },
+            )
+            .await?;
+
+        match outcome {
+            MemberRemovalCommitOutcome::Submitted(submit_res) => {
+                let applied = submit_res?;
+                if !applied {
+                    if let Some(convo_now) = db.backend().get_conversation(conversation_id)? {
+                        self.sync_conversation_entries(
+                            &session_token,
+                            &canonical_dev_id,
+                            &signer,
+                            &convo_now,
+                        )
+                        .await?;
+                    }
                 }
             }
-        } else {
-            // A zero-leaf participant (e.g. a pending invitee) needs only Step 2 (policy).
-            db.write_tx(|tx| put_participant_removal(tx, conversation_id, target_did))?;
+            MemberRemovalCommitOutcome::NoTargets => {
+                // A zero-leaf participant (e.g. a pending invitee) needs only Step 2 (policy).
+                db.write_tx(|tx| put_participant_removal(tx, conversation_id, target_did))?;
+            }
         }
 
         // Step 2 removes the zero-leaf participant by signed `#policyTransitionBody`; `sync`
@@ -3713,19 +3699,196 @@ impl WasmMlsClient {
         let verified_roster = stored_roster(db.backend(), conversation_id)?;
         let mut out = Vec::with_capacity(roster.member_dids.len());
         for did in roster.member_dids {
-            let role = verified_roster
-                .as_ref()
-                .and_then(|vr| vr.get(&did))
-                .and_then(|row| row["role"].as_str())
-                .unwrap_or("member");
+            let row = verified_roster.as_ref().and_then(|vr| vr.get(&did));
+            let role = row.and_then(|row| row["role"].as_str()).unwrap_or("member");
+            let status = row
+                .and_then(|row| row["status"].as_str())
+                .unwrap_or("active");
             out.push(json!({
                 "did": did.clone(),
                 "handle": did,
                 "displayName": Value::Null,
                 "role": role,
+                "status": status,
             }));
         }
         Ok(out)
+    }
+
+    pub(crate) async fn promote_member_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), MLSError> {
+        self.change_participant_role_impl(conversation_id, target_did, "admin")
+            .await
+    }
+
+    pub(crate) async fn demote_member_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+    ) -> Result<(), MLSError> {
+        self.change_participant_role_impl(conversation_id, target_did, "member")
+            .await
+    }
+
+    /// Promote or demote an active group participant (`blue.catbird.chat.defs#changeParticipantRole`)
+    /// via a signed `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`).
+    ///
+    /// Enforces group-only, active-admin caller, active target participant, and last-active-admin
+    /// retention locally before any HTTP call. Retries on `StaleCoordinates` after syncing
+    /// conversation entries and updates stored coordinates and the local verified roster via
+    /// [`apply_verified_roster_effects`].
+    pub(crate) async fn change_participant_role_impl(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+        target_role: &str,
+    ) -> Result<(), MLSError> {
+        const MAX_ROLE_TRANSITION_ATTEMPTS: usize = 3;
+
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        let trimmed_target = target_did.trim();
+        if trimmed_target.is_empty() {
+            return Err(MLSError::invalid_input("targetDid must not be empty"));
+        }
+        let normalized_target = normalize_account_did(trimmed_target)?;
+        let (session_token, canonical_dev_id) = self.require_live_session()?;
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+
+        for attempt in 0..MAX_ROLE_TRANSITION_ATTEMPTS {
+            let db = self.require_db_mls()?;
+            let convo = db
+                .backend()
+                .get_conversation(&canonical_cid)?
+                .ok_or_else(|| MLSError::group_not_found(format!("missing {canonical_cid}")))?;
+            if self.is_conversation_closed(&canonical_cid)? {
+                return Err(MLSError::InvalidState("conversation is closed".into()));
+            }
+            let kind_meta =
+                db.backend()
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        &canonical_cid,
+                    ))?;
+            let verified_roster = stored_roster(db.backend(), &canonical_cid)?;
+
+            if let Err(policy_err) = crate::security_policy::validate_role_transition_request(
+                kind_meta.as_deref(),
+                verified_roster.as_ref(),
+                &self.account_did,
+                &normalized_target,
+                target_role,
+            ) {
+                return Err(match policy_err {
+                    crate::security_policy::RoleTransitionPolicyError::RosterUnverified => {
+                        MLSError::RosterUnverified {
+                            conversation_id: canonical_cid.clone(),
+                        }
+                    }
+                    crate::security_policy::RoleTransitionPolicyError::InvalidRole(_) => {
+                        MLSError::invalid_input(policy_err.to_string())
+                    }
+                    _ => MLSError::InvalidState(policy_err.to_string()),
+                });
+            }
+            chat_wire::require_active_admin(
+                verified_roster.as_ref(),
+                &self.account_did,
+                &canonical_cid,
+            )?;
+
+            let prior_coords = self.load_or_build_conversation_coords(&canonical_cid)?;
+            let transition_id = uuid::Uuid::new_v4().to_string();
+            let (policy_body, next_coords) =
+                crate::security_policy::build_change_participant_role_policy_body(
+                    &transition_id,
+                    &self.account_did,
+                    &canonical_dev_id,
+                    &derive_key_id(signer.public()),
+                    auth_gen,
+                    &prior_coords,
+                    &normalized_target,
+                    target_role,
+                    &chat_wire::now_rfc3339_millis(),
+                )
+                .map_err(MLSError::Internal)?;
+
+            let answer = match self
+                .submit_signed_chat_op(
+                    &session_token,
+                    &canonical_dev_id,
+                    Some(auth_gen),
+                    CanonicalOperation::SubmitTransition,
+                    &policy_body,
+                    &signer,
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(err)
+                    if refusal_code(&err).as_deref() == Some("StaleCoordinates")
+                        && attempt + 1 < MAX_ROLE_TRANSITION_ATTEMPTS =>
+                {
+                    let _ = self
+                        .sync_conversation_entries(
+                            &session_token,
+                            &canonical_dev_id,
+                            &signer,
+                            &convo,
+                        )
+                        .await?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let new_seq = answer["entry"]["seq"].as_i64().unwrap_or_default();
+            let coords_str = serde_json::to_string(&next_coords)
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            let ts = now_ms();
+            let needs_gap_sync = db.write_tx(|tx| {
+                let Some(mut c) = tx.get_conversation(&canonical_cid)? else {
+                    return Ok(false);
+                };
+                // Behind unseen entries, let sync apply them and this policy echo in order.
+                if new_seq != c.last_seq.saturating_add(1) {
+                    return Ok(new_seq > c.last_seq);
+                }
+                c.last_seq = new_seq;
+                c.updated_at_ms = ts;
+                tx.upsert_conversation(&c)?;
+                tx.put_account_meta(
+                    &format!("conversation_coords:{canonical_cid}"),
+                    &coords_str,
+                    ts,
+                )?;
+                apply_verified_roster_effects(
+                    tx,
+                    &canonical_cid,
+                    SignedMutationKind::PolicyTransition,
+                    &policy_body,
+                    ts,
+                )?;
+                Ok(false)
+            })?;
+            if needs_gap_sync {
+                if let Some(convo_now) = db.backend().get_conversation(&canonical_cid)? {
+                    let _ = self
+                        .sync_conversation_entries(
+                            &session_token,
+                            &canonical_dev_id,
+                            &signer,
+                            &convo_now,
+                        )
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+
+        Err(MLSError::InvalidState("StaleCoordinates".into()))
     }
 
     /// Leave `conversation_id` cleanly (`FC-07`):
@@ -4027,31 +4190,71 @@ impl WasmMlsClient {
     pub(crate) async fn fulfill_pending_group_leaves_impl(&self) -> Result<u32, MLSError> {
         let (session_token, canonical_dev_id) = self.require_live_session()?;
         let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-        let convos = self
-            .require_db_mls()?
-            .backend()
-            .list_conversations(None, 200)?;
-        let mut open_cids = Vec::with_capacity(convos.len());
-        for convo in convos {
-            if !self.is_conversation_closed(&convo.conversation_id)? {
-                open_cids.push(convo.conversation_id);
+        let open_cids = {
+            let backend = self.require_db_mls()?.backend();
+            let convos = backend.list_conversations(None, 200)?;
+            let mut eligible = Vec::with_capacity(convos.len());
+            for convo in convos {
+                let Ok(convo_uuid) = uuid_v4(&convo.conversation_id, "conversationId") else {
+                    continue;
+                };
+                let canonical_cid = convo_uuid.hyphenated().to_string();
+                if self.is_conversation_closed(&canonical_cid)? {
+                    continue;
+                }
+                let local_kind = backend.get_account_meta(
+                    &crate::security_policy::conversation_kind_key(&canonical_cid),
+                )?;
+                if local_kind.as_deref() != Some("group") {
+                    continue;
+                }
+                let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {
+                    continue;
+                };
+                if local_coords["lifecycle"].as_str() != Some("active") {
+                    continue;
+                }
+                if stored_roster(backend, &canonical_cid)?.is_none() {
+                    continue;
+                }
+                eligible.push(canonical_cid);
             }
+            eligible
+        };
+        const GET_STATE_NSID: &str = "blue.catbird.chat.getConversationState";
+        let total_rooms = open_cids.len();
+        if total_rooms > 1 {
+            self.warm_service_auth_tokens(&session_token, GET_STATE_NSID, total_rooms)
+                .await;
         }
+        let remaining_rooms = Rc::new(std::cell::Cell::new(total_rooms));
         let counts: Vec<u32> = stream::iter(open_cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
+                let remaining_rooms = Rc::clone(&remaining_rooms);
                 async move {
-                    self.fulfill_pending_group_leave_for_conversation(
+                    let remaining = remaining_rooms.get().saturating_sub(1);
+                    remaining_rooms.set(remaining);
+                    let leave_fut = self.fulfill_pending_group_leave_for_conversation(
                         session_token,
                         canonical_dev_id,
                         signer,
                         auth_gen,
                         &cid,
-                    )
-                    .await
-                    .unwrap_or(0)
+                    );
+                    let res = if total_rooms > 1 && remaining > 0 {
+                        let (res, _) = futures_util::future::join(
+                            leave_fut,
+                            self.warm_service_auth_tokens(session_token, GET_STATE_NSID, remaining),
+                        )
+                        .await;
+                        res
+                    } else {
+                        leave_fut.await
+                    };
+                    res.unwrap_or(0)
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
@@ -4242,120 +4445,188 @@ impl WasmMlsClient {
             return Ok(0);
         };
 
-        let db = self.require_db_mls()?;
         let prior_sv = prior["stateVersion"].as_i64().unwrap_or(0);
         let prior_epoch = prior["epoch"].as_u64().unwrap_or(0);
         let prior_gen = prior["generation"].as_i64().unwrap_or(0);
         let prior_gch = chat_wire::json_bytes(&prior["groupContextHash"])?;
         let prior_ctag = chat_wire::json_bytes(&prior["confirmationTag"])?;
-        let transition_uuid = uuid::Uuid::new_v4();
-        let transition_id = transition_uuid.to_string();
 
-        let staged = {
-            let backend = db.backend();
-            let overlay = KvWriteOverlay::new(backend);
-            let inner = {
-                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
-                let Some(mut group) =
-                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                else {
-                    return Ok(0);
-                };
-                let own_scoped = format!("{}#{canonical_dev_id}", self.account_did);
-                if !group.members().any(|m| {
-                    std::str::from_utf8(m.credential.serialized_content())
-                        == Ok(own_scoped.as_str())
-                }) {
-                    return Ok(0);
-                }
-                let prefix = format!("{requester_did}#");
-                let mut target_leaves = Vec::new();
-                let mut removed_leaves = Vec::new();
-                for m in group.members() {
-                    if let Ok(id_str) = std::str::from_utf8(m.credential.serialized_content()) {
-                        if let Some(dev_part) = id_str.strip_prefix(&prefix) {
-                            target_leaves.push(m.index);
-                            removed_leaves.push(json!({
-                                "$type": "blue.catbird.chat.defs#removeLeaf",
-                                "userDid": requester_did,
-                                "deviceId": dev_part,
-                            }));
-                        }
-                    }
-                }
-                if target_leaves.is_empty() {
-                    return Ok(0);
-                }
-                let stage_ctx = CommitStageContext {
+        let outcome = self
+            .stage_and_submit_member_removal(
+                RemoveMembersCommitParams {
                     conversation_id: &canonical_cid,
                     convo_uuid: &convo_uuid,
                     group_id: &convo.group_id,
-                    transition_uuid: &transition_uuid,
+                    prior,
                     prior_gen,
                     prior_sv,
                     prior_epoch,
                     prior_gch: &prior_gch,
                     prior_ctag: &prior_ctag,
-                };
-                let staged = stage_mls_commit_in_overlay(
-                    backend,
-                    &mut group,
-                    &provider,
-                    &stage_ctx,
-                    |group, provider| {
-                        let (commit_msg, _, _) = group
-                            .remove_members(provider, signer, &target_leaves)
-                            .map_err(|e| {
-                                MLSError::Cryptography(format!("remove_members: {e:?}"))
-                            })?;
-                        Ok((commit_msg, None))
-                    },
-                )?;
-                (staged, removed_leaves)
-            };
-            (inner, overlay.into_batch())
-        };
-        let ((staged, removed_leaves), kv_batch) = staged;
-        let (body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
-            conversation_id: &canonical_cid,
-            transition_id,
-            group_id: &convo.group_id,
-            prior_gen,
-            prior_sv,
-            prior,
-            actor_did: &self.account_did,
-            actor_device_id: canonical_dev_id,
-            signer_public_key: signer.public(),
-            auth_gen,
-            staged,
-            kv_batch,
-            spec: CommitTransitionSpec {
-                body_type: "blue.catbird.chat.defs#leaveCommitFulfillmentBody",
-                signature_domain: "CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0",
-                manifest: json!({
-                    "participantChanges": [{
-                        "$type": "blue.catbird.chat.defs#removeParticipant",
-                        "userDid": requester_did,
-                    }],
-                    "leafChanges": removed_leaves,
-                }),
-                leave_request_id: Some(leave_request_id),
-                recovery_request_id: None,
-                removed_participant_did: Some(requester_did),
-            },
-        })?;
-        let applied = self
-            .submit_own_commit(
-                session_token,
-                canonical_dev_id,
-                auth_gen,
-                signer,
-                &body,
-                pending,
+                    session_token,
+                    canonical_dev_id,
+                    signer,
+                    auth_gen,
+                    token_warming: None,
+                },
+                false,
+                |group| {
+                    let own_scoped = format!("{}#{canonical_dev_id}", self.account_did);
+                    if !group.members().any(|m| {
+                        std::str::from_utf8(m.credential.serialized_content())
+                            == Ok(own_scoped.as_str())
+                    }) {
+                        return Ok(None);
+                    }
+                    let prefix = format!("{requester_did}#");
+                    let mut target_leaves = Vec::new();
+                    let mut removed_leaves = Vec::new();
+                    for m in group.members() {
+                        if let Ok(id_str) = std::str::from_utf8(m.credential.serialized_content()) {
+                            if let Some(dev_part) = id_str.strip_prefix(&prefix) {
+                                target_leaves.push(m.index);
+                                removed_leaves.push(json!({
+                                    "$type": "blue.catbird.chat.defs#removeLeaf",
+                                    "userDid": requester_did,
+                                    "deviceId": dev_part,
+                                }));
+                            }
+                        }
+                    }
+                    if target_leaves.is_empty() {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        target_leaves,
+                        CommitTransitionSpec {
+                            body_type: "blue.catbird.chat.defs#leaveCommitFulfillmentBody",
+                            signature_domain: "CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0",
+                            manifest: json!({
+                                "participantChanges": [{
+                                    "$type": "blue.catbird.chat.defs#removeParticipant",
+                                    "userDid": requester_did,
+                                }],
+                                "leafChanges": removed_leaves,
+                            }),
+                            leave_request_id: Some(leave_request_id),
+                            recovery_request_id: None,
+                            removed_participant_did: Some(requester_did),
+                        },
+                    )))
+                },
             )
             .await?;
-        Ok(u32::from(applied))
+        match outcome {
+            MemberRemovalCommitOutcome::NoTargets => Ok(0),
+            MemberRemovalCommitOutcome::Submitted(submit_res) => Ok(u32::from(submit_res?)),
+        }
+    }
+
+    async fn stage_and_submit_member_removal<F>(
+        &self,
+        params: RemoveMembersCommitParams<'_>,
+        missing_group_is_error: bool,
+        select_targets: F,
+    ) -> Result<MemberRemovalCommitOutcome, MLSError>
+    where
+        F: FnOnce(
+            &MlsGroup,
+        ) -> Result<Option<(Vec<LeafNodeIndex>, CommitTransitionSpec)>, MLSError>,
+    {
+        let transition_uuid = uuid::Uuid::new_v4();
+        let transition_id = transition_uuid.to_string();
+        let staged_opt = {
+            let db = self.require_db_mls()?;
+            let backend = db.backend();
+            let overlay = KvWriteOverlay::new(backend);
+            let inner_opt = {
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+                let Some(mut group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(params.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                else {
+                    if missing_group_is_error {
+                        return Err(MLSError::group_not_found("missing MlsGroup"));
+                    }
+                    return Ok(MemberRemovalCommitOutcome::NoTargets);
+                };
+                match select_targets(&group)? {
+                    None => None,
+                    Some((target_leaves, spec)) => {
+                        let stage_ctx = CommitStageContext {
+                            conversation_id: params.conversation_id,
+                            convo_uuid: params.convo_uuid,
+                            group_id: params.group_id,
+                            transition_uuid: &transition_uuid,
+                            prior_gen: params.prior_gen,
+                            prior_sv: params.prior_sv,
+                            prior_epoch: params.prior_epoch,
+                            prior_gch: params.prior_gch,
+                            prior_ctag: params.prior_ctag,
+                        };
+                        let staged = stage_mls_commit_in_overlay(
+                            backend,
+                            &mut group,
+                            &provider,
+                            &stage_ctx,
+                            |group, provider| {
+                                let (commit_msg, _, _) = group
+                                    .remove_members(provider, params.signer, &target_leaves)
+                                    .map_err(|e| {
+                                        MLSError::Cryptography(format!("remove_members: {e:?}"))
+                                    })?;
+                                Ok((commit_msg, None))
+                            },
+                        )?;
+                        Some((staged, spec))
+                    }
+                }
+            };
+            inner_opt.map(|inner| (inner, overlay.into_batch()))
+        };
+        let Some(((staged, spec), kv_batch)) = staged_opt else {
+            return Ok(MemberRemovalCommitOutcome::NoTargets);
+        };
+        let (body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
+            conversation_id: params.conversation_id,
+            transition_id,
+            group_id: params.group_id,
+            prior_gen: params.prior_gen,
+            prior_sv: params.prior_sv,
+            prior: params.prior,
+            actor_did: &self.account_did,
+            actor_device_id: params.canonical_dev_id,
+            signer_public_key: params.signer.public(),
+            auth_gen: params.auth_gen,
+            staged,
+            kv_batch,
+            spec,
+        })?;
+        let submit_fut = self.submit_own_commit(
+            params.session_token,
+            params.canonical_dev_id,
+            params.auth_gen,
+            params.signer,
+            &body,
+            pending,
+        );
+        let submit_res = if let Some(warming) = params.token_warming {
+            let remaining = warming.remaining_commits.get().saturating_sub(1);
+            warming.remaining_commits.set(remaining);
+            if warming.estimated_commits > 1 && remaining > 0 {
+                let (res, _) = futures_util::future::join(
+                    submit_fut,
+                    self.warm_service_auth_tokens(params.session_token, warming.nsid, remaining),
+                )
+                .await;
+                res
+            } else {
+                submit_fut.await
+            }
+        } else {
+            submit_fut.await
+        };
+        Ok(MemberRemovalCommitOutcome::Submitted(submit_res))
     }
 
     /// Remove a specific revoked own-account device leaf (`{account_did}#{target_device_id}`) from
@@ -4371,13 +4642,40 @@ impl WasmMlsClient {
             .require_db_mls()?
             .backend()
             .list_conversations(None, 200)?;
-        let cids: Vec<String> = convos.into_iter().map(|c| c.conversation_id).collect();
+        const SUBMIT_TRANSITION_NSID: &str = "blue.catbird.chat.submitTransition";
+        let mut estimated_commits = 0usize;
+        let mut cids = Vec::with_capacity(convos.len());
+        for convo in convos {
+            if !self.is_conversation_closed(&convo.conversation_id)?
+                && self
+                    .cached_epoch_roster(&convo.group_id, convo.epoch)
+                    .is_ok_and(|roster| {
+                        roster
+                            .leaves
+                            .iter()
+                            .any(|(did, leaf)| did == &self.account_did && leaf == target_device_id)
+                    })
+            {
+                estimated_commits += 1;
+            }
+            cids.push(convo.conversation_id);
+        }
+        if estimated_commits > 1 {
+            self.warm_service_auth_tokens(
+                &session_token,
+                SUBMIT_TRANSITION_NSID,
+                estimated_commits,
+            )
+            .await;
+        }
+        let remaining_commits = Rc::new(std::cell::Cell::new(estimated_commits));
         let results: Vec<Result<bool, MLSError>> = stream::iter(cids)
             .map(|cid| {
                 let session_token = &session_token;
                 let canonical_dev_id = &canonical_dev_id;
                 let signer = &signer;
                 let target_scoped = &target_scoped;
+                let remaining_commits = Rc::clone(&remaining_commits);
                 async move {
                     let _guard = self.room_sync.acquire(&cid).await;
                     let Some(convo) = self.require_db_mls()?.backend().get_conversation(&cid)?
@@ -4402,110 +4700,68 @@ impl WasmMlsClient {
                     ) else {
                         return Ok(false);
                     };
-                    let transition_uuid = uuid::Uuid::new_v4();
-                    let transition_id = transition_uuid.to_string();
-                    let staged_opt = {
-                        let db = self.require_db_mls()?;
-                        let backend = db.backend();
-                        let overlay = KvWriteOverlay::new(backend);
-                        let inner_opt = {
-                            let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
-                            let Some(mut group) = MlsGroup::load(
-                                provider.storage(),
-                                &GroupId::from_slice(&convo.group_id),
-                            )
-                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                            else {
-                                return Ok(false);
-                            };
-                            let mut target_leaves = Vec::new();
-                            let mut removed_leaves = Vec::new();
-                            for m in group.members() {
-                                if std::str::from_utf8(m.credential.serialized_content())
-                                    == Ok(target_scoped.as_str())
-                                {
-                                    target_leaves.push(m.index);
-                                    removed_leaves.push(json!({
-                                        "$type": "blue.catbird.chat.defs#removeLeaf",
-                                        "userDid": self.account_did,
-                                        "deviceId": target_device_id,
-                                    }));
+                    let outcome = self
+                        .stage_and_submit_member_removal(
+                            RemoveMembersCommitParams {
+                                conversation_id: &cid,
+                                convo_uuid: &convo_uuid,
+                                group_id: &convo.group_id,
+                                prior,
+                                prior_gen,
+                                prior_sv,
+                                prior_epoch,
+                                prior_gch: &prior_gch,
+                                prior_ctag: &prior_ctag,
+                                session_token,
+                                canonical_dev_id,
+                                signer,
+                                auth_gen,
+                                token_warming: Some(SubmitTokenWarming {
+                                    nsid: SUBMIT_TRANSITION_NSID,
+                                    estimated_commits,
+                                    remaining_commits: remaining_commits.as_ref(),
+                                }),
+                            },
+                            false,
+                            |group| {
+                                let mut target_leaves = Vec::new();
+                                let mut removed_leaves = Vec::new();
+                                for m in group.members() {
+                                    if std::str::from_utf8(m.credential.serialized_content())
+                                        == Ok(target_scoped.as_str())
+                                    {
+                                        target_leaves.push(m.index);
+                                        removed_leaves.push(json!({
+                                            "$type": "blue.catbird.chat.defs#removeLeaf",
+                                            "userDid": self.account_did,
+                                            "deviceId": target_device_id,
+                                        }));
+                                    }
                                 }
-                            }
-                            if target_leaves.is_empty() {
-                                None
-                            } else {
-                                let stage_ctx = CommitStageContext {
-                                    conversation_id: &cid,
-                                    convo_uuid: &convo_uuid,
-                                    group_id: &convo.group_id,
-                                    transition_uuid: &transition_uuid,
-                                    prior_gen,
-                                    prior_sv,
-                                    prior_epoch,
-                                    prior_gch: &prior_gch,
-                                    prior_ctag: &prior_ctag,
-                                };
-                                let staged = stage_mls_commit_in_overlay(
-                                    backend,
-                                    &mut group,
-                                    &provider,
-                                    &stage_ctx,
-                                    |group, provider| {
-                                        let (commit_msg, _, _) = group
-                                            .remove_members(provider, signer, &target_leaves)
-                                            .map_err(|e| {
-                                                MLSError::Cryptography(format!(
-                                                    "remove_members: {e:?}"
-                                                ))
-                                            })?;
-                                        Ok((commit_msg, None))
+                                if target_leaves.is_empty() {
+                                    return Ok(None);
+                                }
+                                Ok(Some((
+                                    target_leaves,
+                                    CommitTransitionSpec {
+                                        body_type: "blue.catbird.chat.defs#commitTransitionBody",
+                                        signature_domain: "CATBIRD-CHAT-COMMIT\0",
+                                        manifest: json!({
+                                            "participantChanges": [],
+                                            "leafChanges": removed_leaves,
+                                        }),
+                                        leave_request_id: None,
+                                        recovery_request_id: None,
+                                        removed_participant_did: None,
                                     },
-                                )?;
-                                Some((staged, removed_leaves))
-                            }
-                        };
-                        inner_opt.map(|inner| (inner, overlay.into_batch()))
-                    };
-                    let Some(((staged, removed_leaves), kv_batch)) = staged_opt else {
-                        return Ok(false);
-                    };
-                    let (body, pending) = build_commit_transition_envelope(CommitEnvelopeParams {
-                        conversation_id: &cid,
-                        transition_id,
-                        group_id: &convo.group_id,
-                        prior_gen,
-                        prior_sv,
-                        prior,
-                        actor_did: &self.account_did,
-                        actor_device_id: canonical_dev_id,
-                        signer_public_key: signer.public(),
-                        auth_gen,
-                        staged,
-                        kv_batch,
-                        spec: CommitTransitionSpec {
-                            body_type: "blue.catbird.chat.defs#commitTransitionBody",
-                            signature_domain: "CATBIRD-CHAT-COMMIT\0",
-                            manifest: json!({
-                                "participantChanges": [],
-                                "leafChanges": removed_leaves,
-                            }),
-                            leave_request_id: None,
-                            recovery_request_id: None,
-                            removed_participant_did: None,
-                        },
-                    })?;
-                    Ok(self
-                        .submit_own_commit(
-                            session_token,
-                            canonical_dev_id,
-                            auth_gen,
-                            signer,
-                            &body,
-                            pending,
+                                )))
+                            },
                         )
-                        .await
-                        .is_ok())
+                        .await?;
+                    match outcome {
+                        MemberRemovalCommitOutcome::NoTargets => Ok(false),
+                        MemberRemovalCommitOutcome::Submitted(submit_res) => Ok(submit_res.is_ok()),
+                    }
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)

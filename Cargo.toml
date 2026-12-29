@@ -31,10 +31,10 @@ serde-wasm-bindgen = "0.6"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-blake3 = "1"
+blake3 = { version = "1", optional = true }
 
 # OpenMLS — same versions as catbird-mls (Phase 1 unified 0.10.0-rc.1 + 0x0010 renumber fork)
-openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution", "draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution"] }
 openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["draft-ietf-mls-pq-ciphersuites"] }
@@ -179,12 +179,13 @@ opt-level = 3
 
 [features]
 default = []
+# Opt-in T7-GOLDEN-50 conformance verification exports (`verifyGoldenManifest` /
+# `verifyGoldenTranscriptJson`) and in-memory SQLite replay plumbing.
+golden-conformance = ["dep:blake3"]
+# Expose test-only helpers (such as `SqliteConn::open_in_memory`) for integration tests.
+test-support = []
 # Tests that read recorded transcripts from an unpublished ../catbird-sim checkout.
-catbird-sim-fixtures = []
-
-[lints.rust]
-# Transitional: crate contains wasm-only helpers that may be unused depending on target.
-dead_code = "allow"
+catbird-sim-fixtures = ["golden-conformance"]
 
 [lints.clippy]
 correctness = { level = "deny", priority = -1 }

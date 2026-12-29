@@ -1,7 +1,7 @@
 //! Browser WASM `#[wasm_bindgen]` wrapper around unified `catbird_mls::client` + `WasmAccountDb` (`Spec §6.3`, `G2`, `D3`, `D4`, `I6`, `I8`, `I15`, `I16`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
@@ -62,11 +62,192 @@ pub(crate) struct CachedEpochRoster {
     pub(crate) member_dids: Vec<String>,
 }
 
+pub(crate) const SERVICE_AUTH_TOKEN_MAX_AGE_MS: i64 = 40_000;
+pub(crate) const SERVICE_AUTH_WARM_REFRESH_THRESHOLD_MS: i64 = 30_000;
+pub(crate) const MAX_TOTAL_POOLED_AUTH_TOKENS: usize = 24;
+
 #[derive(Clone)]
-pub(crate) struct WarmSendServiceAuth {
+pub(crate) struct PooledServiceAuthToken {
     pub(crate) scope_key: String,
     pub(crate) token: Zeroizing<String>,
     pub(crate) minted_at_ms: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceAuthTokenPool {
+    queued: HashMap<String, VecDeque<PooledServiceAuthToken>>,
+    in_flight: HashMap<String, usize>,
+    generation: u64,
+}
+
+impl ServiceAuthTokenPool {
+    pub(crate) fn evict_expired(&mut self, now: i64, max_age_ms: i64) {
+        self.queued.retain(|_, queue| {
+            queue.retain(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                (0..max_age_ms).contains(&age_ms)
+            });
+            !queue.is_empty()
+        });
+    }
+
+    pub(crate) fn pop_valid(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<Zeroizing<String>> {
+        self.evict_expired(now, max_age_ms);
+        let mut popped = None;
+        let remove_key = if let Some(queue) = self.queued.get_mut(nsid) {
+            while let Some(entry) = queue.pop_front() {
+                if entry.scope_key == scope_key {
+                    popped = Some(entry.token);
+                    break;
+                }
+            }
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.queued.remove(nsid);
+        }
+        popped
+    }
+
+    pub(crate) fn has_fresh(
+        &mut self,
+        nsid: &str,
+        scope_key: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).is_some_and(|queue| {
+            queue.iter().any(|entry| {
+                let age_ms = now.saturating_sub(entry.minted_at_ms);
+                entry.scope_key == scope_key && (0..max_age_ms).contains(&age_ms)
+            })
+        })
+    }
+
+    pub(crate) fn in_flight_for(&self, nsid: &str) -> usize {
+        self.in_flight.get(nsid).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn reserve_warm_slots(
+        &mut self,
+        nsid: &str,
+        desired: usize,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> (usize, u64) {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        let nsid_target = desired.min(max_per_nsid);
+        let nsid_needed = nsid_target.saturating_sub(nsid_queued.saturating_add(nsid_in_flight));
+        if nsid_needed == 0 {
+            return (0, self.generation);
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        let global_headroom = MAX_TOTAL_POOLED_AUTH_TOKENS
+            .saturating_sub(total_queued.saturating_add(total_in_flight));
+        let reserved = nsid_needed.min(global_headroom);
+        if reserved > 0 {
+            *self.in_flight.entry(nsid.to_string()).or_insert(0) += reserved;
+        }
+        (reserved, self.generation)
+    }
+
+    pub(crate) fn reserve_one_refresh_slot(
+        &mut self,
+        nsid: &str,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> Option<u64> {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let nsid_in_flight = self.in_flight_for(nsid);
+        if nsid_in_flight > 0 || nsid_queued.saturating_add(nsid_in_flight) >= max_per_nsid {
+            return None;
+        }
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        let total_in_flight: usize = self.in_flight.values().sum();
+        if total_queued.saturating_add(total_in_flight) >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return None;
+        }
+        *self.in_flight.entry(nsid.to_string()).or_insert(0) += 1;
+        Some(self.generation)
+    }
+
+    pub(crate) fn release_in_flight(&mut self, nsid: &str, generation: u64, count: usize) {
+        if self.generation != generation || count == 0 {
+            return;
+        }
+        if let Some(slot) = self.in_flight.get_mut(nsid) {
+            *slot = slot.saturating_sub(count);
+            if *slot == 0 {
+                self.in_flight.remove(nsid);
+            }
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        nsid: &str,
+        entry: PooledServiceAuthToken,
+        generation: u64,
+        max_per_nsid: usize,
+        now: i64,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        let age_ms = now.saturating_sub(entry.minted_at_ms);
+        if !(0..SERVICE_AUTH_TOKEN_MAX_AGE_MS).contains(&age_ms) {
+            return false;
+        }
+        let nsid_queued = self.queued.get(nsid).map_or(0, VecDeque::len);
+        let total_queued: usize = self.queued.values().map(VecDeque::len).sum();
+        if nsid_queued >= max_per_nsid || total_queued >= MAX_TOTAL_POOLED_AUTH_TOKENS {
+            return false;
+        }
+        self.queued
+            .entry(nsid.to_string())
+            .or_default()
+            .push_back(entry);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.queued.clear();
+        self.in_flight.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn queued_count(&mut self, nsid: &str, now: i64) -> usize {
+        self.evict_expired(now, SERVICE_AUTH_TOKEN_MAX_AGE_MS);
+        self.queued.get(nsid).map_or(0, VecDeque::len)
+    }
+}
+
+pub(crate) struct CachedArchiveGateway {
+    pub(crate) generation: u64,
+    pub(crate) scope_key: String,
+    pub(crate) device_id: String,
+    pub(crate) gateway: std::sync::Arc<crate::wasm_archive::WebArchiveGateway>,
+}
+
+pub(crate) struct CachedMailboxSession {
+    pub(crate) generation: u64,
+    pub(crate) scope_key: String,
+    pub(crate) device_id: String,
+    pub(crate) session: catbird_mls::labyrinth::LabyrinthSession,
 }
 
 #[derive(Clone)]
@@ -110,6 +291,94 @@ impl RoomSyncLocks {
     }
 }
 
+type VerifiedDevicePairs = Vec<(String, Vec<u8>)>;
+
+pub(crate) struct InFlightDidVerify {
+    lock: std::sync::Arc<futures_util::lock::Mutex<()>>,
+    persist: bool,
+    force_did_refresh: bool,
+    pairs: Rc<RefCell<Option<VerifiedDevicePairs>>>,
+}
+
+pub(crate) struct DidVerifyLeader {
+    map: Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>,
+    key: String,
+    slot: Rc<InFlightDidVerify>,
+    _guard: futures_util::lock::OwnedMutexGuard<()>,
+}
+
+impl DidVerifyLeader {
+    pub(crate) fn publish_pairs(&self, pairs: &VerifiedDevicePairs) {
+        if !pairs.is_empty() {
+            *self.slot.pairs.borrow_mut() = Some(pairs.clone());
+        }
+    }
+}
+
+impl Drop for DidVerifyLeader {
+    fn drop(&mut self) {
+        let mut map = self.map.borrow_mut();
+        if map
+            .get(&self.key)
+            .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) enum DidVerifyTurn {
+    Leader(DidVerifyLeader),
+    Wait {
+        lock: futures_util::lock::OwnedMutexLockFuture<()>,
+        shared_pairs: Option<Rc<RefCell<Option<VerifiedDevicePairs>>>>,
+    },
+}
+
+/// Per-DID single-flight coalescer for live PDS device-key verification passes.
+/// Concurrent callers for the same DID share an in-flight live fetch; once that fetch finishes,
+/// its slot is removed on drop so subsequent fresh verifications always query the PDS live.
+/// Drops all `RefCell` borrows before returning any lock future so borrows are never held across `.await`.
+#[derive(Clone, Default)]
+pub(crate) struct DidVerifyLocks(Rc<RefCell<HashMap<String, Rc<InFlightDidVerify>>>>);
+
+impl DidVerifyLocks {
+    pub(crate) fn begin_or_join(
+        &self,
+        did: &str,
+        persist: bool,
+        force_did_refresh: bool,
+    ) -> DidVerifyTurn {
+        let key = did.to_ascii_lowercase();
+        let mut dids = self.0.borrow_mut();
+        if let Some(existing) = dids.get(&key).cloned() {
+            let compatible = (!persist || existing.persist)
+                && (!force_did_refresh || existing.force_did_refresh);
+            let shared_pairs = compatible.then(|| Rc::clone(&existing.pairs));
+            let lock = existing.lock.clone().lock_owned();
+            return DidVerifyTurn::Wait { lock, shared_pairs };
+        }
+        let lock = std::sync::Arc::new(futures_util::lock::Mutex::new(()));
+        let guard = lock
+            .clone()
+            .try_lock_owned()
+            .expect("fresh per-DID verify mutex must lock immediately");
+        let slot = Rc::new(InFlightDidVerify {
+            lock,
+            persist,
+            force_did_refresh,
+            pairs: Rc::new(RefCell::new(None)),
+        });
+        dids.insert(key.clone(), Rc::clone(&slot));
+        DidVerifyTurn::Leader(DidVerifyLeader {
+            map: Rc::clone(&self.0),
+            key,
+            slot,
+            _guard: guard,
+        })
+    }
+}
+
 /// Unified browser WASM MLS client backed by per-account `catbird-mls/<did_hash>.db` on OPFS (`sqlite3mc` ChaCha20).
 #[wasm_bindgen]
 pub struct WasmMlsClient {
@@ -126,6 +395,7 @@ pub struct WasmMlsClient {
     pub(crate) pending_otc_initiator: RefCell<Option<PendingOtcInitiator>>,
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
     pub(crate) room_sync: RoomSyncLocks,
+    pub(crate) did_verify_locks: DidVerifyLocks,
     pub(crate) archive_flush: Rc<futures_util::lock::Mutex<()>>,
     /// Held while recovery methods change, so that a replacement code reaches whoever asked for
     /// it. Taken after `archive_flush` only with `try_lock`: its holders may flush.
@@ -135,11 +405,13 @@ pub struct WasmMlsClient {
     pub(crate) peer_floor_group_loads: Rc<std::cell::Cell<u64>>,
     pub(crate) last_read_states:
         RefCell<HashMap<String, catbird_mls::client::MailboxReadStateRecord>>,
-    pub(crate) warm_send_auth: Rc<RefCell<Option<WarmSendServiceAuth>>>,
-    pub(crate) warming_send_auth: Rc<std::cell::Cell<bool>>,
+    pub(crate) service_auth_pool: Rc<RefCell<ServiceAuthTokenPool>>,
     pub(crate) space_credential_cache:
         Rc<RefCell<HashMap<SpaceCredentialCacheKey, CachedSpaceCredential>>>,
     pub(crate) pds_device_key_cache: Rc<RefCell<HashMap<String, CachedPdsDeviceKeys>>>,
+    pub(crate) archive_gateway_generation: Rc<std::cell::Cell<u64>>,
+    pub(crate) archive_gateway: Rc<RefCell<Option<CachedArchiveGateway>>>,
+    pub(crate) mailbox_session: Rc<futures_util::lock::Mutex<Option<CachedMailboxSession>>>,
     pub(crate) platform_change_observer: Rc<RefCell<Option<js_sys::Function>>>,
     pub(crate) reported_unrecognized_own_devices: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) local_state_was_reset: bool,
@@ -235,10 +507,10 @@ impl WasmMlsClient {
     fn clear_in_memory_session_state(&self) {
         *self.auth_token.borrow_mut() = None;
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
-        self.warming_send_auth.set(false);
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
         self.pds_device_key_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         *self.platform_change_observer.borrow_mut() = None;
         self.reported_unrecognized_own_devices.borrow_mut().clear();
         crate::sync_public_api_state(&self.home_ds_endpoint, &self.home_ds_did, None);
@@ -292,8 +564,9 @@ impl WasmMlsClient {
         let cleaned = token.map(Zeroizing::new).filter(|s| !s.trim().is_empty());
         let changed = self.auth_token.borrow().as_deref() != cleaned.as_deref();
         if changed || cleaned.is_none() {
-            *self.warm_send_auth.borrow_mut() = None;
+            self.service_auth_pool.borrow_mut().clear();
             self.space_credential_cache.borrow_mut().clear();
+            self.invalidate_archive_gateway();
         }
         if cleaned.is_none() {
             self.last_read_states.borrow_mut().clear();
@@ -310,8 +583,9 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = setPetrelAuth)]
     pub fn set_petrel_auth(&self, auth: Option<crate::wasm_auth::WasmAuthClient>) {
         let inner = auth.map(|a| Rc::clone(&a.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         if inner.is_none() {
             self.last_read_states.borrow_mut().clear();
         }
@@ -333,8 +607,9 @@ impl WasmMlsClient {
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner));
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         crate::sync_public_api_petrel_auth(
             &self.home_ds_endpoint,
             &self.home_ds_did,
@@ -349,8 +624,9 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = clearPetrelAuth)]
     pub fn clear_petrel_auth(&self) {
         *self.petrel_auth.borrow_mut() = None;
-        *self.warm_send_auth.borrow_mut() = None;
+        self.service_auth_pool.borrow_mut().clear();
         self.space_credential_cache.borrow_mut().clear();
+        self.invalidate_archive_gateway();
         self.last_read_states.borrow_mut().clear();
         crate::sync_public_api_petrel_auth(&self.home_ds_endpoint, &self.home_ds_did, None);
     }
@@ -829,6 +1105,130 @@ impl WasmMlsClient {
         to_js_val(&rows)
     }
 
+    /// Search decrypted message history stored in local OPFS SQLite across up to 200
+    /// conversations and 500 messages per room, filtering out non-displayable control payloads,
+    /// matching case-insensitively, and retaining at most the 100 newest hits while scanning.
+    #[wasm_bindgen(js_name = searchMessages)]
+    pub fn search_messages(&self, query: String) -> Result<JsValue, JsValue> {
+        use crate::message_search::{
+            extract_searchable_message_text, RankedSearchHit, TopSearchHits,
+        };
+
+        const SEARCH_CONVERSATIONS_LIMIT: usize = 200;
+        const SEARCH_MESSAGES_PER_CONVO_LIMIT: usize = 500;
+        const SEARCH_MAX_HITS: usize = 100;
+
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchMessageHitView {
+            message_id: String,
+            conversation_id: String,
+            conversation_name: String,
+            sender_did: String,
+            content: String,
+            created_at_ms: f64,
+        }
+
+        if query.trim().is_empty() {
+            return to_js_val(&Vec::<SearchMessageHitView>::new());
+        }
+
+        let db = self.require_db()?;
+        let backend = db.backend();
+        let lower_query = query.to_lowercase();
+        let rows = backend
+            .list_conversations(None, SEARCH_CONVERSATIONS_LIMIT)
+            .map_err(mls_to_js_err)?;
+
+        let mut top_hits = TopSearchHits::new(SEARCH_MAX_HITS);
+        for row in rows {
+            let msgs = match backend.list_messages(
+                &row.conversation_id,
+                None,
+                SEARCH_MESSAGES_PER_CONVO_LIMIT,
+            ) {
+                Ok(msgs) if !msgs.is_empty() => msgs,
+                _ => continue,
+            };
+
+            let mut convo_name: Option<String> = None;
+            let resolve_convo_name = |cached: &mut Option<String>| -> String {
+                if let Some(name) = cached.as_ref() {
+                    return name.clone();
+                }
+                let meta_title = backend
+                    .get_group_metadata(&row.conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.title)
+                    .filter(|t| !t.trim().is_empty());
+                let resolved = meta_title
+                    .or_else(|| row.title.clone().filter(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| {
+                        let mut members = self
+                            .cached_epoch_roster(&row.group_id, row.epoch)
+                            .map(|r| r.member_dids)
+                            .unwrap_or_default();
+                        if members.is_empty() {
+                            let mut seen = BTreeSet::new();
+                            for m in &msgs {
+                                let sender = m.sender_did.trim();
+                                if !sender.is_empty() && seen.insert(sender.to_owned()) {
+                                    members.push(sender.to_owned());
+                                }
+                            }
+                            if !self.account_did.is_empty() && seen.insert(self.account_did.clone())
+                            {
+                                members.push(self.account_did.clone());
+                            }
+                        }
+                        if members.is_empty() {
+                            row.conversation_id.clone()
+                        } else {
+                            members.join(", ")
+                        }
+                    });
+                *cached = Some(resolved.clone());
+                resolved
+            };
+
+            for msg in &msgs {
+                if !top_hits.would_retain(msg.created_at_ms, msg.seq, &msg.message_id) {
+                    continue;
+                }
+                let Some(content) = extract_searchable_message_text(&msg.plaintext_json) else {
+                    continue;
+                };
+                if content.to_lowercase().contains(&lower_query) {
+                    let conversation_name = resolve_convo_name(&mut convo_name);
+                    top_hits.push(RankedSearchHit {
+                        created_at_ms: msg.created_at_ms,
+                        seq: msg.seq,
+                        message_id: msg.message_id.clone(),
+                        conversation_id: msg.conversation_id.clone(),
+                        conversation_name,
+                        sender_did: msg.sender_did.clone(),
+                        content,
+                    });
+                }
+            }
+        }
+
+        let hits: Vec<SearchMessageHitView> = top_hits
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| SearchMessageHitView {
+                message_id: hit.message_id,
+                conversation_id: hit.conversation_id,
+                conversation_name: hit.conversation_name,
+                sender_did: hit.sender_did,
+                content: hit.content,
+                created_at_ms: hit.created_at_ms as f64,
+            })
+            .collect();
+        to_js_val(&hits)
+    }
+
     #[wasm_bindgen(js_name = listRequests)]
     pub fn list_requests(&self, consent_filter: Option<String>) -> Result<JsValue, JsValue> {
         let rows = self
@@ -1116,6 +1516,28 @@ impl WasmMlsClient {
             .map_err(mls_to_js_err)
     }
 
+    #[wasm_bindgen(js_name = promoteMember)]
+    pub async fn promote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.promote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = demoteMember)]
+    pub async fn demote_member(
+        &self,
+        conversation_id: String,
+        target_did: String,
+    ) -> Result<(), JsValue> {
+        self.demote_member_impl(&conversation_id, &target_did)
+            .await
+            .map_err(mls_to_js_err)
+    }
+
     #[wasm_bindgen(js_name = updateGroupMetadata)]
     pub async fn update_group_metadata(
         &self,
@@ -1161,7 +1583,7 @@ impl WasmMlsClient {
     #[wasm_bindgen(js_name = syncForPoll)]
     pub async fn sync_for_poll(&self) -> Result<u32, JsValue> {
         let inventory_read = std::cell::Cell::new(false);
-        self.sync_tracking_inventory(&inventory_read)
+        self.sync_tracking_inventory_with_options(&inventory_read, false)
             .await
             .map_err(|failure| {
                 let error = js_sys::Error::new(&failure.to_string());
@@ -1620,6 +2042,21 @@ impl WasmMlsClient {
 }
 
 impl WasmMlsClient {
+    pub(crate) fn invalidate_archive_gateway(&self) {
+        self.archive_gateway_generation
+            .set(self.archive_gateway_generation.get().wrapping_add(1));
+        *self.archive_gateway.borrow_mut() = None;
+        if let Some(mut guard) = self.mailbox_session.try_lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn invalidate_archive_inventories(&self) {
+        if let Some(cached) = self.archive_gateway.borrow().as_ref() {
+            cached.gateway.verified_inventories.borrow_mut().clear();
+        }
+    }
+
     pub(crate) fn evict_epoch_roster_cache(&self, group_id: &[u8]) {
         self.epoch_roster_cache
             .borrow_mut()
@@ -1714,6 +2151,22 @@ impl WasmMlsClient {
     }
 
     #[doc(hidden)]
+    pub async fn warm_service_auth_for_nsid_test(&self, nsid: &str, desired: usize) -> usize {
+        let Some((session_token, _)) = self.live_session() else {
+            return 0;
+        };
+        self.warm_service_auth_tokens(&session_token, nsid, desired)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn pooled_service_auth_count_test(&self, nsid: &str) -> usize {
+        self.service_auth_pool
+            .borrow_mut()
+            .queued_count(nsid, now_ms())
+    }
+
+    #[doc(hidden)]
     pub fn open_with_db_path(
         account_did: String,
         device_id: String,
@@ -1769,19 +2222,82 @@ impl WasmMlsClient {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::default(),
             recovery_changes: Rc::default(),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(std::cell::Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
             platform_change_observer: Rc::new(RefCell::new(None)),
             reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset,
+            pending_erasure_db_path: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_for_test(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        db_key_hex: String,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
+        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
+        let conn = Rc::new(
+            SqliteConn::open_in_memory(&db_key_hex)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?,
+        );
+        let db = WasmAccountDb::new(conn);
+        let ts = now_ms();
+        db.write_tx(|tx| {
+            tx.put_account_meta("owner_did", &normalized_did, ts)?;
+            tx.put_account_meta("device_id", &device_id, ts)?;
+            tx.put_account_meta("home_ds_did", &home_ds_did, ts)?;
+            tx.put_account_meta("home_ds_endpoint", &home_ds_endpoint, ts)?;
+            tx.put_account_meta("pds_endpoint", &pds_endpoint, ts)?;
+            Ok(())
+        })
+        .map_err(mls_to_js_err)?;
+        Ok(Self {
+            account_did: normalized_did,
+            account_did_hash: did_hash,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            auth_token: RefCell::new(None),
+            petrel_auth: RefCell::new(None),
+            http: reqwest::Client::new(),
+            db: Some(db),
+            pending_otc_initiator: RefCell::new(None),
+            pending_otc_offer_digits: RefCell::new(None),
+            room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
+            archive_flush: Rc::default(),
+            recovery_changes: Rc::default(),
+            epoch_roster_cache: RefCell::new(HashMap::new()),
+            peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
+            peer_floor_group_loads: Rc::new(std::cell::Cell::new(0)),
+            last_read_states: RefCell::new(HashMap::new()),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
+            space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
+            pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(std::cell::Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
+            platform_change_observer: Rc::new(RefCell::new(None)),
+            reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
+            local_state_was_reset: false,
             pending_erasure_db_path: None,
         })
     }
@@ -1975,6 +2491,88 @@ impl WasmMlsClient {
         Ok(client)
     }
 
+    #[doc(hidden)]
+    pub async fn test_resolve_did_document(
+        &self,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.resolve_did_document_with_options("test-session", did, force_refresh)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_resolve_peer_home_ds_did(
+        &self,
+        did: &str,
+        force_refresh: bool,
+    ) -> Result<Option<String>, String> {
+        self.resolve_peer_home_ds_did_with_options("test-session", did, force_refresh)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_via_pds(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.verify_peer_device_keys_via_pds("test-session", did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_cached(
+        &self,
+        did: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.verify_peer_device_keys_cached("test-session", did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_pds_device_key(&self, did: &str, device: &str) -> Result<Vec<u8>, String> {
+        let mut peer_map = std::collections::BTreeMap::new();
+        self.pds_device_key("test-session", &mut peer_map, did, device)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_pds_device_key_cached(
+        &self,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut peer_map = std::collections::BTreeMap::new();
+        self.pds_device_key_cached("test-session", &mut peer_map, did, device)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_batch(
+        &self,
+        dids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
+        self.verify_peer_device_keys_batch("test-session", dids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[doc(hidden)]
+    pub async fn test_verify_peer_device_keys_batch_cached(
+        &self,
+        dids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>, String> {
+        self.verify_peer_device_keys_batch_cached("test-session", dids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) async fn ensure_legacy_credential_idb_purged_once(&self) {
         const PURGED_KEY: &str = "legacy_idb_credentials_purged_v1";
         let already = self
@@ -2050,536 +2648,6 @@ pub(crate) async fn purge_legacy_credential_idb_best_effort(extra_prefix: Option
         req.set_onblocked(None);
         drop((on_success_slot, on_error_slot, on_blocked_slot));
     }
-}
-
-fn minify_validated_json_raw(raw: &str) -> Vec<u8> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut in_string = false;
-    let mut escape = false;
-    for &b in bytes {
-        if in_string {
-            out.push(b);
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-        } else if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
-            continue;
-        } else {
-            if b == b'"' {
-                in_string = true;
-            }
-            out.push(b);
-        }
-    }
-    out
-}
-
-fn is_hex_len(value: &str, expected_len: usize) -> bool {
-    value.len() == expected_len && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn verify_optional_tls_artifacts(node: &serde_json::Value) -> Result<usize, String> {
-    use openmls::prelude::tls_codec::Deserialize as _;
-    let mut decoded = 0usize;
-    match node {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if let Some(hex_str) = v.as_str() {
-                    if k == "key_package_tls_hex" || k == "keyPackageTlsHex" {
-                        let raw =
-                            hex::decode(hex_str).map_err(|e| format!("invalid {k} hex: {e}"))?;
-                        let kp_in = KeyPackageIn::tls_deserialize_exact(&raw)
-                            .map_err(|e| format!("invalid KeyPackage TLS in {k}: {e:?}"))?;
-                        let crypto = openmls_libcrux_crypto::Provider::default();
-                        let kp_verified = kp_in
-                            .validate(crypto.crypto(), ProtocolVersion::Mls10)
-                            .map_err(|e| {
-                            format!("KeyPackage validation failed in {k}: {e:?}")
-                        })?;
-                        if kp_verified.ciphersuite() != CIPHERSUITE {
-                            return Err(format!(
-                                "KeyPackage ciphersuite {:?} != expected {:?}",
-                                kp_verified.ciphersuite(),
-                                CIPHERSUITE
-                            ));
-                        }
-                        decoded += 1;
-                    } else if matches!(
-                        k.as_str(),
-                        "welcome_tls_hex"
-                            | "commit_tls_hex"
-                            | "private_message_tls_hex"
-                            | "mls_message_tls_hex"
-                            | "welcomeTlsHex"
-                            | "commitTlsHex"
-                            | "privateMessageTlsHex"
-                            | "mlsMessageTlsHex"
-                    ) {
-                        let raw =
-                            hex::decode(hex_str).map_err(|e| format!("invalid {k} hex: {e}"))?;
-                        let _msg = MlsMessageIn::tls_deserialize_exact(&raw)
-                            .map_err(|e| format!("invalid MlsMessage TLS in {k}: {e:?}"))?;
-                        decoded += 1;
-                    }
-                } else {
-                    decoded += verify_optional_tls_artifacts(v)?;
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                decoded += verify_optional_tls_artifacts(item)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(decoded)
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenTranscriptRawEnvelope {
-    schema_version: String,
-    index: u8,
-    slug: String,
-    category: String,
-    seed: u64,
-    wire_frames: serde_json::Value,
-    wire_digest_blake3: String,
-    conversations: serde_json::Value,
-    devices: serde_json::Value,
-    assertions: serde_json::Value,
-    post_state_blake3: String,
-    #[serde(flatten)]
-    extra: std::collections::BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenWireFrameView {
-    seq: u64,
-    device_id: String,
-    method: String,
-    url: String,
-    status: u16,
-    request_body_blake3: String,
-    response_body_blake3: String,
-    #[serde(default)]
-    space: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenMessageView {
-    message_id: String,
-    seq: i64,
-    epoch: i64,
-    sender_did: String,
-    plaintext: String,
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenConversationView {
-    conversation_id: String,
-    is_direct: bool,
-    epoch: u64,
-    tree_hash_hex: String,
-    roster: Vec<String>,
-    active_leaf_count: usize,
-    messages: Vec<GoldenMessageView>,
-    read_through_seq: u64,
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenDeviceView {
-    label: String,
-    did: String,
-    device_id: String,
-    home_ds_did: String,
-    handle_open: bool,
-    pending_approval: bool,
-    conversation_epochs: std::collections::BTreeMap<String, u64>,
-    read_watermarks: std::collections::BTreeMap<String, u64>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GoldenWasmVerificationReport {
-    index: u8,
-    slug: String,
-    category: String,
-    seed: u64,
-    wire_frame_count: usize,
-    conversation_count: usize,
-    message_count: usize,
-    open_device_count: usize,
-    tls_artifacts_decoded: usize,
-    wire_digest_blake3: String,
-    post_state_blake3: String,
-}
-
-#[derive(serde::Deserialize)]
-struct GoldenManifestFileEntry {
-    filename: String,
-    bytes: Vec<u8>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GoldenManifestVerificationReport {
-    verified_count: usize,
-    manifest_sha256: String,
-}
-
-/// Verify `MANIFEST.sha256` and raw SHA-256 digests of all 50 `T7-GOLDEN-50` transcripts inside WASM (`C5`).
-#[wasm_bindgen(js_name = verifyGoldenManifest)]
-pub fn verify_golden_manifest(manifest_raw: &str, entries_js: JsValue) -> Result<JsValue, JsValue> {
-    let files: Vec<GoldenManifestFileEntry> = serde_wasm_bindgen::from_value(entries_js)
-        .map_err(|e| JsValue::from_str(&format!("invalid file entries: {e}")))?;
-    let mut expected = std::collections::BTreeMap::new();
-    for line in manifest_raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((sha, fname)) = trimmed.split_once("  ") else {
-            return Err(JsValue::from_str(&format!(
-                "malformed MANIFEST.sha256 line: {line}"
-            )));
-        };
-        if !is_hex_len(sha, 64) {
-            return Err(JsValue::from_str(&format!(
-                "invalid SHA-256 hex in MANIFEST.sha256 for {fname}"
-            )));
-        }
-        if fname.is_empty() || expected.insert(fname, sha.to_ascii_lowercase()).is_some() {
-            return Err(JsValue::from_str(
-                "empty or duplicate transcript name in MANIFEST.sha256",
-            ));
-        }
-    }
-    if expected.len() != 50 {
-        return Err(JsValue::from_str(&format!(
-            "MANIFEST.sha256 must list 50 transcripts, found {}",
-            expected.len()
-        )));
-    }
-    if files.len() != 50 {
-        return Err(JsValue::from_str(&format!(
-            "expected 50 transcript payloads, received {}",
-            files.len()
-        )));
-    }
-    let by_name: std::collections::BTreeMap<&str, &[u8]> = files
-        .iter()
-        .map(|f| (f.filename.as_str(), f.bytes.as_slice()))
-        .collect();
-    for (fname, expected_sha) in &expected {
-        let Some(raw_bytes) = by_name.get(fname) else {
-            return Err(JsValue::from_str(&format!(
-                "missing transcript file listed in MANIFEST.sha256: {fname}"
-            )));
-        };
-        let actual_sha = hex::encode(Sha256::digest(raw_bytes));
-        if &actual_sha != expected_sha {
-            return Err(JsValue::from_str(&format!(
-                "SHA-256 mismatch for {fname}: expected {expected_sha}, got {actual_sha}"
-            )));
-        }
-    }
-    let manifest_sha256 = hex::encode(Sha256::digest(manifest_raw.as_bytes()));
-    to_js_val(&GoldenManifestVerificationReport {
-        verified_count: expected.len(),
-        manifest_sha256,
-    })
-}
-
-/// Cryptographically verify a `T7-GOLDEN-50` transcript JSON inside compiled WASM (`C5`),
-/// including `blake3` wire/post-state digests, `SpaceUri` & DID validation, optional TLS `0x0010`
-/// artifact decoding, and unified `WasmAccountDb<SqliteConn>` SQLite round-trip projection.
-#[wasm_bindgen(js_name = verifyGoldenTranscriptJson)]
-pub fn verify_golden_transcript_json(raw_json: &str) -> Result<JsValue, JsValue> {
-    const VALID_CATEGORIES: &[&str] = &[
-        "direct1_to1",
-        "group_chat",
-        "multidevice1_to4_leaves",
-        "epoch_ratchets",
-        "federated_ds_relay_reset",
-        "y7_pruning_space_backfill",
-        "d2_device_approval",
-        "d3_deletion",
-        "d4_pq_otc_reindex",
-        "y8_read_state",
-    ];
-
-    let env: GoldenTranscriptRawEnvelope = serde_json::from_str(raw_json)
-        .map_err(|e| JsValue::from_str(&format!("invalid GoldenTranscript JSON: {e}")))?;
-    if env.schema_version != "catbird.golden-transcript.v1" {
-        return Err(JsValue::from_str(&format!(
-            "unsupported schema_version: {}",
-            env.schema_version
-        )));
-    }
-    if !(1..=50).contains(&env.index) || env.slug.trim().is_empty() {
-        return Err(JsValue::from_str("invalid transcript index or empty slug"));
-    }
-    if !VALID_CATEGORIES.contains(&env.category.as_str()) {
-        return Err(JsValue::from_str(&format!(
-            "unknown golden category: {}",
-            env.category
-        )));
-    }
-
-    let wire_frames_raw =
-        crate::security_policy::extract_top_level_json_field_raw(raw_json, "wire_frames")
-            .map_err(|e| JsValue::from_str(&format!("extract wire_frames raw slice: {e}")))?;
-    let wire_bytes = minify_validated_json_raw(wire_frames_raw);
-    let computed_wire_blake3 = blake3::hash(&wire_bytes).to_hex().to_string();
-    if computed_wire_blake3 != env.wire_digest_blake3 {
-        return Err(JsValue::from_str(&format!(
-            "wire_digest_blake3 mismatch on #{:02} ({}): expected {}, computed {}",
-            env.index, env.slug, env.wire_digest_blake3, computed_wire_blake3
-        )));
-    }
-
-    let post_state_bytes = serde_json::to_vec(&serde_json::json!({
-        "conversations": &env.conversations,
-        "devices": &env.devices,
-        "assertions": &env.assertions,
-    }))
-    .map_err(|e| JsValue::from_str(&format!("serialize post_state: {e}")))?;
-    let computed_post_blake3 = blake3::hash(&post_state_bytes).to_hex().to_string();
-    if computed_post_blake3 != env.post_state_blake3 {
-        return Err(JsValue::from_str(&format!(
-            "post_state_blake3 mismatch on #{:02} ({}): expected {}, computed {}",
-            env.index, env.slug, env.post_state_blake3, computed_post_blake3
-        )));
-    }
-
-    let wire_frames_val = env.wire_frames;
-    let wire_frames: Vec<GoldenWireFrameView> = serde_json::from_str(wire_frames_raw)
-        .map_err(|e| JsValue::from_str(&format!("parse typed wire_frames: {e}")))?;
-    let conversations: Vec<GoldenConversationView> = serde_json::from_value(env.conversations)
-        .map_err(|e| JsValue::from_str(&format!("parse typed conversations: {e}")))?;
-    let devices: Vec<GoldenDeviceView> = serde_json::from_value(env.devices)
-        .map_err(|e| JsValue::from_str(&format!("parse typed devices: {e}")))?;
-
-    let mut prev_wire_seq = 0u64;
-    for wf in &wire_frames {
-        if wf.seq <= prev_wire_seq {
-            return Err(JsValue::from_str("non-monotonic wire_frames.seq"));
-        }
-        prev_wire_seq = wf.seq;
-        if wf.device_id.trim().is_empty() || wf.method.trim().is_empty() || wf.url.trim().is_empty()
-        {
-            return Err(JsValue::from_str(
-                "empty device_id/method/url in wire_frame",
-            ));
-        }
-        if wf.status < 100 || wf.status >= 600 {
-            return Err(JsValue::from_str("invalid HTTP status in wire_frame"));
-        }
-        if !is_hex_len(&wf.request_body_blake3, 64) || !is_hex_len(&wf.response_body_blake3, 64) {
-            return Err(JsValue::from_str(
-                "invalid 64-hex request/response blake3 digest in wire_frame",
-            ));
-        }
-        if let Some(space) = &wf.space {
-            atproto_spaces::SpaceUri::parse_hedged(space).map_err(|e| {
-                JsValue::from_str(&format!("invalid wire_frame SpaceUri '{space}': {e}"))
-            })?;
-        }
-    }
-
-    let mut tls_artifacts_decoded =
-        verify_optional_tls_artifacts(&wire_frames_val).map_err(|e| JsValue::from_str(&e))?;
-    for v in env.extra.values() {
-        tls_artifacts_decoded +=
-            verify_optional_tls_artifacts(v).map_err(|e| JsValue::from_str(&e))?;
-    }
-
-    let mut total_messages = 0usize;
-    for conv in &conversations {
-        if conv.conversation_id.trim().is_empty() {
-            return Err(JsValue::from_str("empty conversation_id"));
-        }
-        if !conv.tree_hash_hex.is_empty() && !is_hex_len(&conv.tree_hash_hex, 64) {
-            return Err(JsValue::from_str("invalid tree_hash_hex length"));
-        }
-        for member_did in &conv.roster {
-            normalize_account_did(member_did).map_err(mls_to_js_err)?;
-        }
-        let mut prev_msg_seq = 0i64;
-        for msg in &conv.messages {
-            normalize_account_did(&msg.sender_did).map_err(mls_to_js_err)?;
-            if msg.seq <= 0 || msg.seq < prev_msg_seq {
-                return Err(JsValue::from_str(&format!(
-                    "I2 monotonic seq violated in {}: {} after {}",
-                    conv.conversation_id, msg.seq, prev_msg_seq
-                )));
-            }
-            prev_msg_seq = msg.seq;
-            total_messages += 1;
-        }
-        if conv.is_direct && conv.roster.len() > 2 {
-            return Err(JsValue::from_str(
-                "direct conversation exceeded 2 root DIDs",
-            ));
-        }
-        let _ = conv.active_leaf_count;
-    }
-
-    let mut open_device_count = 0usize;
-    for (dev_idx, dev) in devices.iter().enumerate() {
-        let norm_did = normalize_account_did(&dev.did).map_err(mls_to_js_err)?;
-        if !atproto_spaces::is_valid_did(&dev.home_ds_did) {
-            return Err(JsValue::from_str(&format!(
-                "invalid home_ds_did: {}",
-                dev.home_ds_did
-            )));
-        }
-        let mailbox_uri = personal_mailbox_space_uri(&norm_did);
-        atproto_spaces::SpaceUri::parse(&mailbox_uri)
-            .map_err(|e| JsValue::from_str(&format!("invalid mailbox SpaceUri: {e}")))?;
-
-        if dev.pending_approval && !dev.read_watermarks.is_empty() {
-            return Err(JsValue::from_str(&format!(
-                "D-2 violation: pending-approval device {} recorded read_watermarks",
-                dev.label
-            )));
-        }
-        if !dev.handle_open {
-            continue;
-        }
-        open_device_count += 1;
-
-        // Exercise real WASM SQLite (`WasmAccountDb<Rc<SqliteConn>>`) persistence & readback.
-        let key_hex = hex::encode(Sha256::digest(
-            format!("golden-50:{}:{}:{dev_idx}", env.index, dev.device_id).as_bytes(),
-        ));
-        let conn = Rc::new(
-            SqliteConn::open_in_memory(&key_hex)
-                .map_err(|e| JsValue::from_str(&format!("WASM SQLite open_in_memory: {e}")))?,
-        );
-        let db = WasmAccountDb::new(conn);
-        db.write_tx(|tx| {
-            tx.put_account_meta("owner_did", &norm_did, 1)?;
-            tx.put_account_meta("device_id", &dev.device_id, 1)?;
-            tx.put_account_meta("home_ds_did", &dev.home_ds_did, 1)?;
-            tx.put_account_meta(
-                "device_pending_approval",
-                if dev.pending_approval {
-                    "true"
-                } else {
-                    "false"
-                },
-                1,
-            )?;
-            for (cid, &epoch) in &dev.conversation_epochs {
-                let Some(conv) = conversations.iter().find(|c| &c.conversation_id == cid) else {
-                    continue;
-                };
-                let max_seq = conv.messages.iter().map(|m| m.seq).max().unwrap_or(0);
-                let watermark = dev.read_watermarks.get(cid).copied().unwrap_or(0) as i64;
-                let unread_count =
-                    conv.messages.iter().filter(|m| m.seq > watermark).count() as i64;
-                let group_id = Sha256::digest(cid.as_bytes()).to_vec();
-                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
-                    conversation_id: cid.clone(),
-                    group_id: group_id.clone(),
-                    generation: 0,
-                    epoch: epoch as i64,
-                    last_seq: max_seq.max(conv.read_through_seq as i64),
-                    sequencer_did: dev.home_ds_did.clone(),
-                    space_uri: Some(mailbox_uri.clone()),
-                    title: (!conv.is_direct).then(|| format!("group-{cid}")),
-                    unread_count,
-                    updated_at_ms: 1_763_000_000_000 + (env.index as i64),
-                })?;
-                if watermark > 0 {
-                    tx.put_account_meta(
-                        &format!("read_watermark:{cid}"),
-                        &watermark.to_string(),
-                        1,
-                    )?;
-                }
-                for msg in &conv.messages {
-                    tx.insert_message(&catbird_mls::storage::MessageRow {
-                        message_id: msg.message_id.clone(),
-                        conversation_id: cid.clone(),
-                        group_id: group_id.clone(),
-                        epoch: msg.epoch,
-                        seq: msg.seq,
-                        sender_did: msg.sender_did.clone(),
-                        sender_device_id: dev.device_id.clone(),
-                        plaintext_json: serde_json::json!({
-                            "type": "text",
-                            "text": msg.plaintext,
-                        })
-                        .to_string(),
-                        created_at_ms: 1_763_000_000_000 + msg.seq,
-                        is_own: msg.sender_did == norm_did,
-                    })?;
-                }
-            }
-            Ok(())
-        })
-        .map_err(mls_to_js_err)?;
-
-        let stored_owner = db
-            .backend()
-            .get_account_meta("owner_did")
-            .map_err(mls_to_js_err)?;
-        if stored_owner.as_deref() != Some(norm_did.as_str()) {
-            return Err(JsValue::from_str("owner_did round-trip mismatch"));
-        }
-        let stored_convos = db
-            .backend()
-            .list_conversations(None, 100)
-            .map_err(mls_to_js_err)?;
-        for (cid, &expected_epoch) in &dev.conversation_epochs {
-            let Some(conv) = conversations.iter().find(|c| &c.conversation_id == cid) else {
-                continue;
-            };
-            let Some(row) = stored_convos.iter().find(|r| &r.conversation_id == cid) else {
-                return Err(JsValue::from_str(&format!(
-                    "missing persisted conversation {cid}"
-                )));
-            };
-            if row.epoch != expected_epoch as i64 {
-                return Err(JsValue::from_str(&format!(
-                    "conversation epoch mismatch for {cid}"
-                )));
-            }
-            let stored_msgs = db
-                .backend()
-                .list_messages(cid, None, 250)
-                .map_err(mls_to_js_err)?;
-            if stored_msgs.len() != conv.messages.len() {
-                return Err(JsValue::from_str(&format!(
-                    "persisted message count mismatch for {cid}: {} != {}",
-                    stored_msgs.len(),
-                    conv.messages.len()
-                )));
-            }
-        }
-    }
-
-    to_js_val(&GoldenWasmVerificationReport {
-        index: env.index,
-        slug: env.slug,
-        category: env.category,
-        seed: env.seed,
-        wire_frame_count: wire_frames.len(),
-        conversation_count: conversations.len(),
-        message_count: total_messages,
-        open_device_count,
-        tls_artifacts_decoded,
-        wire_digest_blake3: computed_wire_blake3,
-        post_state_blake3: computed_post_blake3,
-    })
 }
 
 #[wasm_bindgen]
@@ -2744,7 +2812,10 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
     use zeroize::Zeroizing;
 
-    use super::{CachedSpaceCredential, RoomSyncLocks, WarmSendServiceAuth, WasmMlsClient};
+    use super::{
+        CachedSpaceCredential, DidVerifyLocks, PooledServiceAuthToken, RoomSyncLocks,
+        ServiceAuthTokenPool, WasmMlsClient, SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+    };
     use crate::wasm_auth::WasmAuthClient;
     use crate::wasm_util::{random_array, require_uuid_v4, uuid_v4};
 
@@ -2814,16 +2885,19 @@ mod tests {
             pending_otc_initiator: RefCell::new(None),
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
+            did_verify_locks: DidVerifyLocks::default(),
             archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),
             peer_floor_group_loads: Rc::new(Cell::new(0)),
             last_read_states: RefCell::new(HashMap::new()),
-            warm_send_auth: Rc::new(RefCell::new(None)),
-            warming_send_auth: Rc::new(Cell::new(false)),
+            service_auth_pool: Rc::new(RefCell::new(ServiceAuthTokenPool::default())),
             space_credential_cache: Rc::new(RefCell::new(HashMap::new())),
             pds_device_key_cache: Rc::new(RefCell::new(HashMap::new())),
+            archive_gateway_generation: Rc::new(Cell::new(0)),
+            archive_gateway: Rc::new(RefCell::new(None)),
+            mailbox_session: Rc::new(futures_util::lock::Mutex::new(None)),
             platform_change_observer: Rc::new(RefCell::new(None)),
             reported_unrecognized_own_devices: Rc::new(RefCell::new(
                 std::collections::BTreeSet::new(),
@@ -2834,18 +2908,33 @@ mod tests {
 
         // Initial bind attaches the handle.
         client.bind_petrel_auth(&auth);
+        let generation_after_first_bind = client.archive_gateway_generation.get();
         assert!(client
             .petrel_auth
             .borrow()
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &auth.inner)));
 
-        // Populate warm_send_auth and space_credential_cache as would happen during active chat.
-        *client.warm_send_auth.borrow_mut() = Some(WarmSendServiceAuth {
-            scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
-            token: Zeroizing::new("stale-service-jwt".to_string()),
-            minted_at_ms: 1_700_000_000_000,
-        });
+        // Populate service_auth_pool (queued + in-flight) and space_credential_cache as would
+        // happen during active chat.
+        let (reserved, gen_before) = client.service_auth_pool.borrow_mut().reserve_warm_slots(
+            "blue.catbird.chat.sendMessage",
+            1,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        );
+        assert_eq!(reserved, 1);
+        assert!(client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("stale-service-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         client.space_credential_cache.borrow_mut().insert(
             (
                 "at:space/did:plc:alice123456789012345678/blue.catbird.partridge.mailbox"
@@ -2861,10 +2950,47 @@ mod tests {
         );
 
         // Re-binding the exact same WasmAuthClient handle after in-place OAuth re-auth must
-        // still clear cached service auth and space credentials.
+        // still invalidate the service auth pool generation and clear space credentials,
+        // archive gateway, and mailbox session.
         client.bind_petrel_auth(&auth);
-        assert!(client.warm_send_auth.borrow().is_none());
+        assert!(client
+            .service_auth_pool
+            .borrow_mut()
+            .pop_valid(
+                "blue.catbird.chat.sendMessage",
+                "did:web:chat.catbird.blue#atproto_mls",
+                1_700_000_000_000,
+                SERVICE_AUTH_TOKEN_MAX_AGE_MS,
+            )
+            .is_none());
+        assert_eq!(
+            client
+                .service_auth_pool
+                .borrow()
+                .in_flight_for("blue.catbird.chat.sendMessage"),
+            0
+        );
+        assert!(!client.service_auth_pool.borrow_mut().push(
+            "blue.catbird.chat.sendMessage",
+            PooledServiceAuthToken {
+                scope_key: "did:web:chat.catbird.blue#atproto_mls".to_string(),
+                token: Zeroizing::new("late-in-flight-jwt".to_string()),
+                minted_at_ms: 1_700_000_000_000,
+            },
+            gen_before,
+            crate::wasm_client_sync::MAX_CONCURRENT_ROOM_TASKS,
+            1_700_000_000_000,
+        ));
         assert!(client.space_credential_cache.borrow().is_empty());
+        assert_eq!(
+            client.archive_gateway_generation.get(),
+            generation_after_first_bind + 1
+        );
+        assert!(client.archive_gateway.borrow().is_none());
+        assert!(client
+            .mailbox_session
+            .try_lock()
+            .is_some_and(|guard| guard.is_none()));
         assert!(client
             .petrel_auth
             .borrow()

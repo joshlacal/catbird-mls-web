@@ -9,9 +9,9 @@ cd "$(dirname "$0")"
 # first failure alone:
 #   ./test-wasm.sh --test leaf_recovery -- --exact the_test_name
 if [[ -n "${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER:-}" ]]; then
-    run=(cargo test --locked --target wasm32-unknown-unknown)
+    run=(cargo test --locked --target wasm32-unknown-unknown --features test-support)
 else
-    run=(wasm-pack test --headless --firefox)
+    run=(wasm-pack test --headless --firefox --features test-support)
 fi
 
 echo "Running browser WASM tests..."

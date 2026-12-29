@@ -46,6 +46,13 @@ pub const MAX_INVENTORY_RETRY_AFTER_MS: i64 = 900_000;
 /// TTL for cached PDS-verified peer device keys (`60_000` ms = 60 seconds).
 pub const PDS_DEVICE_KEY_CACHE_TTL_MS: i64 = 60_000;
 
+/// Fresh cache-first read TTL for SQLite-cached DID documents (`300_000` ms = 5 minutes).
+pub const DID_DOC_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Fresh cache-first read TTL for SQLite-cached proven `blue.catbird.chat.declaration` records
+/// (`300_000` ms = 5 minutes).
+pub const DECLARATION_FRESH_READ_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// Default wall-clock deadline per browser HTTP request (`30_000` ms).
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
 
@@ -724,14 +731,10 @@ pub fn parse_service_auth_response(
     Ok(tok.to_owned())
 }
 
-/// JSON-parsed check for whether a queued Labyrinth archive frame tightens history-backup policy
-/// (`acf_bb2c3500`).
-///
-/// Replaces lexical `String::contains("noBackup" | "historyBackupChange")`, which both missed
-/// JSON Unicode-escaped keys such as `"no\u0042ackup": true` and false-triggered on ordinary chat
-/// messages mentioning those words in `"text"`. Malformed JSON returns `true` (fail-closed).
-pub fn frame_tightens_policy(frame_json: &str) -> bool {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(frame_json) else {
+/// Shared JSON-value check for whether an archive frame tightens history-backup policy
+/// (`acf_bb2c3500`). Malformed or non-object values return `true` (fail-closed).
+pub(crate) fn value_tightens_policy(value: Option<&Value>) -> bool {
+    let Some(Value::Object(obj)) = value else {
         return true;
     };
     if let Some(no_backup) = obj.get("noBackup") {
@@ -745,6 +748,17 @@ pub fn frame_tightens_policy(frame_json: &str) -> bool {
         }
     }
     false
+}
+
+/// JSON-parsed check for whether a queued Labyrinth archive frame tightens history-backup policy
+/// (`acf_bb2c3500`).
+///
+/// Replaces lexical `String::contains("noBackup" | "historyBackupChange")`, which both missed
+/// JSON Unicode-escaped keys such as `"no\u0042ackup": true` and false-triggered on ordinary chat
+/// messages mentioning those words in `"text"`. Malformed JSON returns `true` (fail-closed).
+pub fn frame_tightens_policy(frame_json: &str) -> bool {
+    let parsed = serde_json::from_str::<Value>(frame_json).ok();
+    value_tightens_policy(parsed.as_ref())
 }
 
 /// Enforce the durable outbound `labyrinth_queue` ceiling (`acf_a07ca74f`).
@@ -923,6 +937,17 @@ pub fn is_pds_device_key_cache_fresh(now_ms: i64, verified_at_ms: i64) -> bool {
     (0..PDS_DEVICE_KEY_CACHE_TTL_MS).contains(&now_ms.saturating_sub(verified_at_ms))
 }
 
+/// Check whether a SQLite-cached DID document is within the 5-minute fresh-read TTL.
+pub fn is_did_doc_cache_fresh(now_ms: i64, fetched_at_ms: i64) -> bool {
+    (0..DID_DOC_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(fetched_at_ms))
+}
+
+/// Check whether a SQLite-cached proven `blue.catbird.chat.declaration` entry is within the
+/// 5-minute fresh-read TTL.
+pub fn is_declaration_cache_fresh(now_ms: i64, proven_at_ms: i64) -> bool {
+    (0..DECLARATION_FRESH_READ_TTL_MS).contains(&now_ms.saturating_sub(proven_at_ms))
+}
+
 /// Static raster image MIME types permitted for avatars and image attachments,
 /// aligned with `blue.catbird.chat.defs` (`image/png`, `image/jpeg`, `image/webp`,
 /// `image/gif`, `image/avif`, `image/heic`). Active or scriptable formats such as
@@ -995,7 +1020,7 @@ const ALLOWED_AUDIO_CODECS: &[&str] = &[
     "mp4a.40.29",
     "pcm",
 ];
-const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/webm;codecs=opus";
+const DEFAULT_SAFE_AUDIO_MIME: &str = "audio/mp4";
 const DEFAULT_SAFE_IMAGE_MIME: &str = "image/jpeg";
 
 /// Validate and canonicalize an audio MIME type against [`ALLOWED_AUDIO_MIMES`].
@@ -1353,6 +1378,288 @@ pub fn extract_first_json_array_element_raw(raw_array: &str) -> Result<&str, Str
         return Err("expected ',' or ']' after JSON array element".into());
     }
     Ok(&raw_array[elem_start..elem_end])
+}
+
+/// Local fail-closed validation error for `#changeParticipantRole` policy transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleTransitionPolicyError {
+    DirectConversationForbidden,
+    RosterUnverified,
+    NotActiveAdmin,
+    TargetNotParticipant,
+    TargetNotActive,
+    LastAdminRequired,
+    InvalidRole(String),
+}
+
+impl std::fmt::Display for RoleTransitionPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectConversationForbidden => {
+                write!(f, "DirectParticipantMutationForbidden: role changes are only allowed in group conversations")
+            }
+            Self::RosterUnverified => {
+                write!(
+                    f,
+                    "RosterUnverified: verified conversation roster is not yet available"
+                )
+            }
+            Self::NotActiveAdmin => {
+                write!(
+                    f,
+                    "Forbidden: only an active group admin can change member roles"
+                )
+            }
+            Self::TargetNotParticipant => {
+                write!(
+                    f,
+                    "NotParticipant: target user is not a member of this group"
+                )
+            }
+            Self::TargetNotActive => {
+                write!(f, "PendingParticipantRoleChangeForbidden: pending group participants cannot have their role changed until active")
+            }
+            Self::LastAdminRequired => {
+                write!(f, "LastAdminRequired: cannot demote the last active admin")
+            }
+            Self::InvalidRole(role) => {
+                write!(f, "InvalidRole: unsupported participant role `{role}`")
+            }
+        }
+    }
+}
+
+/// Validates a `#changeParticipantRole` policy transition against local conversation state
+/// before signing or submitting an HTTP request.
+///
+/// Enforces:
+/// 1. Group-only (direct conversations reject every role mutation).
+/// 2. Verified roster is present and caller is an active admin.
+/// 3. Target is an active participant in the group (pending participants cannot be promoted/demoted).
+/// 4. Target role is `"admin"` or `"member"`.
+/// 5. Demoting an active admin leaves at least one active admin in the group.
+pub fn validate_role_transition_request(
+    conversation_kind: Option<&str>,
+    stored_roster: Option<&Value>,
+    actor_did: &str,
+    target_did: &str,
+    target_role: &str,
+) -> Result<(), RoleTransitionPolicyError> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(RoleTransitionPolicyError::InvalidRole(
+            target_role.to_owned(),
+        ));
+    }
+    if conversation_kind == Some("direct") {
+        return Err(RoleTransitionPolicyError::DirectConversationForbidden);
+    }
+    let roster_obj = stored_roster
+        .and_then(Value::as_object)
+        .ok_or(RoleTransitionPolicyError::RosterUnverified)?;
+
+    let actor_is_active_admin = roster_obj.get(actor_did).is_some_and(|row| {
+        row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+    });
+    if !actor_is_active_admin {
+        return Err(RoleTransitionPolicyError::NotActiveAdmin);
+    }
+
+    let target_row = roster_obj
+        .get(target_did)
+        .ok_or(RoleTransitionPolicyError::TargetNotParticipant)?;
+    if target_row["status"].as_str() != Some("active") {
+        return Err(RoleTransitionPolicyError::TargetNotActive);
+    }
+
+    if target_role == "member" && target_row["role"].as_str() == Some("admin") {
+        let active_admin_count = roster_obj
+            .values()
+            .filter(|row| {
+                row["status"].as_str() == Some("active") && row["role"].as_str() == Some("admin")
+            })
+            .count();
+        if active_admin_count <= 1 {
+            return Err(RoleTransitionPolicyError::LastAdminRequired);
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds a `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`) carrying a single
+/// `#changeParticipantRole` mutation, incrementing `prior.stateVersion` by exactly 1.
+#[allow(clippy::too_many_arguments)]
+pub fn build_change_participant_role_policy_body(
+    transition_id: &str,
+    actor_did: &str,
+    actor_device_id: &str,
+    key_id: &str,
+    auth_generation: i64,
+    prior: &Value,
+    target_did: &str,
+    target_role: &str,
+    signed_at: &str,
+) -> Result<(Value, Value), String> {
+    if !matches!(target_role, "admin" | "member") {
+        return Err(format!("unsupported participant role `{target_role}`"));
+    }
+    let prior_sv = prior["stateVersion"]
+        .as_i64()
+        .ok_or_else(|| "prior coordinates missing integer stateVersion".to_owned())?;
+    let next_sv = prior_sv
+        .checked_add(1)
+        .ok_or_else(|| "stateVersion overflow".to_owned())?;
+    let mut next = prior.clone();
+    next["stateVersion"] = serde_json::json!(next_sv);
+    let body = serde_json::json!({
+        "$type": "blue.catbird.chat.defs#policyTransitionBody",
+        "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+        "transitionId": transition_id,
+        "idempotencyKey": transition_id,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+        "keyId": key_id,
+        "authGeneration": auth_generation,
+        "prior": prior,
+        "next": next,
+        "participantChanges": [{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": target_did,
+            "role": target_role,
+        }],
+        "signedAt": signed_at,
+    });
+    Ok((body, next))
+}
+
+fn is_safe_public_ipv4(octets: [u8; 4]) -> bool {
+    !(octets[0] == 0
+        || octets[0] == 10
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || octets[0] == 127
+        || (octets[0] == 169 && octets[1] == 254)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] >= 224 && octets[0] <= 239)
+        || octets[0] >= 240)
+}
+
+/// Returns `true` when `raw_host` is a publicly routable hostname or IP address, rejecting
+/// `localhost`, `.localhost`, `.local`, `.internal`, `.onion`, loopback, private, link-local,
+/// CGNAT, multicast, reserved, and documentation IP ranges (including IPv4-mapped IPv6).
+pub fn is_safe_public_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let host = unbracketed.to_ascii_lowercase();
+    let host_no_trailing_dot = host.trim_end_matches('.');
+    if host_no_trailing_dot.is_empty() {
+        return false;
+    }
+    if host_no_trailing_dot == "localhost"
+        || host_no_trailing_dot.ends_with(".localhost")
+        || host_no_trailing_dot.ends_with(".local")
+        || host_no_trailing_dot.ends_with(".internal")
+        || host_no_trailing_dot.ends_with(".onion")
+    {
+        return false;
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_safe_public_ipv4(v4.octets()),
+            std::net::IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                if octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                    || octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    || octets[0] == 0xff
+                    || (octets[0] & 0xfe) == 0xfc
+                    || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+                {
+                    return false;
+                }
+                if octets[0..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
+                    let v4_octets = [octets[12], octets[13], octets[14], octets[15]];
+                    return is_safe_public_ipv4(v4_octets);
+                }
+                true
+            }
+        };
+    }
+    // Non-IP hostname: reject delimiters or brackets that should never appear in a DNS host.
+    if host_no_trailing_dot.contains(['/', '\\', '?', '#', '@', ':', '%', '[', ']']) {
+        return false;
+    }
+    true
+}
+
+/// Normalize an endpoint URL by stripping the default HTTPS `:443` port from the authority so
+/// equivalent URLs (`https://example.com:443/xrpc/...` and `https://example.com/xrpc/...`) match.
+pub fn normalize_endpoint(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_port = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        if let Some(host) = host_port.strip_suffix(":443") {
+            return format!("https://{host}{suffix}");
+        }
+    }
+    url.to_string()
+}
+
+/// Compare two endpoint URLs after normalizing the default HTTPS `:443` port.
+pub fn endpoints_match(actual: &str, expected: &str) -> bool {
+    normalize_endpoint(actual) == normalize_endpoint(expected)
+}
+
+/// Validate that `raw` is a safe public `https://` endpoint URL with no embedded credentials,
+/// query string, fragment, control characters, backslashes, or port `0`, returning the normalized
+/// endpoint without trailing slashes.
+pub fn validate_https_endpoint(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) || raw.contains('\\') {
+        return Err("endpoint must not contain control characters or backslashes".into());
+    }
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "endpoint must use https scheme".to_string())?;
+    if rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("endpoint URL is invalid: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("endpoint must use https scheme".into());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("endpoint must not contain query, fragment, or credentials".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("invalid port 0 in endpoint".into());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "endpoint host is missing".to_string())?;
+    if !is_safe_public_host(host) {
+        return Err("endpoint host is unsafe or private".into());
+    }
+    Ok(normalize_endpoint(parsed.as_str().trim_end_matches('/')))
 }
 
 /// Action chosen for `leave_conversation_impl` purely from verified local state
@@ -2141,6 +2448,16 @@ mod tests {
         assert!(is_pds_device_key_cache_fresh(100_000, 40_001));
         assert!(!is_pds_device_key_cache_fresh(100_000, 40_000));
         assert!(!is_pds_device_key_cache_fresh(100_000, 100_001));
+
+        assert!(is_did_doc_cache_fresh(500_000, 500_000));
+        assert!(is_did_doc_cache_fresh(500_000, 200_001));
+        assert!(!is_did_doc_cache_fresh(500_000, 200_000));
+        assert!(!is_did_doc_cache_fresh(500_000, 500_001));
+
+        assert!(is_declaration_cache_fresh(500_000, 500_000));
+        assert!(is_declaration_cache_fresh(500_000, 200_001));
+        assert!(!is_declaration_cache_fresh(500_000, 200_000));
+        assert!(!is_declaration_cache_fresh(500_000, 500_001));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -2358,10 +2675,7 @@ mod tests {
         let out_audio = sanitize_inbound_media_embed_json(&crafted_audio);
         let parsed_audio: serde_json::Value = serde_json::from_str(&out_audio).unwrap();
         assert_eq!(parsed_audio["embed"]["data"]["blob_id"], "");
-        assert_eq!(
-            parsed_audio["embed"]["data"]["content_type"],
-            "audio/webm;codecs=opus"
-        );
+        assert_eq!(parsed_audio["embed"]["data"]["content_type"], "audio/mp4");
 
         // Malicious blob: blob_id and image/svg+xml MIME in image embed are neutralized
         let crafted_img = serde_json::json!({
@@ -2478,6 +2792,330 @@ mod tests {
         assert_eq!(parsed.get("dev-desktop-arr"), Some(&key_b));
         assert_eq!(parsed.get("dev-bytes-obj"), Some(&key_c));
         assert!(parse_authorized_device_keys_json("not-json").is_empty());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn role_transition_policy_enforces_group_admin_active_target_and_last_admin() {
+        let single_admin_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+            "did:plc:carol": { "status": "pending", "role": "member" },
+        });
+        let multi_admin_roster = json!({
+            "did:plc:alice": { "status": "active", "role": "admin" },
+            "did:plc:bob": { "status": "active", "role": "admin" },
+            "did:plc:carol": { "status": "active", "role": "member" },
+        });
+
+        // Direct conversations always reject role mutations.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("direct"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::DirectConversationForbidden)
+        );
+
+        // Missing roster fails closed.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                None,
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::RosterUnverified)
+        );
+
+        // Non-admin caller cannot promote.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:bob",
+                "did:plc:bob",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::NotActiveAdmin)
+        );
+
+        // Pending target cannot be promoted.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:carol",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::TargetNotActive)
+        );
+
+        // Unknown target rejected.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:outsider",
+                "admin",
+            ),
+            Err(RoleTransitionPolicyError::TargetNotParticipant)
+        );
+
+        // Sole active admin cannot be demoted.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:alice",
+                "member",
+            ),
+            Err(RoleTransitionPolicyError::LastAdminRequired)
+        );
+
+        // Active admin can promote active member.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&single_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "admin",
+            ),
+            Ok(())
+        );
+
+        // Active admin can demote peer (or self) when another active admin remains.
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&multi_admin_roster),
+                "did:plc:alice",
+                "did:plc:bob",
+                "member",
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_role_transition_request(
+                Some("group"),
+                Some(&multi_admin_roster),
+                "did:plc:alice",
+                "did:plc:alice",
+                "member",
+            ),
+            Ok(())
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn host_filtering_allows_public_and_rejects_local_or_private_hosts() {
+        for good in [
+            "chat.catbird.blue",
+            "bsky.social",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "[2001:4860:4860::8888]",
+        ] {
+            assert!(
+                is_safe_public_host(good),
+                "expected public host `{good}` to be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "api.localhost",
+            "printer.local",
+            "ds.internal",
+            "hidden.onion",
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "[::1]",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "bad host",
+            "evil.com/path",
+        ] {
+            assert!(
+                !is_safe_public_host(bad),
+                "expected unsafe host `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn change_participant_role_policy_body_uses_policy_domain_and_increments_state_version() {
+        let prior = json!({
+            "conversationId": "00000000-0000-4000-8000-0000000000aa",
+            "generation": 1,
+            "stateVersion": 4,
+            "groupId": { "$bytes": "AQID" },
+            "epoch": 2,
+            "groupContextHash": { "$bytes": "BAUG" },
+            "confirmationTag": { "$bytes": "BwgJ" },
+            "lifecycle": "active",
+        });
+
+        let (body, next) = build_change_participant_role_policy_body(
+            "11111111-1111-4111-8111-111111111111",
+            "did:plc:alice",
+            "22222222-2222-4222-8222-222222222222",
+            "kid-alice",
+            1,
+            &prior,
+            "did:plc:bob",
+            "admin",
+            "2026-12-28T00:00:00.000Z",
+        )
+        .expect("valid policy body");
+
+        assert_eq!(
+            body["$type"].as_str(),
+            Some("blue.catbird.chat.defs#policyTransitionBody")
+        );
+        assert_eq!(
+            body["signatureDomain"].as_str(),
+            Some("CATBIRD-CHAT-POLICY\0")
+        );
+        assert_eq!(body["prior"]["stateVersion"].as_i64(), Some(4));
+        assert_eq!(body["next"]["stateVersion"].as_i64(), Some(5));
+        assert_eq!(next["stateVersion"].as_i64(), Some(5));
+        assert_eq!(body["next"]["epoch"], prior["epoch"]);
+        assert_eq!(body["next"]["groupContextHash"], prior["groupContextHash"]);
+        assert_eq!(body["next"]["confirmationTag"], prior["confirmationTag"]);
+        assert_eq!(
+            body["participantChanges"],
+            json!([{
+                "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                "userDid": "did:plc:bob",
+                "role": "admin",
+            }])
+        );
+
+        // Sign the canonical DAG-CBOR bytes with Ed25519 under CATBIRD-CHAT-POLICY\0 and verify.
+        use ed25519_dalek::{Signer, SigningKey, Verifier};
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let cbor = serde_ipld_dagcbor::to_vec(&body).expect("dag-cbor encode");
+        let mut signing_input = b"CATBIRD-CHAT-POLICY\0".to_vec();
+        signing_input.extend_from_slice(&cbor);
+        let sig = signing_key.sign(&signing_input);
+        signing_key
+            .verifying_key()
+            .verify(&signing_input, &sig)
+            .expect("Ed25519 signature under CATBIRD-CHAT-POLICY\\0 must verify");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn endpoint_normalization_and_matching_handles_default_https_port() {
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443"),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443/xrpc/blue.catbird.chat.getDevices"),
+            "https://chat.catbird.blue/xrpc/blue.catbird.chat.getDevices"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:443?a=1"),
+            "https://chat.catbird.blue?a=1"
+        );
+        assert_eq!(
+            normalize_endpoint("https://chat.catbird.blue:8443/xrpc/test"),
+            "https://chat.catbird.blue:8443/xrpc/test"
+        );
+        assert!(endpoints_match(
+            "https://chat.catbird.blue:443/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice"
+        ));
+        assert!(!endpoints_match(
+            "https://evil.example/xrpc/com.atproto.sync.getRecord",
+            "https://chat.catbird.blue/xrpc/com.atproto.sync.getRecord"
+        ));
+        assert!(!endpoints_match(
+            "https://chat.catbird.blue:8443/xrpc/test",
+            "https://chat.catbird.blue/xrpc/test"
+        ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validate_https_endpoint_enforces_scheme_host_and_syntax() {
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue/").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("  https://chat.catbird.blue:443/  ").unwrap(),
+            "https://chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_https_endpoint("https://chat.catbird.blue:8443/sub/").unwrap(),
+            "https://chat.catbird.blue:8443/sub"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "http://chat.catbird.blue",
+            "ftp://chat.catbird.blue",
+            "javascript:alert(1)",
+            "https://localhost",
+            "https://sub.localhost/xrpc",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://2130706433",
+            "https://user:pass@chat.catbird.blue",
+            "https://user@chat.catbird.blue",
+            "https://chat.catbird.blue?foo=bar",
+            "https://chat.catbird.blue#frag",
+            "https://chat.catbird.blue:0",
+            "https://chat.catbird.blue\\evil",
+            "https://chat.catbird.blue\r\n",
+        ] {
+            assert!(
+                validate_https_endpoint(bad).is_err(),
+                "expected invalid endpoint `{bad}` to be rejected"
+            );
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

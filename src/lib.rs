@@ -16,7 +16,10 @@
 // (so `cargo test --lib` runs real OpenMLS `0x0010` + generation tests) and
 // `wasm32-unknown-unknown`. Browser OPFS SQLite and JS bindings stay gated
 // behind `#[cfg(target_arch = "wasm32")]`.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod interaction_wire;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod message_search;
 pub mod protocol;
 pub mod security_policy;
 
@@ -30,6 +33,8 @@ pub use protocol::{
 mod browser_exports;
 #[cfg(target_arch = "wasm32")]
 mod browser_session;
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+mod golden_conformance;
 #[cfg(target_arch = "wasm32")]
 pub mod mls_storage;
 #[cfg(target_arch = "wasm32")]
@@ -77,6 +82,8 @@ const DEFAULT_PUBLIC_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 // Re-exports
 // ---------------------------------------------------------------------------
 
+#[cfg(all(target_arch = "wasm32", feature = "golden-conformance"))]
+pub use golden_conformance::{verify_golden_manifest, verify_golden_transcript_json};
 #[cfg(target_arch = "wasm32")]
 pub use mls_storage::WasmSqliteStorage;
 #[cfg(target_arch = "wasm32")]
@@ -84,7 +91,7 @@ pub use sqlite_conn::{SqliteConn, WasmSqliteError};
 #[cfg(target_arch = "wasm32")]
 pub use wasm_auth::WasmAuthClient;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_client::{verify_golden_manifest, verify_golden_transcript_json, WasmMlsClient};
+pub use wasm_client::WasmMlsClient;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_client_invite_links::parse_invite_link_url_js;
 
@@ -293,13 +300,16 @@ pub struct OptInStatusResult {
     pub opted_in: bool,
 }
 
-/// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs.
+/// Build the URL-encoded `blue.catbird.chat.getDevices` request URL for the given DIDs,
+/// validating that `base_url` is a safe public `https://` endpoint before any token is minted.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<url::Url, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("MLS base URL is not configured".to_string());
     }
-    let endpoint = format!("{trimmed}/xrpc/blue.catbird.chat.getDevices");
+    let validated = crate::security_policy::validate_https_endpoint(trimmed)?;
+    let endpoint = format!("{validated}/xrpc/blue.catbird.chat.getDevices");
     let dids_param = dids.join(",");
     url::Url::parse_with_params(&endpoint, &[("dids", dids_param.as_str())])
         .map_err(|e| format!("URL parse error: {e}"))
@@ -307,6 +317,7 @@ pub(crate) fn build_get_devices_url(base_url: &str, dids: &[String]) -> Result<u
 
 /// Parse a `blue.catbird.chat.getDevices` JSON payload (`{"devices": [...]}`) into per-DID
 /// opt-in flags preserving the caller's requested DID order.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn parse_opt_in_statuses_from_devices(
     requested_dids: &[String],
     output: &serde_json::Value,
@@ -526,11 +537,9 @@ pub fn catbird_mls_check_opt_in_status(
             })
         });
 
-        let (base_url, auth_token, proxy_did) =
+        let (url, auth_token, proxy_did) =
             if let Some((base_url, proxy_did, account_did, inner)) = petrel_snapshot {
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
+                let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
                 let audience = if proxy_did.is_empty() {
                     DEFAULT_PUBLIC_PROXY_DID.to_string()
                 } else {
@@ -542,16 +551,12 @@ pub fn catbird_mls_check_opt_in_status(
                         .await
                         .map_err(|e| js_err!("check_opt_in_status service auth failed: {}", e))?,
                 );
-                (base_url, jwt, audience)
+                (url, jwt, audience)
             } else {
                 let (base_url, auth_token, proxy_did) = public_api_credentials()?;
-                if base_url.is_empty() {
-                    return Err(js_err!("MLS base URL is not configured"));
-                }
-                (base_url, auth_token, proxy_did)
+                let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
+                (url, auth_token, proxy_did)
             };
-
-        let url = build_get_devices_url(&base_url, &dids).map_err(|e| js_err!("{}", e))?;
 
         let client = proxy_client(&proxy_did);
         let out = crate::wasm_client_sync::send_bounded_http(
@@ -616,6 +621,57 @@ mod opt_in_tests {
     fn build_get_devices_url_rejects_empty_base_url() {
         let err = build_get_devices_url("   ", &["did:plc:alice".to_string()]).unwrap_err();
         assert!(err.contains("MLS base URL is not configured"));
+    }
+
+    #[test]
+    fn build_get_devices_url_rejects_unsafe_endpoints() {
+        let dids = vec!["did:plc:alice".to_string()];
+        for bad in [
+            "http://chat.catbird.blue",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://192.168.1.5",
+            "https://[::1]",
+            "https://user:pass@chat.catbird.blue",
+            "https://chat.catbird.blue?injected=1",
+            "https://chat.catbird.blue#frag",
+        ] {
+            assert!(
+                build_get_devices_url(bad, &dids).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_get_devices_url_percent_encodes_query_injection_characters() {
+        let dids = vec![
+            "did:plc:alice&extra=1#frag%20".to_string(),
+            "did:plc:bob=2".to_string(),
+        ];
+        let url = build_get_devices_url("https://chat.catbird.blue:443/", &dids).unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://chat.catbird.blue"
+        );
+        let raw_query = url.query().expect("query string present");
+        assert!(raw_query.contains("%26"), "expected & encoded: {raw_query}");
+        assert!(raw_query.contains("%3D"), "expected = encoded: {raw_query}");
+        assert!(raw_query.contains("%23"), "expected # encoded: {raw_query}");
+        assert!(raw_query.contains("%25"), "expected % encoded: {raw_query}");
+        assert!(url.fragment().is_none());
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(
+                "dids".to_string(),
+                "did:plc:alice&extra=1#frag%20,did:plc:bob=2".to_string()
+            )]
+        );
     }
 
     #[test]

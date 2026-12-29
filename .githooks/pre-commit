@@ -19,9 +19,9 @@ if printf '%s\n' "$STAGED_FILES" | grep -Eq '(^|/)(Cargo\.toml|.*\.rs)$'; then
 
     echo "[pre-commit] Running wasm32 Clippy lints..."
     if ! AR_wasm32_unknown_unknown="$PWD/build-tools/wasm-ar" \
-        cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings; then
+        cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features test-support -- -D warnings; then
         echo "[pre-commit] Clippy check failed." >&2
-        echo "[pre-commit] Remediation: fix the Clippy warnings above (rerun with AR_wasm32_unknown_unknown=\"\$PWD/build-tools/wasm-ar\" cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings)." >&2
+        echo "[pre-commit] Remediation: fix the Clippy warnings above (rerun with AR_wasm32_unknown_unknown=\"\$PWD/build-tools/wasm-ar\" cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features test-support -- -D warnings)." >&2
         exit 1
     fi
 fi

@@ -28,10 +28,13 @@ use catbird_mls::MLSError;
 
 use crate::protocol::CIPHERSUITE;
 use crate::sqlite_conn::SqliteConn;
+use crate::wasm_error::{
+    sqlite_to_js_err, WasmErrorCategory, WasmErrorPayload, WasmRecoveryAction,
+};
 use crate::wasm_util::{random_array, to_js_val, uuid_v4, TimerGuard};
 
 pub(crate) fn mls_to_js_err(err: MLSError) -> JsValue {
-    JsValue::from_str(&err.to_string())
+    WasmErrorPayload::from(&err).to_js_value()
 }
 
 /// The conversation Space of `cid` at `generation`, hosted by its sequencer.
@@ -455,9 +458,9 @@ impl WasmMlsClient {
         pds_endpoint: String,
         db_key_hex: String,
     ) -> Result<WasmMlsClient, JsValue> {
-        SqliteConn::initialize_opfs().await.map_err(|e| {
-            JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
-        })?;
+        SqliteConn::initialize_opfs()
+            .await
+            .map_err(sqlite_to_js_err)?;
         let client = Self::open(
             account_did,
             device_id,
@@ -484,10 +487,10 @@ impl WasmMlsClient {
         let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
         let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
         let db_path = format!("catbird-mls/{did_hash}.db");
-        SqliteConn::initialize_opfs().await.map_err(|e| {
-            JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
-        })?;
-        SqliteConn::delete_opfs_database(&db_path).map_err(|e| JsValue::from_str(&e.to_string()))
+        SqliteConn::initialize_opfs()
+            .await
+            .map_err(sqlite_to_js_err)?;
+        SqliteConn::delete_opfs_database(&db_path).map_err(sqlite_to_js_err)
     }
 
     /// Returns `true` when opening this client detected and automatically wiped an unsupported
@@ -499,9 +502,17 @@ impl WasmMlsClient {
     }
 
     fn require_db(&self) -> Result<&WasmAccountDb<Rc<SqliteConn>>, JsValue> {
-        self.db
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("WasmMlsClient handle is closed"))
+        self.db.as_ref().ok_or_else(|| {
+            WasmErrorPayload::new(
+                "ContextClosed",
+                WasmErrorCategory::Storage,
+                WasmRecoveryAction::Retry,
+                true,
+                None,
+                "WasmMlsClient handle is closed",
+            )
+            .to_js_value()
+        })
     }
 
     fn clear_in_memory_session_state(&self) {
@@ -2168,12 +2179,20 @@ impl WasmMlsClient {
         let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
         let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
         if device_id.trim().is_empty() {
-            return Err(JsValue::from_str("device_id must not be empty"));
+            return Err(WasmErrorPayload::new(
+                "InvalidInput",
+                WasmErrorCategory::Validation,
+                WasmRecoveryAction::None,
+                false,
+                None,
+                "device_id must not be empty",
+            )
+            .to_js_value());
         }
         let db_key_hex = Zeroizing::new(db_key_hex);
         let (conn, local_state_was_reset) =
             SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                .map_err(sqlite_to_js_err)?;
         drop(db_key_hex);
         if local_state_was_reset {
             tracing::warn!(
@@ -2464,9 +2483,9 @@ impl WasmMlsClient {
         db_key_hex: String,
         db_path: &str,
     ) -> Result<WasmMlsClient, JsValue> {
-        SqliteConn::initialize_opfs().await.map_err(|e| {
-            JsValue::from_str(&format!("Persistent encrypted storage unavailable: {e}"))
-        })?;
+        SqliteConn::initialize_opfs()
+            .await
+            .map_err(sqlite_to_js_err)?;
         let client = Self::open_with_db_path(
             account_did,
             device_id,

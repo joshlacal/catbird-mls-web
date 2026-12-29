@@ -1228,6 +1228,9 @@ impl WasmMlsClient {
         let target_pk: [u8; 32] = target_signature_public_key.try_into().map_err(|_| {
             MLSError::invalid_input("targetSignaturePublicKey must be a 32-byte Ed25519 key")
         })?;
+        if target_auth_generation < 1 {
+            return Err(MLSError::invalid_input("targetAuthGeneration must be >= 1"));
+        }
         let (_, actor_dev_id) = self.require_live_session()?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
         let proof = chat_wire::build_sibling_leaf_approval(
@@ -1239,23 +1242,8 @@ impl WasmMlsClient {
             target_auth_generation,
             &chat_wire::now_rfc3339_millis(),
         )?;
-        let encoded = serde_json::to_string(&proof)
-            .map_err(|e| MLSError::Internal(format!("serialize siblingLeafApproval: {e}")))?;
-        let now_ms = now_ms();
-        self.require_db_mls()?.write_tx(|tx| {
-            tx.put_account_meta(
-                &format!("recognized_own_device:{canonical_target}"),
-                &hex::encode(target_pk),
-                now_ms,
-            )?;
-            tx.put_account_meta(
-                &chat_wire::sibling_approval_issued_key(&canonical_target),
-                &encoded,
-                now_ms,
-            )?;
-            Ok(())
-        })?;
-        Ok(encoded)
+        serde_json::to_string(&proof)
+            .map_err(|e| MLSError::Internal(format!("serialize siblingLeafApproval: {e}")))
     }
 
     pub(crate) fn issued_sibling_leaf_approval_impl(
@@ -1274,16 +1262,32 @@ impl WasmMlsClient {
         let parsed: Value = serde_json::from_str(proof_json)
             .map_err(|e| MLSError::invalid_input(format!("invalid admissionProof JSON: {e}")))?;
         let ty = parsed.get("$type").and_then(Value::as_str);
-        if !matches!(
-            ty,
-            Some(
-                "blue.catbird.chat.defs#siblingLeafApproval"
-                    | "blue.catbird.chat.defs#recoveryChainProof"
-            )
-        ) {
-            return Err(MLSError::invalid_input(
-                "admissionProof $type must be siblingLeafApproval or recoveryChainProof",
-            ));
+        match ty {
+            Some("blue.catbird.chat.defs#siblingLeafApproval") => {
+                let local_device_id = self
+                    .canonical_uuid_v4_device_id()
+                    .ok_or_else(|| MLSError::invalid_input("device_id must be a UUIDv4"))?;
+                let (signer, local_auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+                let local_pk: [u8; 32] = signer.public().try_into().map_err(|_| {
+                    MLSError::Cryptography("local device signing key must be 32 bytes".into())
+                })?;
+                crate::security_policy::verify_own_sibling_leaf_approval_proof(
+                    &parsed,
+                    &self.account_did,
+                    &local_device_id,
+                    &local_pk,
+                    local_auth_gen,
+                )
+                .map_err(MLSError::Cryptography)?;
+            }
+            Some("blue.catbird.chat.defs#recoveryChainProof") => {
+                let _ = chat_wire::parse_recovery_chain_proof_wire(&parsed)?;
+            }
+            _ => {
+                return Err(MLSError::invalid_input(
+                    "admissionProof $type must be siblingLeafApproval or recoveryChainProof",
+                ));
+            }
         }
         let canonical = serde_json::to_string(&parsed)
             .map_err(|e| MLSError::Internal(format!("serialize admissionProof: {e}")))?;

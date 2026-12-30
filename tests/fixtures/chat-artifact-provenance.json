@@ -30,10 +30,10 @@
     "petrelCatbirdRevision": "619743d72809d85a1a95cb99f984430582d9da20",
     "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133, release for wasm32-unknown-unknown on aarch64-apple-darwin",
     "files": {
-      "catbird_mls_web.d.ts": "16e48b16b32a1c232ac24d39d2c76005a7c20e52c11accf0a291b537ff8a504e",
-      "catbird_mls_web.js": "816fedfe4a1cfeb42c26f690b39eb1fbac16b19ede9c318e9c42d2c19cd314f2",
-      "catbird_mls_web_bg.wasm": "b0d1bd30205b735a88128b4e2fa15de0f7f7509708a55e7f743de875aeb724c3",
-      "catbird_mls_web_bg.wasm.d.ts": "8e7c1a096ae5238ea0a7ed47d691130e53c4787d1a09851728b55a4ed9021747",
+      "catbird_mls_web.d.ts": "98c3b148f0b41b5f239509ff1b892b6f20466ffd420d85b9585f1cc2390cf717",
+      "catbird_mls_web.js": "c916bd383f4512098d86a717b70a556b934e0d167d9657f62965fc41ac02b0ee",
+      "catbird_mls_web_bg.wasm": "18fe68f352b86ebf836798427755764bab903909eb812be2f7b78b7dc5f94db4",
+      "catbird_mls_web_bg.wasm.d.ts": "4008aa756b0918dc08dc65a7033f286c70fdad02d1355c25efab40075ccf0309",
       "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
     }
   }

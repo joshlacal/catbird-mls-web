@@ -6,13 +6,41 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 /// Signature domain for `blue.catbird.chat.defs#typingBody` (`signedClearEphemeral1`).
 pub(crate) const TYPING_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-TYPING\0";
 
 /// Maximum UTF-8 byte length for `blue.catbird.chat.defs#editFrameBody.replacementText`.
 pub(crate) const MAX_EDIT_REPLACEMENT_BYTES: usize = 16_384;
+
+/// Maximum safe integer sequence for `blue.catbird.chat.defs#messageTarget.targetSeq` (`2^53 - 1`).
+pub(crate) const MAX_SAFE_TARGET_SEQ: u64 = 9_007_199_254_740_991;
+
+/// Typed errors returned when validating or building `blue.catbird.chat.defs#messageTarget`-backed
+/// interaction frames (`editFrameBody`, `tombstoneFrameBody`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum InteractionFrameError {
+    #[error("targetMessageId must not be empty")]
+    EmptyTargetMessageId,
+    #[error("targetMessageId must be a valid UUID (16 identifier bytes): {0}")]
+    InvalidTargetMessageId(String),
+    #[error("targetSeq is required (expected 1..={MAX_SAFE_TARGET_SEQ})")]
+    MissingTargetSeq,
+    #[error("targetSeq {0} is out of range (expected 1..={MAX_SAFE_TARGET_SEQ})")]
+    TargetSeqOutOfRange(u64),
+    #[error("replacementText must not be empty")]
+    EmptyReplacementText,
+    #[error("replacementText exceeds maximum length of {max} bytes (got {len})")]
+    ReplacementTextTooLong { len: usize, max: usize },
+    #[error("unavailable target: {0}")]
+    UnavailableTarget(String),
+    #[error("serialize interaction frame: {0}")]
+    Serialize(String),
+}
 
 /// `account_meta` key recording a user-initiated local-only message deletion ("Delete for me")
 /// so archive replay never resurrects a locally removed message.
@@ -30,78 +58,154 @@ pub(crate) fn bare_account_did(did: &str) -> &str {
     trimmed.split('#').next().unwrap_or(trimmed).trim()
 }
 
+/// Parse a target message ID string into a 16-byte UUID for `blue.catbird.chat.defs#identifierBytes`.
+pub(crate) fn parse_target_message_uuid(
+    target_message_id: &str,
+) -> Result<Uuid, InteractionFrameError> {
+    let trimmed = target_message_id.trim();
+    if trimmed.is_empty() {
+        return Err(InteractionFrameError::EmptyTargetMessageId);
+    }
+    Uuid::parse_str(trimmed)
+        .map_err(|_| InteractionFrameError::InvalidTargetMessageId(trimmed.to_string()))
+}
+
+/// Validate `blue.catbird.chat.defs#messageTarget.targetSeq` (`1..=9007199254740991`).
+pub(crate) fn validate_target_seq(target_seq: Option<u64>) -> Result<u64, InteractionFrameError> {
+    let seq = target_seq.ok_or(InteractionFrameError::MissingTargetSeq)?;
+    if seq == 0 || seq > MAX_SAFE_TARGET_SEQ {
+        return Err(InteractionFrameError::TargetSeqOutOfRange(seq));
+    }
+    Ok(seq)
+}
+
+/// Encode a 16-byte UUID as ATProto JSON `#identifierBytes` (`{ "$bytes": "<base64>" }`).
+pub(crate) fn encode_identifier_bytes(uuid: &Uuid) -> Value {
+    json!({ "$bytes": STANDARD.encode(uuid.as_bytes()) })
+}
+
+/// Decode ATProto JSON `#identifierBytes` (`{ "$bytes": "<base64>" }` of exact 16 UUID bytes)
+/// into its canonical lowercase hyphenated UUID string.
+pub(crate) fn decode_identifier_bytes(value: &Value) -> Result<String, InteractionFrameError> {
+    let obj = value.as_object().ok_or_else(|| {
+        InteractionFrameError::InvalidTargetMessageId(
+            "expected ATProto $bytes object for #identifierBytes".to_string(),
+        )
+    })?;
+    if obj.len() != 1 {
+        return Err(InteractionFrameError::InvalidTargetMessageId(
+            "$bytes object must contain only the $bytes key".to_string(),
+        ));
+    }
+    let encoded = obj.get("$bytes").and_then(Value::as_str).ok_or_else(|| {
+        InteractionFrameError::InvalidTargetMessageId(
+            "missing string $bytes field for #identifierBytes".to_string(),
+        )
+    })?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE.decode(encoded))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| {
+            InteractionFrameError::InvalidTargetMessageId("invalid base64 in $bytes".to_string())
+        })?;
+    let raw: [u8; 16] = bytes.try_into().map_err(|v: Vec<u8>| {
+        InteractionFrameError::InvalidTargetMessageId(format!(
+            "expected 16 identifier bytes, got {}",
+            v.len()
+        ))
+    })?;
+    Ok(Uuid::from_bytes(raw).hyphenated().to_string())
+}
+
+fn build_message_target(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+) -> Result<Value, InteractionFrameError> {
+    let uuid = parse_target_message_uuid(target_message_id)?;
+    let seq = validate_target_seq(target_seq)?;
+    Ok(json!({
+        "targetSeq": seq,
+        "targetMessageId": encode_identifier_bytes(&uuid),
+    }))
+}
+
+/// Returns `true` when `plaintext_json` represents an original message-body entry rather than
+/// a mutation/control frame (`edit`, `tombstone`, `reaction`, `readState`, etc.).
+pub(crate) fn is_original_message_body(plaintext_json: &str) -> bool {
+    const ORIGINAL_TYPES: [&str; 5] = ["text", "image", "voice", "system", "event"];
+    let trimmed = plaintext_json.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.starts_with('{') {
+        return true;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return true;
+    };
+    let message_type = obj
+        .get("messageType")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str);
+    match message_type {
+        None => true,
+        Some(ty) => ORIGINAL_TYPES.contains(&ty),
+    }
+}
+
 /// Build the canonical `blue.catbird.chat.defs#editFrameBody`-backed payload JSON.
 ///
-/// Validates non-empty target message ID and non-empty `replacementText` within the
-/// lexicon 16,384-byte limit.
+/// Validates `targetMessageId` as a 16-byte UUID (`#identifierBytes`), `targetSeq` in
+/// `1..=9007199254740991`, and non-empty `replacementText` within the lexicon 16,384-byte limit.
 pub(crate) fn canonical_edit_frame_json(
     target_message_id: &str,
     target_seq: Option<u64>,
     replacement_text: &str,
-) -> Result<String, String> {
-    let trimmed_target = target_message_id.trim();
-    if trimmed_target.is_empty() {
-        return Err("targetMessageId must not be empty".to_string());
-    }
+) -> Result<String, InteractionFrameError> {
+    let target = build_message_target(target_message_id, target_seq)?;
     if replacement_text.trim().is_empty() {
-        return Err("replacementText must not be empty".to_string());
+        return Err(InteractionFrameError::EmptyReplacementText);
     }
     if replacement_text.len() > MAX_EDIT_REPLACEMENT_BYTES {
-        return Err(format!(
-            "replacementText exceeds maximum length of {MAX_EDIT_REPLACEMENT_BYTES} bytes"
-        ));
-    }
-    let mut target = serde_json::Map::new();
-    target.insert(
-        "targetMessageId".to_string(),
-        Value::String(trimmed_target.to_string()),
-    );
-    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
-        target.insert("targetSeq".to_string(), Value::from(seq));
+        return Err(InteractionFrameError::ReplacementTextTooLong {
+            len: replacement_text.len(),
+            max: MAX_EDIT_REPLACEMENT_BYTES,
+        });
     }
     let payload = json!({
         "version": 1,
         "messageType": "edit",
         "edit": {
             "$type": "blue.catbird.chat.defs#editFrameBody",
-            "target": Value::Object(target),
-            "messageId": trimmed_target,
+            "target": target,
             "replacementText": replacement_text,
         }
     });
-    serde_json::to_string(&payload).map_err(|e| format!("serialize edit payload: {e}"))
+    serde_json::to_string(&payload).map_err(|e| InteractionFrameError::Serialize(e.to_string()))
 }
 
 /// Build the canonical `blue.catbird.chat.defs#tombstoneFrameBody`-backed payload JSON.
+///
+/// Validates `targetMessageId` as a 16-byte UUID (`#identifierBytes`) and `targetSeq` in
+/// `1..=9007199254740991`.
 pub(crate) fn canonical_tombstone_frame_json(
     target_message_id: &str,
     target_seq: Option<u64>,
-) -> Result<String, String> {
-    let trimmed_target = target_message_id.trim();
-    if trimmed_target.is_empty() {
-        return Err("targetMessageId must not be empty".to_string());
-    }
-    let mut target = serde_json::Map::new();
-    target.insert(
-        "targetMessageId".to_string(),
-        Value::String(trimmed_target.to_string()),
-    );
-    if let Some(seq) = target_seq.filter(|s| *s >= 1) {
-        target.insert("targetSeq".to_string(), Value::from(seq));
-    }
+) -> Result<String, InteractionFrameError> {
+    let target = build_message_target(target_message_id, target_seq)?;
     let payload = json!({
         "version": 1,
         "messageType": "tombstone",
         "tombstone": {
             "$type": "blue.catbird.chat.defs#tombstoneFrameBody",
-            "target": Value::Object(target),
-            "messageId": trimmed_target,
+            "target": target,
         }
     });
-    serde_json::to_string(&payload).map_err(|e| format!("serialize tombstone payload: {e}"))
+    serde_json::to_string(&payload).map_err(|e| InteractionFrameError::Serialize(e.to_string()))
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MutationRowKind {
     Message {
@@ -123,7 +227,6 @@ pub(crate) enum MutationRowKind {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MutationRow {
     pub id: String,
@@ -132,7 +235,6 @@ pub(crate) struct MutationRow {
     pub kind: MutationRowKind,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedMessageState {
     pub id: String,
@@ -144,13 +246,158 @@ pub(crate) struct ResolvedMessageState {
     pub reactions: BTreeMap<String, BTreeSet<String>>,
 }
 
+fn parse_target_id_value(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+        return None;
+    }
+    decode_identifier_bytes(val).ok()
+}
+
+fn parse_target_ref_from_body(
+    body: &serde_json::Map<String, Value>,
+) -> Option<(String, Option<u64>)> {
+    if let Some(target) = body.get("target").and_then(Value::as_object) {
+        if let Some(mid) = parse_target_id_value(
+            target
+                .get("targetMessageId")
+                .or_else(|| target.get("target_message_id"))
+                .or_else(|| target.get("messageId"))
+                .or_else(|| target.get("message_id")),
+        ) {
+            let seq = target
+                .get("targetSeq")
+                .or_else(|| target.get("target_seq"))
+                .or_else(|| target.get("seq"))
+                .and_then(Value::as_u64)
+                .filter(|s| *s >= 1 && *s <= MAX_SAFE_TARGET_SEQ);
+            return Some((mid, seq));
+        }
+    }
+    let mid = parse_target_id_value(
+        body.get("targetMessageId")
+            .or_else(|| body.get("target_message_id"))
+            .or_else(|| body.get("messageId"))
+            .or_else(|| body.get("message_id")),
+    )?;
+    let seq = body
+        .get("targetSeq")
+        .or_else(|| body.get("target_seq"))
+        .and_then(Value::as_u64)
+        .filter(|s| *s >= 1 && *s <= MAX_SAFE_TARGET_SEQ);
+    Some((mid, seq))
+}
+
+/// Parse a stored `MessageRow` payload into a [`MutationRow`] for [`resolve_message_mutations`].
+pub(crate) fn parse_mutation_row(
+    id: &str,
+    seq: u64,
+    sender_did: &str,
+    plaintext_json: &str,
+) -> Option<MutationRow> {
+    let trimmed = plaintext_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            let message_type = obj
+                .get("messageType")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str);
+            match message_type {
+                Some("edit") => {
+                    let edit = obj.get("edit")?.as_object()?;
+                    let (target_message_id, target_seq) = parse_target_ref_from_body(edit)?;
+                    let replacement_text = edit
+                        .get("replacementText")
+                        .or_else(|| edit.get("replacement_text"))
+                        .or_else(|| edit.get("text"))
+                        .and_then(Value::as_str)?;
+                    if replacement_text.trim().is_empty()
+                        || replacement_text.len() > MAX_EDIT_REPLACEMENT_BYTES
+                    {
+                        return None;
+                    }
+                    return Some(MutationRow {
+                        id: id.to_string(),
+                        seq,
+                        sender_did: sender_did.to_string(),
+                        kind: MutationRowKind::Edit {
+                            target_message_id,
+                            target_seq,
+                            replacement_text: replacement_text.to_string(),
+                        },
+                    });
+                }
+                Some("tombstone") | Some("delete") => {
+                    let tombstone = obj
+                        .get("tombstone")
+                        .or_else(|| obj.get("delete"))?
+                        .as_object()?;
+                    let (target_message_id, target_seq) = parse_target_ref_from_body(tombstone)?;
+                    return Some(MutationRow {
+                        id: id.to_string(),
+                        seq,
+                        sender_did: sender_did.to_string(),
+                        kind: MutationRowKind::Tombstone {
+                            target_message_id,
+                            target_seq,
+                        },
+                    });
+                }
+                Some("reaction") => {
+                    let reaction = obj.get("reaction")?.as_object()?;
+                    let target_message_id = parse_target_id_value(
+                        reaction
+                            .get("messageId")
+                            .or_else(|| reaction.get("message_id")),
+                    )?;
+                    let emoji = reaction
+                        .get("emoji")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let add = !reaction
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case("remove"));
+                    return Some(MutationRow {
+                        id: id.to_string(),
+                        seq,
+                        sender_did: sender_did.to_string(),
+                        kind: MutationRowKind::Reaction {
+                            target_message_id,
+                            emoji,
+                            add,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let text = crate::message_search::extract_searchable_message_text(plaintext_json)?;
+    Some(MutationRow {
+        id: id.to_string(),
+        seq,
+        sender_did: sender_did.to_string(),
+        kind: MutationRowKind::Message { text },
+    })
+}
+
 /// Resolve original messages with edit, tombstone, and reaction rows according to
 /// `blue.catbird.chat.defs`:
 /// - Only the verified bare DID that authored the original message may edit or tombstone it.
 /// - Greatest valid conversation `seq` wins for edits (deterministic tie-break on `id`).
 /// - A valid tombstone permanently dominates earlier and later edits, reactions, and rendering
 ///   regardless of arrival order.
-#[allow(dead_code)]
 pub(crate) fn resolve_message_mutations(rows: &[MutationRow]) -> Vec<ResolvedMessageState> {
     let mut originals: BTreeMap<String, ResolvedMessageState> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -458,45 +705,250 @@ mod tests {
         assert_eq!(body["signedAt"], "2026-12-27T12:00:00.000Z");
     }
 
+    fn assert_matches_vendored_schema(value: &Value, def_name: &str) {
+        let lexicon: Value =
+            serde_json::from_str(include_str!("generated/blue.catbird.chat.defs.json"))
+                .expect("parse vendored blue.catbird.chat.defs.json");
+        let defs = lexicon["defs"]
+            .as_object()
+            .expect("vendored lexicon defs object");
+
+        fn check(value: &Value, schema: &Value, defs: &serde_json::Map<String, Value>, path: &str) {
+            match schema["type"].as_str().expect("schema type") {
+                "ref" => {
+                    let ref_name = schema["ref"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix('#')
+                        .expect("local ref");
+                    check(value, &defs[ref_name], defs, path);
+                }
+                "object" => {
+                    let obj = value
+                        .as_object()
+                        .unwrap_or_else(|| panic!("{path}: expected object, got {value}"));
+                    let props = schema["properties"].as_object().expect("object properties");
+                    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                        for req in required {
+                            let key = req.as_str().unwrap();
+                            assert!(
+                                obj.contains_key(key),
+                                "{path}: missing required property `{key}` in {value}"
+                            );
+                        }
+                    }
+                    for (k, v) in obj {
+                        if k == "$type" {
+                            continue;
+                        }
+                        let prop_schema = props.get(k).unwrap_or_else(|| {
+                            panic!("{path}: undeclared property `{k}` in {value}")
+                        });
+                        check(v, prop_schema, defs, &format!("{path}.{k}"));
+                    }
+                }
+                "integer" => {
+                    let n = value.as_u64().unwrap_or_else(|| {
+                        panic!("{path}: expected unsigned integer, got {value}")
+                    });
+                    if let Some(min) = schema.get("minimum").and_then(Value::as_u64) {
+                        assert!(n >= min, "{path}: {n} < minimum {min}");
+                    }
+                    if let Some(max) = schema.get("maximum").and_then(Value::as_u64) {
+                        assert!(n <= max, "{path}: {n} > maximum {max}");
+                    }
+                }
+                "string" => {
+                    let s = value
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{path}: expected string, got {value}"));
+                    if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+                        assert!(
+                            (s.len() as u64) >= min,
+                            "{path}: len {} < minLength {min}",
+                            s.len()
+                        );
+                    }
+                    if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+                        assert!(
+                            (s.len() as u64) <= max,
+                            "{path}: len {} > maxLength {max}",
+                            s.len()
+                        );
+                    }
+                }
+                "bytes" => {
+                    let decoded_uuid = decode_identifier_bytes(value)
+                        .unwrap_or_else(|e| panic!("{path}: invalid bytes {value}: {e}"));
+                    let raw = Uuid::parse_str(&decoded_uuid).unwrap();
+                    let len = raw.as_bytes().len() as u64;
+                    if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+                        assert!(len >= min, "{path}: byte len {len} < minLength {min}");
+                    }
+                    if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+                        assert!(len <= max, "{path}: byte len {len} > maxLength {max}");
+                    }
+                }
+                other => panic!("{path}: unsupported schema type {other}"),
+            }
+        }
+
+        let def_schema = defs
+            .get(def_name)
+            .unwrap_or_else(|| panic!("missing vendored def `{def_name}`"));
+        assert_eq!(
+            value.get("$type").and_then(Value::as_str),
+            Some(format!("blue.catbird.chat.defs#{def_name}").as_str()),
+            "expected $type for {def_name}"
+        );
+        check(value, def_schema, defs, def_name);
+    }
+
     #[test]
-    fn canonical_edit_frame_validates_target_and_length() {
+    fn canonical_edit_frame_round_trips_against_vendored_schema_and_rejects_invalid_targets() {
         let target_id = "032abf74-1111-4222-8333-444455556666";
+        let expected_b64 = STANDARD.encode(Uuid::parse_str(target_id).unwrap().as_bytes());
+        assert_eq!(expected_b64, "Ayq/dBERQiKDM0REVVVmZg==");
+
         let encoded = canonical_edit_frame_json(target_id, Some(42), "Fixed typo").unwrap();
         let parsed: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed["version"], 1);
         assert_eq!(parsed["messageType"], "edit");
         assert!(parsed.get("text").is_none());
+        assert_matches_vendored_schema(&parsed["edit"], "editFrameBody");
         assert_eq!(
-            parsed["edit"]["$type"],
-            "blue.catbird.chat.defs#editFrameBody"
+            parsed["edit"]["target"]["targetMessageId"],
+            json!({ "$bytes": expected_b64 })
         );
-        assert_eq!(parsed["edit"]["target"]["targetMessageId"], target_id);
         assert_eq!(parsed["edit"]["target"]["targetSeq"], 42);
         assert_eq!(parsed["edit"]["replacementText"], "Fixed typo");
+        assert!(parsed["edit"].get("messageId").is_none());
 
-        assert!(canonical_edit_frame_json("   ", Some(1), "hi").is_err());
-        assert!(canonical_edit_frame_json(target_id, Some(1), "   ").is_err());
+        // Round-trip through parse_mutation_row.
+        let row = parse_mutation_row("edit-1", 43, "did:plc:alice#dev1", &encoded)
+            .expect("parse_mutation_row should decode canonical edit");
+        assert_eq!(
+            row.kind,
+            MutationRowKind::Edit {
+                target_message_id: target_id.to_string(),
+                target_seq: Some(42),
+                replacement_text: "Fixed typo".to_string(),
+            }
+        );
+
+        // Boundary targetSeq values (1 and MAX_SAFE_TARGET_SEQ = 9007199254740991).
+        for boundary_seq in [1u64, MAX_SAFE_TARGET_SEQ] {
+            let ok = canonical_edit_frame_json(target_id, Some(boundary_seq), "ok").unwrap();
+            let v: Value = serde_json::from_str(&ok).unwrap();
+            assert_matches_vendored_schema(&v["edit"], "editFrameBody");
+            assert_eq!(v["edit"]["target"]["targetSeq"], boundary_seq);
+        }
+
+        // Absent, zero, and oversized sequences must fail with typed errors.
+        assert_eq!(
+            canonical_edit_frame_json(target_id, None, "hi"),
+            Err(InteractionFrameError::MissingTargetSeq)
+        );
+        assert_eq!(
+            canonical_edit_frame_json(target_id, Some(0), "hi"),
+            Err(InteractionFrameError::TargetSeqOutOfRange(0))
+        );
+        assert_eq!(
+            canonical_edit_frame_json(target_id, Some(MAX_SAFE_TARGET_SEQ + 1), "hi"),
+            Err(InteractionFrameError::TargetSeqOutOfRange(
+                MAX_SAFE_TARGET_SEQ + 1
+            ))
+        );
+        assert_eq!(
+            canonical_edit_frame_json(target_id, Some(u64::MAX), "hi"),
+            Err(InteractionFrameError::TargetSeqOutOfRange(u64::MAX))
+        );
+
+        // Empty / non-UUID targetMessageId and invalid replacementText must fail with typed errors.
+        assert_eq!(
+            canonical_edit_frame_json("   ", Some(1), "hi"),
+            Err(InteractionFrameError::EmptyTargetMessageId)
+        );
+        assert!(matches!(
+            canonical_edit_frame_json("not-a-uuid", Some(1), "hi"),
+            Err(InteractionFrameError::InvalidTargetMessageId(_))
+        ));
+        assert_eq!(
+            canonical_edit_frame_json(target_id, Some(1), "   "),
+            Err(InteractionFrameError::EmptyReplacementText)
+        );
         let max_ok = "a".repeat(MAX_EDIT_REPLACEMENT_BYTES);
-        assert!(canonical_edit_frame_json(target_id, None, &max_ok).is_ok());
+        assert!(canonical_edit_frame_json(target_id, Some(1), &max_ok).is_ok());
         let too_long = "a".repeat(MAX_EDIT_REPLACEMENT_BYTES + 1);
-        assert!(canonical_edit_frame_json(target_id, None, &too_long).is_err());
+        assert_eq!(
+            canonical_edit_frame_json(target_id, Some(1), &too_long),
+            Err(InteractionFrameError::ReplacementTextTooLong {
+                len: MAX_EDIT_REPLACEMENT_BYTES + 1,
+                max: MAX_EDIT_REPLACEMENT_BYTES,
+            })
+        );
     }
 
     #[test]
-    fn canonical_tombstone_frame_validates_target() {
+    fn canonical_tombstone_frame_round_trips_against_vendored_schema_and_rejects_invalid_targets() {
         let target_id = "032abf74-1111-4222-8333-444455556666";
+        let expected_b64 = STANDARD.encode(Uuid::parse_str(target_id).unwrap().as_bytes());
+
         let encoded = canonical_tombstone_frame_json(target_id, Some(7)).unwrap();
         let parsed: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed["version"], 1);
         assert_eq!(parsed["messageType"], "tombstone");
         assert!(parsed.get("text").is_none());
+        assert_matches_vendored_schema(&parsed["tombstone"], "tombstoneFrameBody");
         assert_eq!(
-            parsed["tombstone"]["$type"],
-            "blue.catbird.chat.defs#tombstoneFrameBody"
+            parsed["tombstone"]["target"]["targetMessageId"],
+            json!({ "$bytes": expected_b64 })
         );
-        assert_eq!(parsed["tombstone"]["target"]["targetMessageId"], target_id);
         assert_eq!(parsed["tombstone"]["target"]["targetSeq"], 7);
-        assert!(canonical_tombstone_frame_json("", Some(1)).is_err());
+        assert!(parsed["tombstone"].get("messageId").is_none());
+
+        // Round-trip through parse_mutation_row.
+        let row = parse_mutation_row("tomb-1", 8, "did:plc:alice#dev1", &encoded)
+            .expect("parse_mutation_row should decode canonical tombstone");
+        assert_eq!(
+            row.kind,
+            MutationRowKind::Tombstone {
+                target_message_id: target_id.to_string(),
+                target_seq: Some(7),
+            }
+        );
+
+        // Boundary targetSeq values (1 and MAX_SAFE_TARGET_SEQ = 9007199254740991).
+        for boundary_seq in [1u64, MAX_SAFE_TARGET_SEQ] {
+            let ok = canonical_tombstone_frame_json(target_id, Some(boundary_seq)).unwrap();
+            let v: Value = serde_json::from_str(&ok).unwrap();
+            assert_matches_vendored_schema(&v["tombstone"], "tombstoneFrameBody");
+            assert_eq!(v["tombstone"]["target"]["targetSeq"], boundary_seq);
+        }
+
+        // Absent, zero, and oversized sequences must fail with typed errors.
+        assert_eq!(
+            canonical_tombstone_frame_json(target_id, None),
+            Err(InteractionFrameError::MissingTargetSeq)
+        );
+        assert_eq!(
+            canonical_tombstone_frame_json(target_id, Some(0)),
+            Err(InteractionFrameError::TargetSeqOutOfRange(0))
+        );
+        assert_eq!(
+            canonical_tombstone_frame_json(target_id, Some(MAX_SAFE_TARGET_SEQ + 1)),
+            Err(InteractionFrameError::TargetSeqOutOfRange(
+                MAX_SAFE_TARGET_SEQ + 1
+            ))
+        );
+        assert_eq!(
+            canonical_tombstone_frame_json("", Some(1)),
+            Err(InteractionFrameError::EmptyTargetMessageId)
+        );
+        assert!(matches!(
+            canonical_tombstone_frame_json("not-a-uuid", Some(1)),
+            Err(InteractionFrameError::InvalidTargetMessageId(_))
+        ));
     }
 
     #[test]
@@ -633,6 +1085,25 @@ mod tests {
             local_deleted_message_key("  ABC-123  ", "  DEF-456 "),
             "local_deleted_message:abc-123:def-456"
         );
+    }
+
+    #[test]
+    fn is_original_message_body_rejects_mutations_and_unavailable_target_formats() {
+        let target_id = "032abf74-1111-4222-8333-444455556666";
+        assert!(is_original_message_body(r#"{"version":1,"text":"hello"}"#));
+        assert!(is_original_message_body(
+            r#"{"version":1,"messageType":"image","embed":{}}"#
+        ));
+        assert!(!is_original_message_body("   "));
+        let edit_json = canonical_edit_frame_json(target_id, Some(1), "fixed").unwrap();
+        let tomb_json = canonical_tombstone_frame_json(target_id, Some(1)).unwrap();
+        assert!(!is_original_message_body(&edit_json));
+        assert!(!is_original_message_body(&tomb_json));
+        assert!(!is_original_message_body(
+            r#"{"version":1,"messageType":"reaction","reaction":{}}"#
+        ));
+        let err = InteractionFrameError::UnavailableTarget("missing row".to_string());
+        assert_eq!(err.to_string(), "unavailable target: missing row");
     }
 
     #[test]

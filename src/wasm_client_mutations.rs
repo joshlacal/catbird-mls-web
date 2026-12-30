@@ -2117,6 +2117,72 @@ impl WasmMlsClient {
             .await
     }
 
+    fn resolve_mutation_target(
+        &self,
+        conversation_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+    ) -> Result<(String, u64), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let target_uuid = crate::interaction_wire::parse_target_message_uuid(target_message_id)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let canonical_target_id = target_uuid.hyphenated().to_string();
+        if let Some(seq) = target_seq {
+            crate::interaction_wire::validate_target_seq(Some(seq))
+                .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        }
+        let db = self.require_db_mls()?;
+        let target_row = db
+            .backend()
+            .get_message(&canonical_target_id)?
+            .ok_or_else(|| {
+                MLSError::invalid_input(
+                    crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                        "target message {canonical_target_id} not found locally"
+                    ))
+                    .to_string(),
+                )
+            })?;
+        if !target_row.conversation_id.eq_ignore_ascii_case(&cid) {
+            return Err(MLSError::invalid_input(
+                crate::interaction_wire::InteractionFrameError::UnavailableTarget(
+                    "target message belongs to a different conversation".to_string(),
+                )
+                .to_string(),
+            ));
+        }
+        if !crate::interaction_wire::is_original_message_body(&target_row.plaintext_json) {
+            return Err(MLSError::invalid_input(
+                crate::interaction_wire::InteractionFrameError::UnavailableTarget(
+                    "target row is not an original message body".to_string(),
+                )
+                .to_string(),
+            ));
+        }
+        let resolved_seq =
+            crate::interaction_wire::validate_target_seq(u64::try_from(target_row.seq).ok())
+                .map_err(|e| {
+                    MLSError::invalid_input(
+                        crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                            "original message has invalid seq: {e}"
+                        ))
+                        .to_string(),
+                    )
+                })?;
+        if let Some(caller_seq) = target_seq {
+            if caller_seq != resolved_seq {
+                return Err(MLSError::invalid_input(
+                    crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                        "targetSeq {caller_seq} does not match original message seq {resolved_seq}"
+                    ))
+                    .to_string(),
+                ));
+            }
+        }
+        Ok((canonical_target_id, resolved_seq))
+    }
+
     pub(crate) async fn send_edit_impl(
         &self,
         conversation_id: &str,
@@ -2127,8 +2193,10 @@ impl WasmMlsClient {
     ) -> Result<MessageRow, MLSError> {
         let _ = uuid_v4(conversation_id, "conversationId")?;
         let _ = uuid_v4(message_id, "messageId")?;
+        let (resolved_target_id, resolved_seq) =
+            self.resolve_mutation_target(conversation_id, target_message_id, target_seq)?;
         let (display_json, frame_json) =
-            canonical_edit_frame(target_message_id, target_seq, replacement_text)?;
+            canonical_edit_frame(&resolved_target_id, Some(resolved_seq), replacement_text)?;
         self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
             .await
     }
@@ -2142,7 +2210,10 @@ impl WasmMlsClient {
     ) -> Result<MessageRow, MLSError> {
         let _ = uuid_v4(conversation_id, "conversationId")?;
         let _ = uuid_v4(message_id, "messageId")?;
-        let (display_json, frame_json) = canonical_tombstone_frame(target_message_id, target_seq)?;
+        let (resolved_target_id, resolved_seq) =
+            self.resolve_mutation_target(conversation_id, target_message_id, target_seq)?;
+        let (display_json, frame_json) =
+            canonical_tombstone_frame(&resolved_target_id, Some(resolved_seq))?;
         self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
             .await
     }
@@ -4888,7 +4959,7 @@ pub(crate) fn canonical_edit_frame(
         target_seq,
         replacement_text,
     )
-    .map_err(MLSError::invalid_input)?;
+    .map_err(|e| MLSError::invalid_input(e.to_string()))?;
     let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
     Ok((display_json, frame_json))
 }
@@ -4900,7 +4971,7 @@ pub(crate) fn canonical_tombstone_frame(
 ) -> Result<(String, String), MLSError> {
     let display_json =
         crate::interaction_wire::canonical_tombstone_frame_json(target_message_id, target_seq)
-            .map_err(MLSError::invalid_input)?;
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
     let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
     Ok((display_json, frame_json))
 }

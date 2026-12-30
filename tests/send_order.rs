@@ -4541,7 +4541,23 @@ async fn edit_tombstone_and_local_delete_round_trip_and_persist_across_reopen() 
         STANDARD.encode(uuid::Uuid::parse_str(&target_id).unwrap().as_bytes());
     bob_client.sync().await.expect("bob syncs original message");
 
-    // Unavailable / invalid target checks must fail closed before sending.
+    // Unavailable / invalid target checks must fail closed before sending with structured WasmErrorPayload.
+    let assert_invalid_input = |err: wasm_bindgen::JsValue, expected_diag: &str| {
+        let payload: catbird_mls_web::wasm_error::WasmErrorPayload =
+            serde_wasm_bindgen::from_value(err)
+                .expect("mls_to_js_err must return structured WasmErrorPayload");
+        assert_eq!(payload.code, "InvalidInput");
+        assert_eq!(
+            payload.category,
+            catbird_mls_web::wasm_error::WasmErrorCategory::Validation
+        );
+        assert!(
+            payload.diagnostic.contains(expected_diag),
+            "expected diagnostic containing `{expected_diag}`, got: {}",
+            payload.diagnostic
+        );
+    };
+
     let missing_err = alice_client
         .send_edit(
             cid.into(),
@@ -4551,51 +4567,43 @@ async fn edit_tombstone_and_local_delete_round_trip_and_persist_across_reopen() 
             None,
         )
         .await
-        .expect_err("unknown target must fail")
-        .as_string()
-        .unwrap_or_default();
-    assert!(
-        missing_err.contains("unavailable target"),
-        "expected unavailable target error, got: {missing_err}"
-    );
-    assert!(
-        alice_client
-            .send_edit(
-                cid.into(),
-                message_id(91),
-                target_id.clone(),
-                "nope".into(),
-                Some(0),
-            )
-            .await
-            .is_err(),
-        "targetSeq=0 must be rejected"
-    );
-    assert!(
-        alice_client
-            .send_tombstone(
-                cid.into(),
-                message_id(92),
-                target_id.clone(),
-                Some(9_007_199_254_740_992),
-            )
-            .await
-            .is_err(),
-        "oversized targetSeq must be rejected"
-    );
-    assert!(
-        alice_client
-            .send_edit(
-                cid.into(),
-                message_id(93),
-                target_id.clone(),
-                "nope".into(),
-                Some(target_seq + 10),
-            )
-            .await
-            .is_err(),
-        "mismatched targetSeq must be rejected"
-    );
+        .expect_err("unknown target must fail");
+    assert_invalid_input(missing_err, "unavailable target");
+
+    let zero_seq_err = alice_client
+        .send_edit(
+            cid.into(),
+            message_id(91),
+            target_id.clone(),
+            "nope".into(),
+            Some(0),
+        )
+        .await
+        .expect_err("targetSeq=0 must be rejected");
+    assert_invalid_input(zero_seq_err, "out of range");
+
+    let oversized_seq_err = alice_client
+        .send_tombstone(
+            cid.into(),
+            message_id(92),
+            target_id.clone(),
+            Some(9_007_199_254_740_992),
+        )
+        .await
+        .expect_err("oversized targetSeq must be rejected");
+    assert_invalid_input(oversized_seq_err, "out of range");
+
+    let mismatched_seq_err = alice_client
+        .send_edit(
+            cid.into(),
+            message_id(93),
+            target_id.clone(),
+            "nope".into(),
+            Some(target_seq + 10),
+        )
+        .await
+        .expect_err("mismatched targetSeq must be rejected");
+    assert_invalid_input(mismatched_seq_err, "unavailable target");
 
     // Send edit with target_seq = None: WasmMlsClient resolves target_row.seq from SQLite.
     let edit_id = message_id(2);

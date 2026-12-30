@@ -23,7 +23,7 @@ use catbird_mls::storage::{ConversationRow, MessageRow};
 use catbird_mls_web::WasmMlsClient;
 use common::client::{
     account_db, capabilities, credential, device_signer, did, enroll_client, open_client as open,
-    AccountDb as Db,
+    open_client_with_db_path, AccountDb as Db,
 };
 use common::fetch::RestoreFetch;
 use common::pds::pds_repo_op_closure;
@@ -766,13 +766,25 @@ impl Device {
     }
 
     /// `sibling`, an enrolled client of the same account, approves this device: its signed
-    /// `siblingLeafApproval` is the admission proof of this device's later `add` requests.
-    fn approved_by(&mut self, sibling: &Member) {
+    /// `siblingLeafApproval` is the admission proof of this device's later `add` requests, and
+    /// `sibling` records `recognized_own_device:{id}` just as `approve_device` does after DS/PDS
+    /// confirmation (`sign_sibling_leaf_approval` itself is sign-only).
+    async fn approved_by(&mut self, sibling: &mut Member) {
         assert_eq!(sibling.did, self.did);
         let proof = sibling
             .client
             .sign_sibling_leaf_approval(self.id.into(), self.signer.public(), 1)
             .expect("sibling approval");
+        let target_id = self.id;
+        let pk_hex = hex::encode(self.signer.public());
+        sibling
+            .read(|db| {
+                db.write_tx(|tx| {
+                    tx.put_account_meta(&format!("recognized_own_device:{target_id}"), &pk_hex, 1)
+                })
+                .unwrap();
+            })
+            .await;
         self.admission_proof = Some(serde_json::from_str(&proof).unwrap());
     }
 
@@ -1270,7 +1282,7 @@ async fn malicious_ds_signed_recovery_views_never_add_a_device() {
         .expect("baseline sync retires genesis ack before rogue recovery views");
     let mut alice2 = Device::new(&alice.did, ALICE2_DEVICE);
     let unapproved_body = alice2.request_body(cid, &state(cid)["coordinates"], "add", &new_id());
-    alice2.approved_by(&alice);
+    alice2.approved_by(&mut alice).await;
     let stranger = Device::new(&carol, CAROL_DEVICE);
     let genuine = alice2.request_recovery(cid, "add");
     assert_eq!(genuine["status"], "open", "{genuine}");
@@ -1483,7 +1495,7 @@ async fn existing_members_new_device_is_added_from_its_signed_request() {
     })
     .await;
     let mut bob2 = Device::new(&bob.did, BOB2_DEVICE);
-    bob2.approved_by(&bob);
+    bob2.approved_by(&mut bob).await;
     let request = bob2.request_recovery(cid, "add");
     assert_eq!(request["status"], "open", "{request}");
     let earlier = fulfillments(ALICE_DEVICE).len();
@@ -1612,7 +1624,7 @@ async fn signed_replace_readds_the_exact_leaf() {
     let cid = "00000000-0000-4000-8000-00000000f003";
     let (mut alice, mut bob) = group_with(&did("replacealice"), &did("replacebob"), cid).await;
     let mut bob2 = Device::new(&bob.did, BOB2_DEVICE);
-    bob2.approved_by(&bob);
+    bob2.approved_by(&mut bob).await;
     bob2.request_recovery(cid, "add");
     alice.sync().await.expect("alice adds bob's second device");
     bob.sync().await.expect("bob applies the add");
@@ -3084,4 +3096,172 @@ async fn non_system_no_backup_frame_tightens_policy_matching_core() {
         !queued_ids_after.contains(&normal_id),
         "follow-up normal message must remain unarchived after authenticated noBackup opt-out"
     );
+}
+
+#[wasm_bindgen_test]
+async fn sign_sibling_leaf_approval_is_sign_only_and_does_not_mutate_account_meta() {
+    let _restore = install_ds();
+    let alice_did = did("signonlyalice");
+    let mut alice = Member::enrolled(&alice_did, "00000000-0000-4000-8000-00000000a101").await;
+    let target_id = "00000000-0000-4000-8000-00000000a102";
+    let target_pk = [0x42u8; 32];
+
+    let proof_json = alice
+        .client
+        .sign_sibling_leaf_approval(target_id.into(), &target_pk, 1)
+        .expect("sign_sibling_leaf_approval returns signed JSON");
+    let parsed: Value = serde_json::from_str(&proof_json).expect("valid JSON");
+    assert_eq!(
+        parsed.get("$type").and_then(Value::as_str),
+        Some("blue.catbird.chat.defs#siblingLeafApproval")
+    );
+    assert_eq!(
+        parsed.get("requesterDeviceId").and_then(Value::as_str),
+        Some(target_id)
+    );
+    assert!(
+        alice
+            .client
+            .issued_sibling_leaf_approval(target_id.into())
+            .expect("issued_sibling_leaf_approval")
+            .is_none(),
+        "sign_sibling_leaf_approval must not persist sibling_approval_issued"
+    );
+
+    let (recognized, issued) = alice
+        .read(|db| {
+            let recognized = db
+                .backend()
+                .get_account_meta(&format!("recognized_own_device:{target_id}"))
+                .unwrap();
+            let issued = db
+                .backend()
+                .get_account_meta(&format!("sibling_approval_issued:{target_id}"))
+                .unwrap();
+            (recognized, issued)
+        })
+        .await;
+    assert_eq!(
+        recognized, None,
+        "sign_sibling_leaf_approval must not write recognized_own_device"
+    );
+    assert_eq!(
+        issued, None,
+        "sign_sibling_leaf_approval must not write sibling_approval_issued"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn store_own_admission_proof_rejects_tampered_and_mismatched_proofs() {
+    let _restore = install_ds();
+    let alice_did = did("storeproofalice");
+    let bob_did = did("storeproofbob");
+    let target_id = "00000000-0000-4000-8000-00000000b102";
+    let approver_id = "00000000-0000-4000-8000-00000000b101";
+    let approver = open_client_with_db_path(
+        &alice_did,
+        approver_id,
+        common::DEFAULT_SEQUENCER,
+        common::DEFAULT_DS_URL,
+        common::DEFAULT_PDS_URL,
+        "session",
+        &format!("storeproof_approver_{approver_id}.db"),
+    )
+    .await;
+    enroll_client(&approver).await;
+    let mut target = Member::enrolled(&alice_did, target_id).await;
+    let other_account = Member::enrolled(&bob_did, "00000000-0000-4000-8000-00000000b103").await;
+
+    let target_pk = target
+        .read(|db| {
+            let raw = db
+                .backend()
+                .get_labyrinth_state("device_signer_json")
+                .unwrap()
+                .unwrap();
+            let signer: openmls_basic_credential::SignatureKeyPair =
+                serde_json::from_slice(&raw).unwrap();
+            signer.public().to_vec()
+        })
+        .await;
+
+    let valid_proof = approver
+        .sign_sibling_leaf_approval(target_id.into(), &target_pk, 1)
+        .expect("approver signs valid proof");
+
+    // Wrong DID (signed by Bob for Bob's account) must be rejected.
+    let wrong_did_proof = other_account
+        .client
+        .sign_sibling_leaf_approval(target_id.into(), &target_pk, 1)
+        .expect("bob signs proof for bob");
+    assert!(
+        target
+            .client
+            .store_own_admission_proof(wrong_did_proof)
+            .is_err(),
+        "wrong-DID proof must be rejected"
+    );
+
+    // Wrong device ID must be rejected.
+    let wrong_dev_proof = approver
+        .sign_sibling_leaf_approval("00000000-0000-4000-8000-00000000b199".into(), &target_pk, 1)
+        .expect("approver signs proof for different device");
+    assert!(
+        target
+            .client
+            .store_own_admission_proof(wrong_dev_proof)
+            .is_err(),
+        "wrong-device proof must be rejected"
+    );
+
+    // Wrong signing key must be rejected.
+    let wrong_key_proof = approver
+        .sign_sibling_leaf_approval(target_id.into(), &[0x99u8; 32], 1)
+        .expect("approver signs proof for different key");
+    assert!(
+        target
+            .client
+            .store_own_admission_proof(wrong_key_proof)
+            .is_err(),
+        "wrong-key proof must be rejected"
+    );
+
+    // Tampered signature must be rejected.
+    let mut tampered: Value = serde_json::from_str(&valid_proof).unwrap();
+    let mut sig_bytes = STANDARD
+        .decode(tampered["signature"]["$bytes"].as_str().unwrap())
+        .unwrap();
+    sig_bytes[0] ^= 0xff;
+    tampered["signature"] = json!({ "$bytes": STANDARD.encode(&sig_bytes) });
+    assert!(
+        target
+            .client
+            .store_own_admission_proof(tampered.to_string())
+            .is_err(),
+        "tampered signature must be rejected"
+    );
+
+    // None of the rejected attempts persisted OWN_ADMISSION_PROOF_META_KEY.
+    let stored_before = target
+        .read(|db| {
+            db.backend()
+                .get_account_meta(catbird_mls::client::chat_wire::OWN_ADMISSION_PROOF_META_KEY)
+                .unwrap()
+        })
+        .await;
+    assert_eq!(stored_before, None);
+
+    // Valid proof for this exact local device succeeds and persists.
+    target
+        .client
+        .store_own_admission_proof(valid_proof)
+        .expect("valid proof must be accepted");
+    let stored_after = target
+        .read(|db| {
+            db.backend()
+                .get_account_meta(catbird_mls::client::chat_wire::OWN_ADMISSION_PROOF_META_KEY)
+                .unwrap()
+        })
+        .await;
+    assert!(stored_after.is_some());
 }

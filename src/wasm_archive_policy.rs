@@ -428,21 +428,33 @@ pub(crate) fn metadata_snapshot_plaintext_for_carry_forward<P: OpenMlsProvider>(
     })
 }
 
+/// Target epoch coordinates for re-encrypting a carried-forward metadata snapshot.
+pub(crate) struct EpochSnapshotTarget<'a> {
+    pub group_id: &'a [u8],
+    pub convo_uuid: &'a uuid::Uuid,
+    pub generation: i64,
+    pub target_epoch: u64,
+    pub next_gch: &'a [u8],
+    pub next_ctag: &'a [u8],
+}
+
 /// Re-encrypt exact prior metadata plaintext for the next epoch under its original scheme. Only
 /// its AEAD and coordinate bindings change; version, origin, author proof, avatar, unknown fields
 /// and plaintext bytes do not.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn reencrypt_metadata_snapshot_for_epoch<P: OpenMlsProvider>(
     carry: MetadataCarryForward,
     group: &mut MlsGroup,
     provider: &P,
-    group_id: &[u8],
-    convo_uuid: &uuid::Uuid,
-    generation: i64,
-    target_epoch: u64,
-    next_gch: &[u8],
-    next_ctag: &[u8],
+    target: &EpochSnapshotTarget<'_>,
 ) -> Result<Value, MLSError> {
+    let EpochSnapshotTarget {
+        group_id,
+        convo_uuid,
+        generation,
+        target_epoch,
+        next_gch,
+        next_ctag,
+    } = *target;
     let refused = |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
     let MetadataCarryForward {
         mut snapshot,

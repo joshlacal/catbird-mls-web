@@ -68,7 +68,10 @@ use labyrinth::store::pds::{PdsDirectory, PublicRepoBackend};
 use labyrinth::store::space::{SpaceRef, SpaceRpc as _};
 use labyrinth::store::{MailboxDirectory, ThreadStore as _, TimeRange};
 
-use crate::protocol::{collect_archive_candidate_conversation_ids, LabyrinthArchiveRestoreSummary};
+use crate::protocol::{
+    collect_archive_candidate_conversation_ids, extract_recovery_methods_from_list_records,
+    LabyrinthArchiveRestoreSummary, WasmLabyrinthRecoveryPresence,
+};
 use crate::sqlite_conn::SqliteConn;
 use crate::wasm_archive_policy;
 use crate::wasm_archive_space::{VerifiedArchiveInventory, WASM_UNAUTHENTICATED_DENIAL};
@@ -97,6 +100,15 @@ const MAX_JS_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// is below 2^52, which leaves room to count up within [`MAX_JS_SAFE_INTEGER`].
 fn new_recovery_generation() -> u64 {
     ((uuid::Uuid::new_v4().as_u128() as u64) >> 12).max(1)
+}
+
+/// Shared session, gateway, directory, signer, and space context for archiving a group batch.
+struct ArchiveGroupContext<'a> {
+    session_token: &'a str,
+    gateway: &'a Arc<WebArchiveGateway>,
+    directory: &'a CompositeDirectory,
+    signer: &'a Arc<WebArchiveSigner>,
+    space: &'a str,
 }
 
 /// The enrolled chat device key: Labyrinth transport key and request signer (`[CB-3]`).
@@ -2168,6 +2180,60 @@ impl WasmMlsClient {
             )?;
             Ok(st)
         })
+    }
+
+    pub(crate) async fn labyrinth_recovery_presence_impl(
+        &self,
+    ) -> Result<WasmLabyrinthRecoveryPresence, MLSError> {
+        let (deps, gateway) = self.wasm_archive_deps_with_gateway()?;
+        let presence = deps.recovery_presence().await.map_err(wasm_archive_error)?;
+        let archive_exists = presence.mailbox_epoch || presence.pds_head || presence.ds_head;
+        let mut methods = Vec::new();
+        if archive_exists {
+            let space_uri = catbird_mls::client::personal_mailbox_space_uri(&self.account_did);
+            let space_rpc = SpaceXrpcTransport::new(gateway);
+            let mut cursor: Option<String> = None;
+            for _ in 0..10 {
+                let mut params = vec![
+                    ("space", space_uri.clone()),
+                    ("repo", self.account_did.clone()),
+                    ("collection", nsid::VIRTUAL_DEVICE.to_owned()),
+                    ("limit", "100".to_owned()),
+                ];
+                if let Some(ref next) = cursor {
+                    params.push(("cursor", next.clone()));
+                }
+                match space_rpc
+                    .query("com.atproto.space.listRecords", &params)
+                    .await
+                {
+                    Ok(body) => {
+                        let (page_methods, next_cursor) =
+                            extract_recovery_methods_from_list_records(&body);
+                        methods.extend(page_methods);
+                        cursor = next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account_did = %self.account_did,
+                            ?err,
+                            "remote recovery method discovery failed; keeping archive presence signal"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(WasmLabyrinthRecoveryPresence::from_signals(
+            presence.local_state,
+            presence.mailbox_epoch,
+            presence.pds_head,
+            presence.ds_head,
+            methods,
+        ))
     }
 
     pub(crate) async fn list_passkey_bundles_for_rp_id_impl(
@@ -5184,14 +5250,18 @@ impl WasmMlsClient {
         let write_signed_at = chrono::DateTime::from_timestamp_millis(write_signed_at_ms)
             .ok_or_else(|| MLSError::Cryptography("invalid archive deletion clock".into()))?;
 
+        let deletion_session = crate::wasm_client_sync::SyncSessionContext {
+            session_token: &session_token,
+            canonical_dev_id: &own_device_id,
+            signer: &signer,
+            auth_gen: 0,
+        };
         if let Err(error) = self
             .publish_self_deletion_revocation_wasm(
-                &session_token,
-                &own_device_id,
+                &deletion_session,
                 &op_hex,
                 created_at,
                 write_signed_at,
-                &signer,
                 &signer_pk,
             )
             .await
@@ -5595,16 +5665,15 @@ impl WasmMlsClient {
                 (Option<EpochPublic>, Vec<(String, Vec<u8>)>),
             > = BTreeMap::new();
             for ((cid, space, ..), items) in groups {
+                let archive_ctx = ArchiveGroupContext {
+                    session_token: &session_token,
+                    gateway: &gateway,
+                    directory: &directory,
+                    signer: &signer,
+                    space: &space,
+                };
                 match self
-                    .archive_group(
-                        &session_token,
-                        &gateway,
-                        &directory,
-                        &signer,
-                        &space,
-                        &items,
-                        &mut verified_peer_cache,
-                    )
+                    .archive_group(&archive_ctx, &items, &mut verified_peer_cache)
                     .await
                 {
                     Ok((count, dequeued_any)) => {
@@ -5665,17 +5734,19 @@ impl WasmMlsClient {
         first_error.map_or(Ok(flushed), Err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn archive_group(
         &self,
-        session_token: &str,
-        gateway: &Arc<WebArchiveGateway>,
-        directory: &CompositeDirectory,
-        signer: &Arc<WebArchiveSigner>,
-        space: &str,
+        ctx: &ArchiveGroupContext<'_>,
         items: &[(String, QueuedLabyrinthArchivePayload)],
         verified_peer_cache: &mut BTreeMap<String, (Option<EpochPublic>, Vec<(String, Vec<u8>)>)>,
     ) -> Result<(u32, bool), MLSError> {
+        let ArchiveGroupContext {
+            session_token,
+            gateway,
+            directory,
+            signer,
+            space,
+        } = *ctx;
         let first = &items[0].1;
         let cid = first.conversation_id.as_str();
         if !first.expected_member_dids.contains(&first.sender_did) {

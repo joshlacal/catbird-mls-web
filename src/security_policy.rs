@@ -284,9 +284,25 @@ fn require_active_admin_in_roster(
     )))
 }
 
+/// Inputs for [`verify_commit_manifest_and_authorization_with`].
+pub struct CommitManifestVerification<'a> {
+    pub cid: &'a str,
+    pub kind: CommitKindPolicy,
+    pub entry_seq: i64,
+    pub body: &'a Value,
+    pub proposals: &'a StagedProposalSummary,
+    pub prior_group_leaves: &'a [(String, String)],
+    pub stored_roster: Option<&'a Value>,
+    pub verified_prior_leave: Option<&'a VerifiedLeaveRequestRecord>,
+    pub canonical_body_prior: Option<&'a Value>,
+}
+
 /// Verify 1:1 agreement between OpenMLS `StagedCommit` proposals and `body["manifest"]`,
 /// forbid `changeParticipantRole`/`addParticipant` in Commit manifests, and enforce role,
 /// prior-`LeaveRequest`, and single-DID `LeafRecoveryFulfillment` invariants (`acf_5ce94929`).
+///
+/// Compatibility wrapper preserving the positional public Rust API; delegates to
+/// [`verify_commit_manifest_and_authorization_with`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_commit_manifest_and_authorization(
     cid: &str,
@@ -299,6 +315,36 @@ pub fn verify_commit_manifest_and_authorization(
     verified_prior_leave: Option<&VerifiedLeaveRequestRecord>,
     canonical_body_prior: Option<&Value>,
 ) -> Result<(), CommitAuthError> {
+    verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+        cid,
+        kind,
+        entry_seq,
+        body,
+        proposals,
+        prior_group_leaves,
+        stored_roster,
+        verified_prior_leave,
+        canonical_body_prior,
+    })
+}
+
+/// Verify 1:1 agreement between OpenMLS `StagedCommit` proposals and `body["manifest"]`,
+/// forbid `changeParticipantRole`/`addParticipant` in Commit manifests, and enforce role,
+/// prior-`LeaveRequest`, and single-DID `LeafRecoveryFulfillment` invariants (`acf_5ce94929`).
+pub fn verify_commit_manifest_and_authorization_with(
+    req: &CommitManifestVerification<'_>,
+) -> Result<(), CommitAuthError> {
+    let CommitManifestVerification {
+        cid,
+        kind,
+        entry_seq,
+        body,
+        proposals,
+        prior_group_leaves,
+        stored_roster,
+        verified_prior_leave,
+        canonical_body_prior,
+    } = *req;
     let actor_did = body["actorDid"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1783,9 +1829,25 @@ pub fn matches_verified_own_pending_leave(
         && canonical_record_prior == canonical_local_coords
 }
 
+/// Inputs for [`validate_outbound_leave_fulfillment_with`].
+pub struct OutboundLeaveFulfillmentCheck<'a> {
+    pub cid: &'a str,
+    pub local_conversation_kind: Option<&'a str>,
+    pub local_coords: Option<&'a Value>,
+    pub stored_roster: Option<&'a Value>,
+    pub own_did: &'a str,
+    pub requester_did: &'a str,
+    pub leave_request_id: &'a str,
+    pub verified_record: Option<&'a VerifiedLeaveRequestRecord>,
+    pub canonical_record_prior: Option<&'a Value>,
+}
+
 /// Validate that a pending group leave request hint may be fulfilled by signing a
 /// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
 /// verified `VerifiedLeaveRequestRecord`.
+///
+/// Compatibility wrapper preserving the positional public Rust API; delegates to
+/// [`validate_outbound_leave_fulfillment_with`].
 #[allow(clippy::too_many_arguments)]
 pub fn validate_outbound_leave_fulfillment(
     cid: &str,
@@ -1798,6 +1860,36 @@ pub fn validate_outbound_leave_fulfillment(
     verified_record: Option<&VerifiedLeaveRequestRecord>,
     canonical_record_prior: Option<&Value>,
 ) -> Result<(), CommitAuthError> {
+    validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+        cid,
+        local_conversation_kind,
+        local_coords,
+        stored_roster,
+        own_did,
+        requester_did,
+        leave_request_id,
+        verified_record,
+        canonical_record_prior,
+    })
+}
+
+/// Validate that a pending group leave request hint may be fulfilled by signing a
+/// `#leaveCommitFulfillmentBody` commit, gating every check on verified local state and a
+/// verified `VerifiedLeaveRequestRecord`.
+pub fn validate_outbound_leave_fulfillment_with(
+    req: &OutboundLeaveFulfillmentCheck<'_>,
+) -> Result<(), CommitAuthError> {
+    let OutboundLeaveFulfillmentCheck {
+        cid,
+        local_conversation_kind,
+        local_coords,
+        stored_roster,
+        own_did,
+        requester_did,
+        leave_request_id,
+        verified_record,
+        canonical_record_prior,
+    } = *req;
     if local_conversation_kind != Some("group") {
         return Err(CommitAuthError::Rejected(
             "outbound leave fulfillment requires verified local group conversation_kind".into(),
@@ -1872,6 +1964,179 @@ pub fn validate_outbound_leave_fulfillment(
                 .into(),
         ));
     }
+    Ok(())
+}
+
+const SIBLING_LEAF_APPROVAL_DOMAIN: &[u8] = b"CATBIRD-CHAT-SIBLING-LEAF-APPROVAL-V1\0";
+
+fn decode_lexicon_bytes_value(v: &Value, field: &str) -> Result<Vec<u8>, String> {
+    let encoded = v
+        .get("$bytes")
+        .and_then(Value::as_str)
+        .or_else(|| v.as_str())
+        .ok_or_else(|| format!("siblingLeafApproval: {field} must be lexicon $bytes"))?;
+    STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE.decode(encoded))
+        .map_err(|_| format!("siblingLeafApproval: invalid base64 in {field}"))
+}
+
+fn sibling_leaf_approval_transcript_bytes(
+    requester_did: &str,
+    requester_device_id: &str,
+    requester_signing_public_key: &[u8; 32],
+    requester_auth_generation: i64,
+    approver_device_id: &str,
+    issued_at: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        SIBLING_LEAF_APPROVAL_DOMAIN.len()
+            + 4 * 4
+            + requester_did.len()
+            + requester_device_id.len()
+            + 32
+            + 8
+            + approver_device_id.len()
+            + issued_at.len(),
+    );
+    out.extend_from_slice(SIBLING_LEAF_APPROVAL_DOMAIN);
+    for field in [requester_did, requester_device_id] {
+        let len = u32::try_from(field.len()).expect("sibling approval field fits in u32");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out.extend_from_slice(requester_signing_public_key);
+    out.extend_from_slice(&requester_auth_generation.to_be_bytes());
+    for field in [approver_device_id, issued_at] {
+        let len = u32::try_from(field.len()).expect("sibling approval field fits in u32");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out
+}
+
+/// Verify a `blue.catbird.chat.defs#siblingLeafApproval` certificate before persisting it as
+/// this device's own `OWN_ADMISSION_PROOF_META_KEY`.
+///
+/// Checks exact JSON structure (9 canonical fields), UUIDv4 `approverDeviceId`, non-self
+/// approval, `approverKeyId == base64url(SHA-256(approverSigningPublicKey))`, canonical
+/// `issuedAt`, exact match against local `account_did`, `device_id`, `signing_public_key`, and
+/// `auth_generation`, and strict Ed25519 signature verification over the canonical transcript.
+pub fn verify_own_sibling_leaf_approval_proof(
+    proof: &Value,
+    expected_account_did: &str,
+    expected_device_id: &str,
+    expected_signing_public_key: &[u8; 32],
+    expected_auth_generation: i64,
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+
+    let refused = |msg: &str| format!("siblingLeafApproval: {msg}");
+    let obj = proof.as_object().ok_or_else(|| refused("not an object"))?;
+    if obj.get("$type").and_then(Value::as_str)
+        != Some("blue.catbird.chat.defs#siblingLeafApproval")
+    {
+        return Err(refused("unexpected $type"));
+    }
+    if obj.len() != 9 {
+        return Err(refused("unexpected field count"));
+    }
+    let approver_device_id = obj
+        .get("approverDeviceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing approverDeviceId"))?;
+    let approver_uuid = uuid::Uuid::parse_str(approver_device_id)
+        .ok()
+        .filter(|u| u.get_version_num() == 4)
+        .ok_or_else(|| refused("approverDeviceId must be a UUIDv4"))?;
+    let canonical_approver = approver_uuid.hyphenated().to_string();
+    if approver_device_id != canonical_approver {
+        return Err(refused(
+            "approverDeviceId must be canonical lowercase UUIDv4",
+        ));
+    }
+    let approver_key_id = obj
+        .get("approverKeyId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing approverKeyId"))?;
+    let approver_pk_vec = decode_lexicon_bytes_value(
+        obj.get("approverSigningPublicKey")
+            .ok_or_else(|| refused("missing approverSigningPublicKey"))?,
+        "approverSigningPublicKey",
+    )?;
+    let approver_pk: [u8; 32] = approver_pk_vec
+        .try_into()
+        .map_err(|_| refused("approverSigningPublicKey must be 32 bytes"))?;
+    let requester_device_id = obj
+        .get("requesterDeviceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing requesterDeviceId"))?;
+    let requester_pk_vec = decode_lexicon_bytes_value(
+        obj.get("requesterSigningPublicKey")
+            .ok_or_else(|| refused("missing requesterSigningPublicKey"))?,
+        "requesterSigningPublicKey",
+    )?;
+    let requester_pk: [u8; 32] = requester_pk_vec
+        .try_into()
+        .map_err(|_| refused("requesterSigningPublicKey must be 32 bytes"))?;
+    let requester_auth_gen = obj
+        .get("requesterAuthGeneration")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| refused("missing requesterAuthGeneration"))?;
+    let issued_at = obj
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing issuedAt"))?;
+    let sig_vec = decode_lexicon_bytes_value(
+        obj.get("signature")
+            .ok_or_else(|| refused("missing signature"))?,
+        "signature",
+    )?;
+    let sig_bytes: [u8; 64] = sig_vec
+        .try_into()
+        .map_err(|_| refused("signature must be 64 bytes"))?;
+
+    if approver_device_id == expected_device_id {
+        return Err(refused("approverDeviceId cannot equal requesterDeviceId"));
+    }
+    if approver_pk == *expected_signing_public_key {
+        return Err(refused(
+            "approverSigningPublicKey cannot equal requesterSigningPublicKey",
+        ));
+    }
+    if requester_device_id != expected_device_id {
+        return Err(refused("requesterDeviceId mismatch"));
+    }
+    if requester_pk != *expected_signing_public_key {
+        return Err(refused("requesterSigningPublicKey mismatch"));
+    }
+    if requester_auth_gen != expected_auth_generation || requester_auth_gen < 1 {
+        return Err(refused("requesterAuthGeneration mismatch"));
+    }
+    let expected_approver_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(approver_pk));
+    if expected_approver_key_id != approver_key_id {
+        return Err(refused(
+            "approverKeyId does not match approverSigningPublicKey",
+        ));
+    }
+    if issued_at.len() != 24 || !issued_at.ends_with('Z') {
+        return Err(refused("invalid issuedAt canonical datetime"));
+    }
+    let transcript = sibling_leaf_approval_transcript_bytes(
+        expected_account_did,
+        expected_device_id,
+        expected_signing_public_key,
+        expected_auth_generation,
+        approver_device_id,
+        issued_at,
+    );
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&approver_pk)
+        .map_err(|_| refused("invalid approver Ed25519 public key"))?;
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+    vk.verify_strict(&transcript, &sig)
+        .map_err(|_| refused("Ed25519 signature verification failed"))?;
     Ok(())
 }
 
@@ -2002,31 +2267,31 @@ mod tests {
 
         // 1. Non-admin Bob kicking Carol MUST fail InsufficientPermissions, and without a roster MUST fail RosterUnverified.
         assert!(matches!(
-            verify_commit_manifest_and_authorization(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
-                CommitKindPolicy::CommitTransition,
-                5,
-                &kick_body,
-                &proposals,
-                &prior_leaves,
-                None,
-                None,
-                None,
-            ),
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &kick_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: None,
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            }),
             Err(CommitAuthError::RosterUnverified { .. })
         ));
         assert!(matches!(
-            verify_commit_manifest_and_authorization(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
                 cid,
-                CommitKindPolicy::CommitTransition,
-                5,
-                &kick_body,
-                &proposals,
-                &prior_leaves,
-                Some(&roster_bob_member),
-                None,
-                None,
-            ),
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &kick_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_member),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            }),
             Err(CommitAuthError::InsufficientPermissions(_))
         ));
 
@@ -2041,48 +2306,54 @@ mod tests {
             { "$type": "blue.catbird.chat.defs#removeParticipant", "userDid": "did:plc:carol" },
             { "$type": "blue.catbird.chat.defs#changeParticipantRole", "userDid": "did:plc:bob", "role": "admin" }
         ]);
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::CommitTransition,
-            5,
-            &role_escalation_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_admin),
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &role_escalation_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_admin),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            })
+            .is_err()
+        );
 
         // 3. Manifest omitting `removeLeaf` while StagedCommit removes Carol MUST fail 1:1 check.
         let mut mismatched_manifest_body = kick_body.clone();
         mismatched_manifest_body["manifest"]["leafChanges"] = json!([]);
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::CommitTransition,
-            5,
-            &mismatched_manifest_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_admin),
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &mismatched_manifest_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_admin),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            })
+            .is_err()
+        );
 
         // 4. With Bob as active admin and 1:1 manifest, CommitTransition succeeds.
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::CommitTransition,
-            5,
-            &kick_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_admin),
-            None,
-            None,
-        )
-        .is_ok());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &kick_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_admin),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            })
+            .is_ok()
+        );
 
         // 4b. CommitTransition carrying removeParticipant in participantChanges MUST fail
         //     (matching mls-ds commit_leave_ops.rs:44 two-step removal contract).
@@ -2091,18 +2362,20 @@ mod tests {
             "$type": "blue.catbird.chat.defs#removeParticipant",
             "userDid": "did:plc:carol",
         }]);
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::CommitTransition,
-            5,
-            &smuggled_remove_participant,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_admin),
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::CommitTransition,
+                entry_seq: 5,
+                body: &smuggled_remove_participant,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_admin),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            })
+            .is_err()
+        );
 
         // 5. Non-admin Bob CAN fulfill Carol's LeaveCommitFulfillment ONLY when a prior verified
         //    uncancelled LeaveRequest (`seq < entry_seq`) with matching `prior` exists.
@@ -2114,18 +2387,20 @@ mod tests {
             "prior": prior_coord,
             "manifest": smuggled_remove_participant["manifest"],
         });
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::LeaveCommitFulfillment,
-            5,
-            &leave_fulfill_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_member),
-            None,
-            Some(&prior_coord),
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::LeaveCommitFulfillment,
+                entry_seq: 5,
+                body: &leave_fulfill_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_member),
+                verified_prior_leave: None,
+                canonical_body_prior: Some(&prior_coord),
+            })
+            .is_err()
+        );
 
         let valid_leave_req = VerifiedLeaveRequestRecord {
             conversation_id: cid.into(),
@@ -2135,34 +2410,38 @@ mod tests {
             seq: 4,
             cancelled: false,
         };
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::LeaveCommitFulfillment,
-            5,
-            &leave_fulfill_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_member),
-            Some(&valid_leave_req),
-            Some(&prior_coord),
-        )
-        .is_ok());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::LeaveCommitFulfillment,
+                entry_seq: 5,
+                body: &leave_fulfill_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_member),
+                verified_prior_leave: Some(&valid_leave_req),
+                canonical_body_prior: Some(&prior_coord),
+            })
+            .is_ok()
+        );
 
         // Cancelled or non-prior (`seq >= entry_seq`) LeaveRequest MUST fail.
         let mut cancelled_req = valid_leave_req.clone();
         cancelled_req.cancelled = true;
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::LeaveCommitFulfillment,
-            5,
-            &leave_fulfill_body,
-            &proposals,
-            &prior_leaves,
-            Some(&roster_bob_member),
-            Some(&cancelled_req),
-            Some(&prior_coord),
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::LeaveCommitFulfillment,
+                entry_seq: 5,
+                body: &leave_fulfill_body,
+                proposals: &proposals,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_bob_member),
+                verified_prior_leave: Some(&cancelled_req),
+                canonical_body_prior: Some(&prior_coord),
+            })
+            .is_err()
+        );
 
         // 6. LeafRecoveryFulfillment: must reject sneaking an extra removal of Carol alongside
         //    adding Dave, while allowing a genuine single-DID add of an active member.
@@ -2230,18 +2509,20 @@ mod tests {
             "did:plc:carol": { "role": "member", "status": "active" },
             "did:plc:dave": { "role": "member", "status": "active" },
         });
-        assert!(verify_commit_manifest_and_authorization(
-            cid,
-            CommitKindPolicy::LeafRecoveryFulfillment,
-            5,
-            &mixed_recovery_body,
-            &mixed_props,
-            &prior_leaves,
-            Some(&roster_with_dave),
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            verify_commit_manifest_and_authorization_with(&CommitManifestVerification {
+                cid,
+                kind: CommitKindPolicy::LeafRecoveryFulfillment,
+                entry_seq: 5,
+                body: &mixed_recovery_body,
+                proposals: &mixed_props,
+                prior_group_leaves: &prior_leaves,
+                stored_roster: Some(&roster_with_dave),
+                verified_prior_leave: None,
+                canonical_body_prior: None,
+            })
+            .is_err()
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -3355,94 +3636,106 @@ mod tests {
         };
 
         // Valid verified uncancelled record in a group passes.
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("group"),
-            Some(&coords),
-            Some(&roster),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            Some(&valid_record),
-            Some(&coords),
-        )
-        .is_ok());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("group"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&roster),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: Some(&valid_record),
+                canonical_record_prior: Some(&coords),
+            })
+            .is_ok()
+        );
 
         // Missing verified record rejects.
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("group"),
-            Some(&coords),
-            Some(&roster),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("group"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&roster),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: None,
+                canonical_record_prior: None,
+            })
+            .is_err()
+        );
 
         // Cancelled record rejects.
         let mut cancelled = valid_record.clone();
         cancelled.cancelled = true;
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("group"),
-            Some(&coords),
-            Some(&roster),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            Some(&cancelled),
-            Some(&coords),
-        )
-        .is_err());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("group"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&roster),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: Some(&cancelled),
+                canonical_record_prior: Some(&coords),
+            })
+            .is_err()
+        );
 
         // Mismatched coordinate rejects.
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("group"),
-            Some(&coords),
-            Some(&roster),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            Some(&valid_record),
-            Some(&stale_coords),
-        )
-        .is_err());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("group"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&roster),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: Some(&valid_record),
+                canonical_record_prior: Some(&stale_coords),
+            })
+            .is_err()
+        );
 
         // Non-group conversation kind rejects.
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("direct"),
-            Some(&coords),
-            Some(&roster),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            Some(&valid_record),
-            Some(&coords),
-        )
-        .is_err());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("direct"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&roster),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: Some(&valid_record),
+                canonical_record_prior: Some(&coords),
+            })
+            .is_err()
+        );
 
         // Sole active admin requester rejects.
         let bob_sole_admin = json!({
             "did:plc:alice": { "status": "active", "role": "member" },
             "did:plc:bob": { "status": "active", "role": "admin" },
         });
-        assert!(validate_outbound_leave_fulfillment(
-            cid,
-            Some("group"),
-            Some(&coords),
-            Some(&bob_sole_admin),
-            "did:plc:alice",
-            "did:plc:bob",
-            req_id,
-            Some(&valid_record),
-            Some(&coords),
-        )
-        .is_err());
+        assert!(
+            validate_outbound_leave_fulfillment_with(&OutboundLeaveFulfillmentCheck {
+                cid,
+                local_conversation_kind: Some("group"),
+                local_coords: Some(&coords),
+                stored_roster: Some(&bob_sole_admin),
+                own_did: "did:plc:alice",
+                requester_did: "did:plc:bob",
+                leave_request_id: req_id,
+                verified_record: Some(&valid_record),
+                canonical_record_prior: Some(&coords),
+            })
+            .is_err()
+        );
 
         // Pending leave match helper rejects cancelled or wrong requester/coordinate.
         assert!(matches_verified_own_pending_leave(
@@ -3477,5 +3770,161 @@ mod tests {
             &stale_coords,
             &coords,
         ));
+    }
+
+    #[test]
+    fn verify_own_sibling_leaf_approval_proof_enforces_identity_structure_and_signature() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use sha2::{Digest as _, Sha256};
+
+        let approver_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let approver_pk = approver_sk.verifying_key().to_bytes();
+        let requester_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let requester_pk = requester_sk.verifying_key().to_bytes();
+
+        let did = "did:plc:alice0000000000000000001";
+        let approver_dev = "11111111-1111-4111-8111-111111111111";
+        let requester_dev = "22222222-2222-4222-8222-222222222222";
+        let auth_gen = 3_i64;
+        let issued_at = "2026-12-29T12:00:00.000Z";
+
+        let make_proof = |sign_did: &str,
+                          req_dev: &str,
+                          req_pk: &[u8; 32],
+                          req_gen: i64,
+                          app_sk: &SigningKey,
+                          app_dev: &str| {
+            let app_pk = app_sk.verifying_key().to_bytes();
+            let transcript = sibling_leaf_approval_transcript_bytes(
+                sign_did, req_dev, req_pk, req_gen, app_dev, issued_at,
+            );
+            let sig = app_sk.sign(&transcript).to_bytes();
+            serde_json::json!({
+                "$type": "blue.catbird.chat.defs#siblingLeafApproval",
+                "approverDeviceId": app_dev,
+                "approverKeyId": URL_SAFE_NO_PAD.encode(Sha256::digest(app_pk)),
+                "approverSigningPublicKey": { "$bytes": STANDARD.encode(app_pk) },
+                "requesterDeviceId": req_dev,
+                "requesterSigningPublicKey": { "$bytes": STANDARD.encode(req_pk) },
+                "requesterAuthGeneration": req_gen,
+                "issuedAt": issued_at,
+                "signature": { "$bytes": STANDARD.encode(sig) },
+            })
+        };
+
+        let valid = make_proof(
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+            &approver_sk,
+            approver_dev,
+        );
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &valid,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+        )
+        .is_ok());
+
+        // Tampered signature rejected.
+        let mut tampered_sig = valid.clone();
+        let mut bad_sig_bytes =
+            decode_lexicon_bytes_value(&valid["signature"], "signature").unwrap();
+        bad_sig_bytes[0] ^= 0xff;
+        tampered_sig["signature"] =
+            serde_json::json!({ "$bytes": STANDARD.encode(&bad_sig_bytes) });
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &tampered_sig,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Wrong DID (signed for another account) rejected.
+        let wrong_did = make_proof(
+            "did:plc:bob000000000000000000002",
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+            &approver_sk,
+            approver_dev,
+        );
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &wrong_did,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Wrong requester device ID rejected.
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &valid,
+            did,
+            "33333333-3333-4333-8333-333333333333",
+            &requester_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Wrong requester signing key rejected.
+        let other_pk = [0x99; 32];
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &valid,
+            did,
+            requester_dev,
+            &other_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Wrong auth_generation rejected.
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &valid,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen + 1,
+        )
+        .is_err());
+
+        // Self-signed (approver key == requester key) rejected even with distinct device ID.
+        let self_key = make_proof(
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+            &requester_sk,
+            approver_dev,
+        );
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &self_key,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Extra field rejected.
+        let mut extra_field = valid.clone();
+        extra_field["extra"] = serde_json::json!(true);
+        assert!(verify_own_sibling_leaf_approval_proof(
+            &extra_field,
+            did,
+            requester_dev,
+            &requester_pk,
+            auth_gen,
+        )
+        .is_err());
+
+        // Ensure approver_pk variable is used (sanity check).
+        assert_eq!(approver_pk.len(), 32);
     }
 }

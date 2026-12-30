@@ -82,7 +82,7 @@ async fn set_auth_does_not_write_local_storage_and_clear_auth_purges_legacy_keys
     let err = catbird_mls_check_opt_in_status(dids)
         .await
         .expect_err("expected Not authenticated after catbird_mls_clear_auth");
-    let msg = err.as_string().unwrap_or_default();
+    let msg = catbird_mls_web::wasm_error::js_error_diagnostic(&err);
     assert!(
         msg.contains("Not authenticated"),
         "expected Not authenticated error, got: {msg}"

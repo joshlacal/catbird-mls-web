@@ -146,7 +146,7 @@ fn js_string_array(items: &[&str]) -> Array {
 }
 
 fn js_err_string(err: JsValue) -> String {
-    err.as_string().unwrap_or_else(|| format!("{err:?}"))
+    catbird_mls_web::wasm_error::js_error_diagnostic(&err)
 }
 
 #[wasm_bindgen_test]

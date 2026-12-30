@@ -188,11 +188,11 @@ async fn reenrolling_after_reopen_keeps_the_signer_and_skips_the_ds() {
     assert_eq!(dsCalls(ENROLL), 1);
     drop(canonical_spelling);
     let rebound = open(did, "00000000-0000-4000-8000-00000000e099").await;
-    let error = enroll(&rebound)
-        .await
-        .expect_err("a completed enrollment cannot be rebound to another device")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &enroll(&rebound)
+            .await
+            .expect_err("a completed enrollment cannot be rebound to another device"),
+    );
     assert!(error.contains("Enrollment device identity"), "{error}");
     assert_eq!(dsCalls(ENROLL), 1, "identity mismatch is rejected locally");
 }
@@ -266,11 +266,11 @@ async fn a_key_mismatch_refuses_before_any_pds_write() {
     let held = "00000000-0000-4000-8000-00000000e004";
     holdDeviceKey(held, &other_key);
     let client = open("did:plc:heldkeyaaaaaaaaaaaaaaaaa", held).await;
-    let error = enroll(&client)
-        .await
-        .expect_err("mls-ds holds the device under another key")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &enroll(&client)
+            .await
+            .expect_err("mls-ds holds the device under another key"),
+    );
     assert!(error.contains("DeviceAlreadyExists"), "{error}");
     assert_eq!(dsCalls("com.atproto.repo.putRecord"), 0, "{error}");
     assert_eq!(dsCalls("com.atproto.repo.createRecord"), 0, "{error}");
@@ -281,11 +281,11 @@ async fn a_key_mismatch_refuses_before_any_pds_write() {
         "00000000-0000-4000-8000-00000000e005",
     )
     .await;
-    let error = enroll(&client)
-        .await
-        .expect_err("mls-ds answered another key")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &enroll(&client)
+            .await
+            .expect_err("mls-ds answered another key"),
+    );
     assert!(
         error.contains("EnrollmentDeviceIdentityMismatch"),
         "{error}"
@@ -333,11 +333,11 @@ async fn a_pending_device_record_resumes_after_reload() {
     let client = open(did, device).await;
     assert!(!client.is_device_record_pending().unwrap());
     failDeviceRecordWrites(100);
-    let error = enroll(&client)
-        .await
-        .expect_err("the PDS refuses every attempt")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &enroll(&client)
+            .await
+            .expect_err("the PDS refuses every attempt"),
+    );
     assert!(error.contains("DeviceRecordPending"), "{error}");
     assert_eq!((dsCalls(CREATE_RECORD), dsCalls(PUT_RECORD)), (4, 0));
     assert!(client.is_device_record_pending().unwrap());
@@ -385,11 +385,11 @@ async fn an_existing_device_record_is_adopted_only_under_the_same_key() {
     let held = "00000000-0000-4000-8000-00000000e009";
     holdPdsDeviceKey(held, &other_key);
     let client = open("did:plc:recordconflictaaaaaaaaaa", held).await;
-    let error = enroll(&client)
-        .await
-        .expect_err("the PDS holds the record under another key")
-        .as_string()
-        .unwrap();
+    let error = catbird_mls_web::wasm_error::js_error_diagnostic(
+        &enroll(&client)
+            .await
+            .expect_err("the PDS holds the record under another key"),
+    );
     assert!(error.contains("EnrollmentPdsRecordConflict"), "{error}");
     assert_eq!(dsCalls(CREATE_RECORD), 3, "a conflict is not retried");
     assert_eq!(pdsDeviceKey(held), Some(other_key));
@@ -409,7 +409,8 @@ async fn mutations_reject_non_uuid_v4_ids_and_missing_sessions() {
     let client = open(did, device).await;
     enroll(&client).await.unwrap();
     let rejected = |result: Result<JsValue, JsValue>, kind: &str| {
-        let error = result.expect_err("must reject").as_string().unwrap();
+        let error =
+            catbird_mls_web::wasm_error::js_error_diagnostic(&result.expect_err("must reject"));
         assert!(error.starts_with(kind), "{error}");
     };
     let valid = "00000000-0000-4000-8000-0000000000c1";

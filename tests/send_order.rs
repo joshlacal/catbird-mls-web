@@ -4750,28 +4750,63 @@ async fn edit_tombstone_and_local_delete_round_trip_and_persist_across_reopen() 
     assert!(search_ids(&bob_client, "updated beacon").is_empty());
     assert!(search_ids(&bob_client, "attempt resurrect").is_empty());
 
-    // Local delete ("Delete for me") removes the row and stays deleted across DB reopen.
+    // Local delete ("Delete for me") must reject unsupported identifiers before writing any marker.
+    let bad_local_del_err = alice_client
+        .delete_local_message(cid.into(), "not-a-uuid".into())
+        .expect_err("non-UUID messageId must be rejected by delete_local_message");
+    assert_invalid_input(bad_local_del_err, "valid UUID");
+
+    // Local delete ("Delete for me") removes the row and stays deleted across DB reopen,
+    // including when called with an uppercase UUID variant (e.g. trailing uppercase `A`).
     let local_del_id = message_id(10);
-    send(&bob_client, cid, 10, "local delete target")
+    let local_del_id_upper = local_del_id.to_ascii_uppercase();
+    assert!(
+        local_del_id_upper.ends_with('A'),
+        "message_id(10) uppercase variant must exercise trailing uppercase hex digit"
+    );
+    send(&bob_client, cid, 10, "local delete uppercase target")
         .await
         .expect("bob sends second message");
+
+    let local_del_lower_id = message_id(11);
+    send(&bob_client, cid, 11, "local delete canonical target")
+        .await
+        .expect("bob sends third message");
+
     alice_client
         .sync()
         .await
-        .expect("alice syncs second message");
+        .expect("alice syncs local delete target messages");
     assert_eq!(
-        search_ids(&alice_client, "local delete target"),
+        search_ids(&alice_client, "local delete uppercase target"),
         vec![local_del_id.clone()]
+    );
+    assert_eq!(
+        search_ids(&alice_client, "local delete canonical target"),
+        vec![local_del_lower_id.clone()]
     );
 
     alice_client
-        .delete_local_message(cid.into(), local_del_id.clone())
-        .expect("alice deletes message locally");
+        .delete_local_message(cid.into(), local_del_id_upper)
+        .expect("alice deletes message locally using uppercase UUID");
+    alice_client
+        .delete_local_message(cid.into(), local_del_lower_id.clone())
+        .expect("alice deletes message locally using canonical lowercase UUID");
     let alice_after_del: Vec<MessageRow> =
         serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 50).unwrap())
             .unwrap();
-    assert!(!alice_after_del.iter().any(|r| r.message_id == local_del_id));
-    assert!(search_ids(&alice_client, "local delete target").is_empty());
+    assert!(
+        !alice_after_del.iter().any(|r| r.message_id == local_del_id),
+        "uppercase local delete must remove row from list_messages"
+    );
+    assert!(
+        !alice_after_del
+            .iter()
+            .any(|r| r.message_id == local_del_lower_id),
+        "canonical local delete must remove row from list_messages"
+    );
+    assert!(search_ids(&alice_client, "local delete uppercase target").is_empty());
+    assert!(search_ids(&alice_client, "local delete canonical target").is_empty());
 
     // Close and reopen Alice's OPFS SQLite database to confirm durability.
     drop(alice_client);
@@ -4784,22 +4819,48 @@ async fn edit_tombstone_and_local_delete_round_trip_and_persist_across_reopen() 
         !alice_reopened_rows
             .iter()
             .any(|r| r.message_id == local_del_id),
+        "uppercase-deleted message must stay absent after reopen"
+    );
+    assert!(
+        !alice_reopened_rows
+            .iter()
+            .any(|r| r.message_id == local_del_lower_id),
         "locally deleted message must stay absent after reopen"
     );
     assert!(
-        search_ids(&alice_reopened, "local delete target").is_empty(),
+        search_ids(&alice_reopened, "local delete uppercase target").is_empty(),
+        "uppercase-deleted message must stay absent from search after reopen"
+    );
+    assert!(
+        search_ids(&alice_reopened, "local delete canonical target").is_empty(),
         "locally deleted message must stay absent from search after reopen"
     );
     drop(alice_reopened);
 
+    let db = account_db(&alice);
+    assert_eq!(
+        db.backend()
+            .get_account_meta(&format!("local_deleted_message:{cid}:not-a-uuid"))
+            .unwrap(),
+        None,
+        "rejected local delete must not write an account_meta marker"
+    );
     let marker_key = format!("local_deleted_message:{cid}:{local_del_id}");
     assert_eq!(
-        account_db(&alice)
-            .backend()
+        db.backend()
             .get_account_meta(&marker_key)
             .unwrap()
             .as_deref(),
         Some("1"),
-        "local delete marker must persist in account_meta"
+        "uppercase local delete must persist canonical lowercase marker in account_meta"
+    );
+    let lower_marker_key = format!("local_deleted_message:{cid}:{local_del_lower_id}");
+    assert_eq!(
+        db.backend()
+            .get_account_meta(&lower_marker_key)
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "canonical local delete marker must persist in account_meta"
     );
 }

@@ -2260,15 +2260,14 @@ impl WasmMlsClient {
     ) -> Result<(), MLSError> {
         let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
         let cid = convo_uuid.hyphenated().to_string();
-        let trimmed_mid = message_id.trim();
-        if trimmed_mid.is_empty() {
-            return Err(MLSError::invalid_input("messageId must not be empty"));
-        }
+        let message_uuid = crate::interaction_wire::parse_target_message_uuid(message_id)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let canonical_mid = message_uuid.hyphenated().to_string();
         let db = self.require_db_mls()?;
-        let marker_key = crate::interaction_wire::local_deleted_message_key(&cid, trimmed_mid);
+        let marker_key = crate::interaction_wire::local_deleted_message_key(&cid, &canonical_mid);
         let ts = now_ms();
         db.write_tx(|tx| {
-            tx.delete_message(&cid, trimmed_mid)?;
+            tx.delete_message(&cid, &canonical_mid)?;
             tx.put_account_meta(&marker_key, "1", ts)?;
             Ok(())
         })

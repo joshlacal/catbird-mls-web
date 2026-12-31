@@ -310,6 +310,7 @@ pub struct WasmMlsClient {
     pub(crate) reported_unrecognized_own_devices: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
+    pub(crate) session_member_did: Rc<RefCell<Option<String>>>,
 }
 
 #[wasm_bindgen]
@@ -579,6 +580,20 @@ impl WasmMlsClient {
         pds_supports_spaces: bool,
         granted_scopes_js: JsValue,
     ) -> Result<JsValue, JsValue> {
+        self.require_personal_session_for_mls_ops()
+            .map_err(mls_to_js_err)?;
+        if self
+            .check_self_has_atgrp_declaration()
+            .await
+            .map_err(mls_to_js_err)?
+        {
+            return Err(mls_to_js_err(MLSError::NotAuthorized {
+                reason: format!(
+                    "GroupDidCannotEnrollInMls: account `{}` publishes org.atgrp.declaration/self and may never enroll an MLS device",
+                    self.account_did
+                ),
+            }));
+        }
         let granted_oauth_scopes: Vec<String> =
             serde_wasm_bindgen::from_value(granted_scopes_js)
                 .map_err(|e| JsValue::from_str(&format!("invalid granted_scopes array: {e}")))?;
@@ -1893,16 +1908,61 @@ impl WasmMlsClient {
         db_key_hex: String,
         db_path: &str,
     ) -> Result<WasmMlsClient, JsValue> {
-        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
-        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
-        if device_id.trim().is_empty() {
-            return Err(JsValue::from_str("device_id must not be empty"));
-        }
         let db_key_hex = Zeroizing::new(db_key_hex);
         let (conn, local_state_was_reset) =
             SqliteConn::open_or_reset_unsupported(db_path, &db_key_hex)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
         drop(db_key_hex);
+        Self::open_with_conn(
+            account_did,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            conn,
+            local_state_was_reset,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn open_in_memory_for_test(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        db_key_hex: String,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let db_key_hex = Zeroizing::new(db_key_hex);
+        let conn = SqliteConn::open_in_memory(&db_key_hex)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        drop(db_key_hex);
+        Self::open_with_conn(
+            account_did,
+            device_id,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
+            conn,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_conn(
+        account_did: String,
+        device_id: String,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+        conn: SqliteConn,
+        local_state_was_reset: bool,
+    ) -> Result<WasmMlsClient, JsValue> {
+        let normalized_did = normalize_account_did(&account_did).map_err(mls_to_js_err)?;
+        let did_hash = account_did_hash_hex(&normalized_did).map_err(mls_to_js_err)?;
+        if device_id.trim().is_empty() {
+            return Err(JsValue::from_str("device_id must not be empty"));
+        }
         if local_state_was_reset {
             tracing::warn!(
                 account_did = %normalized_did,
@@ -1952,6 +2012,7 @@ impl WasmMlsClient {
             reported_unrecognized_own_devices: Rc::new(RefCell::new(BTreeSet::new())),
             local_state_was_reset,
             pending_erasure_db_path: None,
+            session_member_did: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -2808,7 +2869,7 @@ impl WasmQrRendezvousInitiator {
     #[wasm_bindgen(js_name = finishHandoff)]
     pub fn finish_handoff(&self, handoff_frame_bytes: &[u8]) -> Result<JsValue, JsValue> {
         let mut guard = self.inner.borrow_mut();
-        let init = guard
+        let mut init = guard
             .take()
             .ok_or_else(|| JsValue::from_str("QR rendezvous initiator already consumed"))?;
         let bundle = init
@@ -2888,7 +2949,7 @@ impl WasmQrRendezvousResponder {
             serde_wasm_bindgen::from_value(bundle_js)
                 .map_err(|e| JsValue::from_str(&format!("invalid RendezvousHandoffBundle: {e}")))?;
         let mut guard = self.inner.borrow_mut();
-        let resp = guard
+        let mut resp = guard
             .take()
             .ok_or_else(|| JsValue::from_str("QR rendezvous responder already consumed"))?;
         resp.seal_confirmed_handoff(&entered_check_code, &bundle)
@@ -3001,6 +3062,7 @@ mod tests {
             )),
             local_state_was_reset: false,
             pending_erasure_db_path: None,
+            session_member_did: Rc::new(RefCell::new(None)),
         };
 
         // Initial bind attaches the handle.

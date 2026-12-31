@@ -64,6 +64,7 @@ pub enum CommitKindPolicy {
     CommitTransition,
     LeaveCommitFulfillment,
     LeafRecoveryFulfillment,
+    BatchMembershipFulfillment,
 }
 
 /// Failure category returned by [`verify_commit_manifest_and_authorization`] so `wasm32` callers
@@ -674,6 +675,153 @@ pub fn verify_commit_manifest_and_authorization(
                 }
             }
         }
+        CommitKindPolicy::BatchMembershipFulfillment => {
+            const MAX_BATCH_MEMBERSHIP_ITEMS: usize = 64;
+            if manifest_adds.is_empty()
+                && manifest_removes.is_empty()
+                && manifest_removed_participants.is_empty()
+            {
+                return Err(CommitAuthError::Rejected(
+                    "BatchMembershipFulfillment must carry at least one leaf or participant change"
+                        .into(),
+                ));
+            }
+            let recovery_ids: BTreeSet<&str> = manifest
+                .get("recoveryRequestIds")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let leave_ids: BTreeSet<&str> = manifest
+                .get("leaveRequestIds")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if manifest_adds.len() > MAX_BATCH_MEMBERSHIP_ITEMS
+                || manifest_removes.len() > MAX_BATCH_MEMBERSHIP_ITEMS * 8
+                || recovery_ids.len() + leave_ids.len() + manifest_removed_participants.len()
+                    > MAX_BATCH_MEMBERSHIP_ITEMS * 2
+            {
+                return Err(CommitAuthError::Rejected(
+                    "BatchMembershipFulfillment exceeds batch size cap".into(),
+                ));
+            }
+            if manifest_adds.is_empty() {
+                if manifest.get("welcomeBundle").is_some_and(|v| !v.is_null()) {
+                    return Err(CommitAuthError::Rejected(
+                        "BatchMembershipFulfillment without Adds must not carry welcomeBundle"
+                            .into(),
+                    ));
+                }
+            } else {
+                let deliveries = manifest
+                    .get("welcomeBundle")
+                    .and_then(|wb| wb.get("deliveries"))
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        CommitAuthError::Rejected(
+                            "BatchMembershipFulfillment with Adds missing welcomeBundle.deliveries"
+                                .into(),
+                        )
+                    })?;
+                if deliveries.len() != manifest_adds.len() {
+                    return Err(CommitAuthError::Rejected(
+                        "BatchMembershipFulfillment welcomeBundle.deliveries count differs from Adds"
+                            .into(),
+                    ));
+                }
+                for (target_did, target_dev, kp_ref, req_id) in &manifest_adds {
+                    if !recovery_ids.contains(req_id.as_str()) {
+                        return Err(CommitAuthError::Rejected(
+                            "BatchMembershipFulfillment addLeafByRecovery recoveryRequestId not in manifest.recoveryRequestIds"
+                                .into(),
+                        ));
+                    }
+                    if (actor_did, actor_dev) == (target_did.as_str(), target_dev.as_str()) {
+                        return Err(CommitAuthError::Rejected(
+                            "BatchMembershipFulfillment target leaf cannot fulfill its own recovery"
+                                .into(),
+                        ));
+                    }
+                    let matched_delivery = deliveries.iter().any(|d| {
+                        d["recipientDid"].as_str() == Some(target_did.as_str())
+                            && d["recipientDeviceId"].as_str() == Some(target_dev.as_str())
+                            && d["recoveryRequestId"].as_str() == Some(req_id.as_str())
+                            && decode_wire_bytes(&d["keyPackageRef"]).ok().as_ref() == Some(kp_ref)
+                    });
+                    if !matched_delivery {
+                        return Err(CommitAuthError::Rejected(
+                            "BatchMembershipFulfillment welcomeBundle delivery does not match addLeafByRecovery"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            for removed_did in &manifest_removed_participants {
+                if removed_did == actor_did {
+                    return Err(CommitAuthError::Rejected(
+                        "BatchMembershipFulfillment actorDid cannot remove self".into(),
+                    ));
+                }
+                let prior_for_did: Vec<(&str, &str)> = prior_group_leaves
+                    .iter()
+                    .filter(|(d, _)| d == removed_did)
+                    .map(|(d, dev)| (d.as_str(), dev.as_str()))
+                    .collect();
+                if prior_for_did.is_empty()
+                    || !prior_for_did.iter().all(|leaf| removed_set.contains(leaf))
+                {
+                    return Err(CommitAuthError::Rejected(
+                        "BatchMembershipFulfillment removeParticipant must remove every current leaf"
+                            .into(),
+                    ));
+                }
+            }
+            let added_set: BTreeSet<(&str, &str)> = manifest_adds
+                .iter()
+                .map(|(d, dev, _, _)| (d.as_str(), dev.as_str()))
+                .collect();
+            let removed_participant_set: BTreeSet<&str> = manifest_removed_participants
+                .iter()
+                .map(String::as_str)
+                .collect();
+            // Any non-replace leaf removal of another DID not covered by voluntary leaveRequestIds
+            // requires admin or moderator authority in the verified roster.
+            let has_non_replace_other_removal = proposals.removes.iter().any(|(d, dev)| {
+                d != actor_did
+                    && !added_set.contains(&(d.as_str(), dev.as_str()))
+                    && !(removed_participant_set.contains(d.as_str()) && !leave_ids.is_empty())
+            });
+            if has_non_replace_other_removal {
+                let Some(roster) = stored_roster.and_then(Value::as_object) else {
+                    return Err(CommitAuthError::RosterUnverified {
+                        conversation_id: cid.to_owned(),
+                    });
+                };
+                let actor_row = roster.get(actor_did);
+                let actor_role = actor_row
+                    .filter(|row| row["status"] == "active")
+                    .and_then(|row| row["role"].as_str());
+                if !matches!(actor_role, Some("admin" | "moderator")) {
+                    return Err(CommitAuthError::InsufficientPermissions(format!(
+                        "BatchMembershipFulfillment leaf/participant removal requires active admin or moderator in {cid}"
+                    )));
+                }
+                if actor_role == Some("moderator") {
+                    for (rem_did, rem_dev) in &proposals.removes {
+                        if rem_did != actor_did
+                            && !added_set.contains(&(rem_did.as_str(), rem_dev.as_str()))
+                            && roster.get(rem_did).is_some_and(|row| {
+                                row["status"] == "active" && row["role"] == "admin"
+                            })
+                        {
+                            return Err(CommitAuthError::InsufficientPermissions(format!(
+                                "ChannelModeratorCannotRemoveAdmin: moderator {actor_did} cannot remove admin {rem_did}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -850,7 +998,7 @@ pub fn validate_synced_direct_request_acceptance_target(
     actor_did: Option<&str>,
     body_request_id: Option<&str>,
 ) -> Result<(), &'static str> {
-    if conversation_kind == Some("group") {
+    if matches!(conversation_kind, Some("group" | "channel")) {
         return Err("directRequestAcceptanceEntry rejected on group conversation");
     }
     if let Some(roster_obj) = stored_roster.and_then(Value::as_object) {
@@ -1513,7 +1661,7 @@ pub enum LocalLeaveDecisionError {
     LastAdminCannotLeave,
     /// Verified local roster does not list `own_did` as an active or pending participant.
     NotActiveParticipant,
-    /// Local `conversation_kind:{cid}` is neither `"direct"` nor `"group"`.
+    /// Local `conversation_kind:{cid}` is not `"direct"`, `"group"`, or `"channel"`.
     UnsupportedConversationKind(String),
 }
 
@@ -1540,7 +1688,7 @@ pub fn decide_local_leave_action(
     let kind = local_conversation_kind.ok_or(LocalLeaveDecisionError::MissingVerifiedState(
         "verified local conversation_kind missing",
     ))?;
-    if !matches!(kind, "direct" | "group") {
+    if !matches!(kind, "direct" | "group" | "channel") {
         return Err(LocalLeaveDecisionError::UnsupportedConversationKind(
             kind.to_owned(),
         ));
@@ -1566,7 +1714,7 @@ pub fn decide_local_leave_action(
         .filter(|row| matches!(row["status"].as_str(), Some("active" | "pending")))
         .count();
     let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
-    if kind == "group" && !close && active_admin {
+    if matches!(kind, "group" | "channel") && !close && active_admin {
         let another_active_admin = roster.iter().any(|(did, row)| {
             did != own_did
                 && row["status"].as_str() == Some("active")
@@ -1621,9 +1769,10 @@ pub fn validate_outbound_leave_fulfillment(
     verified_record: Option<&VerifiedLeaveRequestRecord>,
     canonical_record_prior: Option<&Value>,
 ) -> Result<(), CommitAuthError> {
-    if local_conversation_kind != Some("group") {
+    if !matches!(local_conversation_kind, Some("group" | "channel")) {
         return Err(CommitAuthError::Rejected(
-            "outbound leave fulfillment requires verified local group conversation_kind".into(),
+            "outbound leave fulfillment requires verified local group or channel conversation_kind"
+                .into(),
         ));
     }
     let coords = local_coords.ok_or_else(|| {
@@ -3109,5 +3258,146 @@ mod tests {
             &stale_coords,
             &coords,
         ));
+    }
+
+    #[test]
+    fn batch_membership_fulfillment_policy_validates_adds_deliveries_and_moderator_guards() {
+        let cid = "550e8400-e29b-41d4-a716-446655440099";
+        let roster = json!({
+            "did:plc:admin": { "status": "active", "role": "admin" },
+            "did:plc:mod": { "status": "active", "role": "moderator" },
+            "did:plc:bob": { "status": "active", "role": "member" },
+            "did:plc:carol": { "status": "active", "role": "member" },
+        });
+        let prior_leaves = vec![
+            ("did:plc:admin".to_string(), "dev-a".to_string()),
+            ("did:plc:mod".to_string(), "dev-m".to_string()),
+            ("did:plc:bob".to_string(), "dev-b1".to_string()),
+        ];
+
+        // 1. Valid multi-recipient batch fulfillment with matching welcomeBundle.deliveries passes.
+        let kp1 = vec![0x11u8; 32];
+        let kp2 = vec![0x22u8; 32];
+        let valid_batch_body = json!({
+            "actorDid": "did:plc:admin",
+            "actorDeviceId": "dev-a",
+            "manifest": {
+                "participantChanges": [],
+                "recoveryRequestIds": ["req-1", "req-2"],
+                "leafChanges": [
+                    {
+                        "$type": "blue.catbird.chat.defs#addLeafByRecovery",
+                        "userDid": "did:plc:bob",
+                        "deviceId": "dev-b2",
+                        "recoveryRequestId": "req-1",
+                        "keyPackageRef": { "$bytes": STANDARD.encode(&kp1) },
+                    },
+                    {
+                        "$type": "blue.catbird.chat.defs#addLeafByRecovery",
+                        "userDid": "did:plc:carol",
+                        "deviceId": "dev-c1",
+                        "recoveryRequestId": "req-2",
+                        "keyPackageRef": { "$bytes": STANDARD.encode(&kp2) },
+                    },
+                ],
+                "welcomeBundle": {
+                    "deliveries": [
+                        {
+                            "recipientDid": "did:plc:bob",
+                            "recipientDeviceId": "dev-b2",
+                            "recoveryRequestId": "req-1",
+                            "keyPackageRef": { "$bytes": STANDARD.encode(&kp1) },
+                        },
+                        {
+                            "recipientDid": "did:plc:carol",
+                            "recipientDeviceId": "dev-c1",
+                            "recoveryRequestId": "req-2",
+                            "keyPackageRef": { "$bytes": STANDARD.encode(&kp2) },
+                        },
+                    ]
+                }
+            }
+        });
+        let valid_proposals = StagedProposalSummary {
+            adds: vec![
+                ("did:plc:bob".into(), "dev-b2".into(), kp1.clone()),
+                ("did:plc:carol".into(), "dev-c1".into(), kp2.clone()),
+            ],
+            removes: vec![],
+        };
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::BatchMembershipFulfillment,
+            10,
+            &valid_batch_body,
+            &valid_proposals,
+            &prior_leaves,
+            Some(&roster),
+            None,
+            None,
+        )
+        .is_ok());
+
+        // 2. Moderator attempting to remove an admin's dormant leaf is rejected.
+        let mod_removes_admin = json!({
+            "actorDid": "did:plc:mod",
+            "actorDeviceId": "dev-m",
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": [{
+                    "$type": "blue.catbird.chat.defs#removeLeaf",
+                    "userDid": "did:plc:admin",
+                    "deviceId": "dev-a",
+                }]
+            }
+        });
+        let mod_rem_proposals = StagedProposalSummary {
+            adds: vec![],
+            removes: vec![("did:plc:admin".into(), "dev-a".into())],
+        };
+        assert!(matches!(
+            verify_commit_manifest_and_authorization(
+                cid,
+                CommitKindPolicy::BatchMembershipFulfillment,
+                11,
+                &mod_removes_admin,
+                &mod_rem_proposals,
+                &prior_leaves,
+                Some(&roster),
+                None,
+                None,
+            ),
+            Err(CommitAuthError::InsufficientPermissions(_))
+        ));
+
+        // 3. Moderator removing a regular member's dormant leaf passes.
+        let mod_removes_bob = json!({
+            "actorDid": "did:plc:mod",
+            "actorDeviceId": "dev-m",
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": [{
+                    "$type": "blue.catbird.chat.defs#removeLeaf",
+                    "userDid": "did:plc:bob",
+                    "deviceId": "dev-b1",
+                }]
+            }
+        });
+        let mod_rem_bob_proposals = StagedProposalSummary {
+            adds: vec![],
+            removes: vec![("did:plc:bob".into(), "dev-b1".into())],
+        };
+        assert!(verify_commit_manifest_and_authorization(
+            cid,
+            CommitKindPolicy::BatchMembershipFulfillment,
+            12,
+            &mod_removes_bob,
+            &mod_rem_bob_proposals,
+            &prior_leaves,
+            Some(&roster),
+            None,
+            None,
+        )
+        .is_ok());
     }
 }

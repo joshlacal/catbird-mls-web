@@ -1,40 +1,43 @@
 {
-  "coreRevision": "ec5e93b0b60d03d60429cb01a3e75a848c049b87",
+  "coreRevision": "f9ff9c0d2c44d9fd1f4ac0dc830e19b40e1f9d2b",
   "artifacts": [
     {
       "target": "src/generated/blue.catbird.chat.defs.json",
-      "source": "src/orchestrator/generated/blue.catbird.chat.defs.json",
-      "sha256": "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b"
+      "source": "src/chat_v2/transcript/vectors/blue.catbird.chat.defs.json",
+      "sha256": "9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4"
     },
     {
       "target": "tests/fixtures/mls_chat_signing_domain_vectors.json",
       "source": "src/orchestrator/generated/mls_chat_signing_domain_vectors.json",
-      "sha256": "81840d44c9ec27d25d73386f453a60a3a29d4f8db465eb971d945b258a8fbed4"
+      "sha256": "81840d44c9ec27d25d73386f453a60a3a29d4f8db465eb971d945b258a8fbed4",
+      "sourceRevision": "061810ff8a32c7aff06b36250c1564902f7296f7"
     },
     {
       "target": "tests/fixtures/mls_chat_contract_vectors.json",
       "source": "src/orchestrator/generated/mls_chat_contract_vectors.json",
-      "sha256": "e4abe87cc5345712b07b5718885d99e565e859092aef7c3ee6afd96e59b493ee"
+      "sha256": "e4abe87cc5345712b07b5718885d99e565e859092aef7c3ee6afd96e59b493ee",
+      "sourceRevision": "061810ff8a32c7aff06b36250c1564902f7296f7"
     },
     {
       "target": "tests/fixtures/mls_chat_control_fingerprint_source.json",
       "source": "src/orchestrator/generated/mls_chat_control_fingerprint_source.json",
-      "sha256": "2fa0d756ecd223b854d8e42b611d07b94362214a26e89067f8af871a7970c433"
+      "sha256": "2fa0d756ecd223b854d8e42b611d07b94362214a26e89067f8af871a7970c433",
+      "sourceRevision": "061810ff8a32c7aff06b36250c1564902f7296f7"
     }
   ],
   "wasmPackage": {
-    "coreRevision": "ec5e93b0b60d03d60429cb01a3e75a848c049b87",
-    "catbirdAtprotoRevision": "7d447c5e792f75066d8cc602fbc031d3709d6be0",
-    "labyrinthRevision": "96db0d8508c6fb08115fc42bfb8c2056b2ffefb5",
-    "petrelRevision": "bda23aaafbfed16454bc1f70c389302b42d8d1ae",
-    "petrelCatbirdRevision": "619743d72809d85a1a95cb99f984430582d9da20",
+    "coreRevision": "f9ff9c0d2c44d9fd1f4ac0dc830e19b40e1f9d2b",
+    "catbirdAtprotoRevision": "16b7765895cef1ee630c33d65fcdf175b0f42a3c",
+    "labyrinthRevision": "53c81b4d864d0d1fba30680d6490089d648f1bd5",
+    "petrelRevision": "c89d4f2fd1b9c880f2b1768ef2125a92d349d0d2",
+    "petrelCatbirdRevision": "58758bda25f4f1be5521e0df0b9d2e7b1ada3a7c",
     "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133, release for wasm32-unknown-unknown",
     "files": {
-      "catbird_mls_web.d.ts": "aa76e20f763141c01fdba2ea3ef26809051fc5ce3bcd7c96df797c7a3809a9e3",
-      "catbird_mls_web.js": "f4d776a9ae361b51478275aaadf54ea1e445b2f10e07c0a16bca289b5211924f",
-      "catbird_mls_web_bg.wasm": "f046908c475f5e52ef4bf5868ffd85e1525ab3c9bf2374cdbb65c4f09f6ffa57",
-      "catbird_mls_web_bg.wasm.d.ts": "91355177b44a1aeff516e8b1c8173f531210b4991189d90fc79ab0d13450fd28",
-      "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
+      "catbird_mls_web.d.ts": "a0bf16c50cb80a9b547b86bd21ccfee33ded0cbc2300f26675d29f93b912ae98",
+      "catbird_mls_web.js": "a8ded77babbbf4f1a1826873ecb407a6994acffbb704cc4a45814d1984c3a8a1",
+      "catbird_mls_web_bg.wasm": "3347502aa91547b71525fbf8833eaedea8350c074f3fc016eb244ffc011ff15d",
+      "catbird_mls_web_bg.wasm.d.ts": "fa8fc69aae034887e7604f298fd7bf30cbeaf668a236b74239aecd7629d483ff",
+      "package.json": "b01dc8457828e7c84fdb0e40ce68365cafdc9b9141595e6365b600af7f1c6213"
     }
   }
 }

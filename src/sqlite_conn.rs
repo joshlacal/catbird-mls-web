@@ -1418,6 +1418,23 @@ impl SqliteConn {
         })
     }
 
+    fn ensure_channel_delegation_leases_table_on_open(&self) -> Result<(), WasmSqliteError> {
+        let present = self
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'channel_delegation_leases'",
+                &[],
+                &[],
+                |row| Ok(row.i64(0)),
+            )?
+            .unwrap_or(0);
+        if present > 0 {
+            return Ok(());
+        }
+        self.transaction(|| {
+            self.exec_raw(catbird_mls::storage::schema::CHANNEL_DELEGATION_LEASES_DDL)
+        })
+    }
+
     fn enforce_local_state_generation_on_open(&self) -> Result<(), WasmSqliteError> {
         let existing_user_tables = self.count_user_tables()?;
         let existing_unified_tables = self.count_unified_schema_tables()?;
@@ -1461,6 +1478,7 @@ impl SqliteConn {
             }
             crate::protocol::LocalStateOpenAction::OpenExisting => {
                 self.ensure_labyrinth_queue_order_indexes_on_open()?;
+                self.ensure_channel_delegation_leases_table_on_open()?;
             }
         }
         Ok(())
@@ -2662,9 +2680,10 @@ impl SqliteConn {
         .map_err(map_wasm_mls_err)
     }
 
-    /// Wipe all rows across all 15 unified schema tables inside one immediate transaction.
+    /// Wipe all rows across all unified schema tables inside one immediate transaction.
     pub fn wipe_all_tables(&self) -> Result<(), catbird_mls::MLSError> {
         self.transaction(|| {
+            self.exec_raw(catbird_mls::storage::schema::CHANNEL_DELEGATION_LEASES_DDL)?;
             for table in [
                 "openmls_kv",
                 "account_meta",
@@ -2681,6 +2700,7 @@ impl SqliteConn {
                 "routing_cache",
                 "labyrinth_state",
                 "labyrinth_queue",
+                "channel_delegation_leases",
             ] {
                 self.exec_raw(&format!("DELETE FROM {table};"))?;
             }
@@ -2688,6 +2708,352 @@ impl SqliteConn {
         })
         .map_err(map_wasm_mls_err)?;
         self.ensure_durable().map_err(map_wasm_mls_err)
+    }
+
+    /// Read one persisted OD-1C channel delegation lease row keyed by `(member_did, channel_space_uri)`.
+    pub fn get_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+    ) -> Result<Option<catbird_mls::workspaces::ChannelDelegationLeaseRecord>, catbird_mls::MLSError>
+    {
+        self.query_row(
+            "SELECT member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                    lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                    retry_after_until_ms, retry_after_seconds, outage_message, \
+                    refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+             FROM channel_delegation_leases \
+             WHERE member_did = ?1 AND channel_space_uri = ?2",
+            &[(1, member_did), (2, channel_space_uri)],
+            &[],
+            decode_channel_delegation_lease_row,
+        )
+        .map_err(map_wasm_mls_err)
+    }
+
+    /// List all persisted OD-1C channel delegation lease rows for `member_did`.
+    pub fn list_channel_delegation_leases(
+        &self,
+        member_did: &str,
+    ) -> Result<Vec<catbird_mls::workspaces::ChannelDelegationLeaseRecord>, catbird_mls::MLSError>
+    {
+        self.query_map(
+            "SELECT member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                    lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                    retry_after_until_ms, retry_after_seconds, outage_message, \
+                    refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+             FROM channel_delegation_leases \
+             WHERE member_did = ?1 \
+             ORDER BY updated_at_ms DESC, channel_space_uri ASC",
+            &[(1, member_did)],
+            &[],
+            decode_channel_delegation_lease_row,
+        )
+        .map_err(map_wasm_mls_err)
+    }
+
+    /// Insert or replace one persisted OD-1C channel delegation lease row.
+    pub fn upsert_channel_delegation_lease(
+        &self,
+        row: &catbird_mls::workspaces::ChannelDelegationLeaseRecord,
+    ) -> Result<(), catbird_mls::MLSError> {
+        let mut text_params: Vec<(i32, &str)> = vec![
+            (1, row.member_did.as_str()),
+            (2, row.channel_space_uri.as_str()),
+            (3, row.group_did.as_str()),
+        ];
+        if let Some(ref msg) = row.outage_message {
+            text_params.push((10, msg.as_str()));
+        }
+        if let Some(ref holder) = row.refresh_holder_id {
+            text_params.push((11, holder.as_str()));
+        }
+        let mut int_params: Vec<(i32, i64)> = vec![
+            (4, row.last_verified_at_ms),
+            (5, row.lease_expires_at_ms),
+            (6, i64::from(row.stale_allow_active)),
+            (13, row.updated_at_ms),
+        ];
+        if let Some(v) = row.stale_grace_expires_at_ms {
+            int_params.push((7, v));
+        }
+        if let Some(v) = row.retry_after_until_ms {
+            int_params.push((8, v));
+        }
+        if let Some(v) = row.retry_after_seconds {
+            int_params.push((9, v as i64));
+        }
+        if let Some(v) = row.refresh_slot_expires_at_ms {
+            int_params.push((12, v));
+        }
+        self.exec_with_text_int_blob_params(
+            "INSERT OR REPLACE INTO channel_delegation_leases ( \
+                 member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                 lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                 retry_after_until_ms, retry_after_seconds, outage_message, \
+                 refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &text_params,
+            &int_params,
+            &[],
+        )
+        .map_err(map_wasm_mls_err)
+    }
+
+    /// Delete one persisted OD-1C channel delegation lease row.
+    pub fn delete_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+    ) -> Result<(), catbird_mls::MLSError> {
+        self.exec_with_text_params(
+            "DELETE FROM channel_delegation_leases \
+             WHERE member_did = ?1 AND channel_space_uri = ?2",
+            &[(1, member_did), (2, channel_space_uri)],
+        )
+        .map_err(map_wasm_mls_err)
+    }
+
+    /// Atomically acquire the per-`(member_did, channel_space_uri)` cold-cache delegation refresh slot.
+    pub fn try_acquire_delegation_refresh_slot(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        holder_id: &str,
+        now_ms: i64,
+        slot_ttl_ms: i64,
+    ) -> Result<catbird_mls::workspaces::DelegationRefreshSlotAcquisition, catbird_mls::MLSError>
+    {
+        let existing = self.get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let decision = catbird_mls::workspaces::evaluate_delegation_refresh_slot(
+            existing.as_ref(),
+            holder_id,
+            now_ms,
+            slot_ttl_ms,
+        );
+        if decision.acquired {
+            let mut next =
+                existing.unwrap_or_else(|| catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+                    member_did: member_did.to_owned(),
+                    channel_space_uri: channel_space_uri.to_owned(),
+                    group_did: group_did.to_owned(),
+                    last_verified_at_ms: 0,
+                    lease_expires_at_ms: 0,
+                    stale_allow_active: false,
+                    stale_grace_expires_at_ms: None,
+                    retry_after_until_ms: None,
+                    retry_after_seconds: None,
+                    outage_message: None,
+                    refresh_holder_id: None,
+                    refresh_slot_expires_at_ms: None,
+                    updated_at_ms: now_ms,
+                });
+            next.group_did = group_did.to_owned();
+            next.refresh_holder_id = Some(decision.holder_id.clone());
+            next.refresh_slot_expires_at_ms = Some(decision.slot_expires_at_ms);
+            next.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&next)?;
+        }
+        Ok(decision)
+    }
+
+    /// Release a previously acquired delegation refresh slot if still held by `holder_id`.
+    pub fn release_delegation_refresh_slot(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<(), catbird_mls::MLSError> {
+        let Some(mut row) = self.get_channel_delegation_lease(member_did, channel_space_uri)?
+        else {
+            return Ok(());
+        };
+        if row.refresh_holder_id.as_deref() == Some(holder_id) {
+            row.refresh_holder_id = None;
+            row.refresh_slot_expires_at_ms = None;
+            row.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&row)?;
+        }
+        Ok(())
+    }
+
+    /// Record a freshly verified OD-1C delegation lease (`~4.5m` proactive hint), clearing any
+    /// stale-allow outage banner, `429 Retry-After` backoff, and active refresh slot.
+    pub fn record_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        lease_ttl_ms: Option<i64>,
+    ) -> Result<catbird_mls::workspaces::ChannelDelegationLeaseRecord, catbird_mls::MLSError> {
+        let ttl = lease_ttl_ms
+            .unwrap_or(catbird_mls::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS)
+            .max(1_000);
+        let row = catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: now_ms,
+            lease_expires_at_ms: now_ms.saturating_add(ttl),
+            stale_allow_active: false,
+            stale_grace_expires_at_ms: None,
+            retry_after_until_ms: None,
+            retry_after_seconds: None,
+            outage_message: None,
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Record a Policy B stale-allow outage response on `sendMessage` without extending the
+    /// positive proactive lease.
+    pub fn record_channel_auth_stale_allow(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        message: Option<&str>,
+    ) -> Result<catbird_mls::workspaces::ChannelDelegationLeaseRecord, catbird_mls::MLSError> {
+        let existing = self.get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let last_verified = existing
+            .as_ref()
+            .map(|r| r.last_verified_at_ms)
+            .unwrap_or(0);
+        let grace_expires_at = existing
+            .as_ref()
+            .filter(|r| r.stale_allow_active)
+            .and_then(|r| r.stale_grace_expires_at_ms)
+            .unwrap_or_else(|| {
+                catbird_mls::workspaces::compute_stale_grace_expires_at(last_verified, now_ms)
+            });
+        let row = catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: last_verified,
+            lease_expires_at_ms: existing
+                .as_ref()
+                .map(|r| r.lease_expires_at_ms)
+                .unwrap_or(0),
+            stale_allow_active: true,
+            stale_grace_expires_at_ms: Some(grace_expires_at),
+            retry_after_until_ms: None,
+            retry_after_seconds: None,
+            outage_message: Some(
+                message
+                    .unwrap_or(catbird_mls::workspaces::CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE)
+                    .to_owned(),
+            ),
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Clear an active stale-allow outage banner after a healthy non-stale-allow response.
+    pub fn clear_channel_auth_outage_if_active(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        now_ms: i64,
+    ) -> Result<(), catbird_mls::MLSError> {
+        let Some(mut row) = self.get_channel_delegation_lease(member_did, channel_space_uri)?
+        else {
+            return Ok(());
+        };
+        if row.stale_allow_active
+            || row.stale_grace_expires_at_ms.is_some()
+            || row.retry_after_until_ms.is_some()
+        {
+            row.stale_allow_active = false;
+            row.stale_grace_expires_at_ms = None;
+            row.retry_after_until_ms = None;
+            row.retry_after_seconds = None;
+            row.outage_message = None;
+            row.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&row)?;
+        }
+        Ok(())
+    }
+
+    /// Record a `429 RateLimitExceeded` / `RateLimited` backoff respecting `Retry-After`
+    /// (NEVER activates stale-allow!).
+    pub fn record_channel_auth_rate_limited(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        retry_after_secs: u64,
+    ) -> Result<catbird_mls::workspaces::ChannelDelegationLeaseRecord, catbird_mls::MLSError> {
+        let clamped_secs = retry_after_secs.max(1);
+        let existing = self.get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let row = catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: existing
+                .as_ref()
+                .map(|r| r.last_verified_at_ms)
+                .unwrap_or(0),
+            lease_expires_at_ms: 0,
+            stale_allow_active: false,
+            stale_grace_expires_at_ms: None,
+            retry_after_until_ms: Some(
+                now_ms.saturating_add((clamped_secs as i64).saturating_mul(1_000)),
+            ),
+            retry_after_seconds: Some(clamped_secs),
+            outage_message: None,
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Invalidate a local proactive lease on `ChannelAuthorizationRequired`,
+    /// `ChannelAccessDenied`, or `DelegationTokenRejected`.
+    pub fn invalidate_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+    ) -> Result<(), catbird_mls::MLSError> {
+        let existing = self.get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let mut row =
+            existing.unwrap_or_else(|| catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+                member_did: member_did.to_owned(),
+                channel_space_uri: channel_space_uri.to_owned(),
+                group_did: group_did.to_owned(),
+                last_verified_at_ms: 0,
+                lease_expires_at_ms: 0,
+                stale_allow_active: false,
+                stale_grace_expires_at_ms: None,
+                retry_after_until_ms: None,
+                retry_after_seconds: None,
+                outage_message: None,
+                refresh_holder_id: None,
+                refresh_slot_expires_at_ms: None,
+                updated_at_ms: now_ms,
+            });
+        row.group_did = group_did.to_owned();
+        row.lease_expires_at_ms = 0;
+        row.stale_allow_active = false;
+        row.stale_grace_expires_at_ms = None;
+        row.outage_message = None;
+        row.updated_at_ms = now_ms;
+        self.upsert_channel_delegation_lease(&row)
     }
 
     /// Unlink a closed database path (and any `-journal`, `-wal`, `-shm` sidecars) from the
@@ -2788,6 +3154,20 @@ impl SqliteConn {
             .map_err(map_wasm_mls_err)?
             .flatten();
         Ok(seq.filter(|s| *s >= 1))
+    }
+
+    /// List `(op_key, payload_json)` rows from `pending_ops` matching `op_kind`.
+    pub fn list_pending_ops_by_kind(
+        &self,
+        op_kind: &str,
+    ) -> Result<Vec<(String, String)>, catbird_mls::MLSError> {
+        self.query_map(
+            "SELECT op_key, payload_json FROM pending_ops WHERE op_kind = ?1 ORDER BY op_key ASC",
+            &[(1, op_kind)],
+            &[],
+            |row| Ok((row.text(0), row.text(1))),
+        )
+        .map_err(map_wasm_mls_err)
     }
 
     /// Extract the last error message from the database handle.
@@ -2952,6 +3332,26 @@ fn decode_labyrinth_queue_row(row: &SqliteRow<'_>) -> catbird_mls::storage::Laby
         payload_bytes: row.blob(4),
         created_at_ms: row.i64(5),
     }
+}
+
+fn decode_channel_delegation_lease_row(
+    row: &SqliteRow<'_>,
+) -> Result<catbird_mls::workspaces::ChannelDelegationLeaseRecord, WasmSqliteError> {
+    Ok(catbird_mls::workspaces::ChannelDelegationLeaseRecord {
+        member_did: row.text(0),
+        channel_space_uri: row.text(1),
+        group_did: row.text(2),
+        last_verified_at_ms: row.i64(3),
+        lease_expires_at_ms: row.i64(4),
+        stale_allow_active: row.bool(5),
+        stale_grace_expires_at_ms: row.i64_strict_opt(6)?,
+        retry_after_until_ms: row.i64_strict_opt(7)?,
+        retry_after_seconds: row.i64_strict_opt(8)?.and_then(|v| u64::try_from(v).ok()),
+        outage_message: row.text_opt(9),
+        refresh_holder_id: row.text_opt(10),
+        refresh_slot_expires_at_ms: row.i64_strict_opt(11)?,
+        updated_at_ms: row.i64(12),
+    })
 }
 
 impl catbird_mls::storage::openmls_kv::KvBackend for SqliteConn {

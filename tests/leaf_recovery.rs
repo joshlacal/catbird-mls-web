@@ -1756,9 +1756,24 @@ async fn recovery_welcome_attests_the_roster() {
         let cid = new_id();
         let mut group = committer.create_group();
         let reserved: Value = serde_json::from_str(&takeKeyPackage(BOB_DEVICE)).unwrap();
-        let mut adds = vec![validated(&reserved, &committer.provider)];
+        let adds = vec![validated(&reserved, &committer.provider)];
+        // Carol joins in a commit of her own: a recovery Welcome addresses one device.
         if committer.id != carol.id {
-            adds.push(carol.key_package());
+            group
+                .commit_builder()
+                .propose_adds([carol.key_package()])
+                .load_psks(committer.provider.storage())
+                .unwrap()
+                .build(
+                    committer.provider.rand(),
+                    committer.provider.crypto(),
+                    &committer.signer,
+                    |_| true,
+                )
+                .unwrap()
+                .stage_commit(&committer.provider)
+                .unwrap();
+            group.merge_pending_commit(&committer.provider).unwrap();
         }
         let prior = coordinate_of(&group, &committer.provider, &cid, 0, 1);
         let mut participants = vec![

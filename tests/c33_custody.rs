@@ -108,7 +108,7 @@ export function installDs(respond, accept, receipt, repoOp, didDocs, preparation
         return reply({items: ds.welcomes[param('actorDeviceId')] || [], hasMore: false});
       // No leaf recovery is pending in any conversation here.
       case 'blue.catbird.chat.getConversationState':
-        return reply({state: {conversationId: param('conversationId')},
+        return reply({state: {conversationId: param('conversationId'), participants: []},
           pendingLeafRecoveryRequests: []});
       case 'blue.catbird.chat.getEntries': {
         const after = Number(param('afterSeq'));

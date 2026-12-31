@@ -59,13 +59,15 @@
       "type": "string",
       "enum": [
         "direct",
-        "group"
+        "group",
+        "channel"
       ]
     },
     "memberRole": {
       "type": "string",
       "enum": [
         "admin",
+        "moderator",
         "member"
       ]
     },
@@ -552,14 +554,14 @@
         "bytes": {
           "type": "bytes",
           "minLength": 8,
-          "maxLength": 1048576
+          "maxLength": 4194304
         },
         "sha256": {
           "type": "ref",
           "ref": "#artifactHash"
         }
       },
-      "description": "Exactly one MLS 1.0 MLSMessage public Commit. The server exact-parses, canonical-reencodes, and structurally validates suite-specific XWing update-path ciphertext, but structural validity does not prove that any recipient can decrypt deliberately bogus path ciphertext."
+      "description": "Exactly one MLS 1.0 MLSMessage public Commit. Direct and group conversations enforce a 1 MiB (1,048,576-byte) wire cap; scalable channel conversations allow up to 4 MiB (4,194,304 bytes). The server exact-parses, canonical-reencodes, and structurally validates suite-specific 0x0010 update-path ciphertext, but structural validity does not prove that any recipient can decrypt deliberately bogus path ciphertext."
     },
     "groupInfoArtifact": {
       "type": "object",
@@ -1273,6 +1275,16 @@
         "expiresAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "sharedEncryptedGroupInfoSha256": {
+          "type": "ref",
+          "ref": "#artifactHash",
+          "description": "Present for per-recipient Welcomes rebuilt from signedBatchMembershipFulfillment. SHA-256 of the shared encrypted_group_info verified against the committer's signed batch manifest."
+        },
+        "encryptedGroupSecretsSha256": {
+          "type": "ref",
+          "ref": "#artifactHash",
+          "description": "Present for per-recipient Welcomes rebuilt from signedBatchMembershipFulfillment. SHA-256 of this recipient's encrypted_group_secrets entry verified against the committer's signed batch manifest."
         }
       },
       "description": "One immutable recipient row is retained for every Welcome delivery. expiresAt is the canonical UTC datetime representation of the exact consumed Add KeyPackage not_after Unix second and therefore has .000Z fractional seconds. At that instant a still-pending row atomically becomes expired and creates recovery work; its encrypted Welcome bytes, provenance, historical coordinate, transition seq, recipient, and terminal disposition are never deleted or rewritten. Acknowledge/reject/expiry/supersession use one compare-and-set terminal race. Exact delayed idempotent replay returns the recorded disposition, while changed bytes conflict and a delayed acknowledge/reject cannot overturn a terminal result."
@@ -2027,6 +2039,11 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "workspaceBinding": {
+          "type": "ref",
+          "ref": "#workspaceBinding",
+          "description": "Optional Atmosphere Group workspace binding registered at channel creation (channel conversations only)."
         }
       },
       "description": "True-absence CAS creation from client-staged actor-only epoch-zero state. next is exactly generation 0, stateVersion 0, epoch 0, lifecycle active, with the stable conversationId, fresh random groupId, GroupContext-derived hash, and exact client-produced confirmation tag whose GroupInfo/public-state/signed-coordinate/snapshot bytes agree; the public-only service does not derive or verify the secret confirmation MAC. conversationKind is immutable. The creator is active/admin and the sole genesis leaf; every other creation-roster participant is pending and zero-leaf. Direct is exactly creator plus one pending admin-role invitee and uses allowIncoming; group pending rows are members and use allowGroupInvites when present, otherwise allowIncoming. The service checks consent, exact invitation limits, and block policy for every unordered roster pair under the creation lock. At most one nonterminal direct exists for the unordered DID pair; a concurrent/direct duplicate CAS returns the existing identity as a typed outcome. There is no preparation lease, KeyPackage reservation, bootstrap Commit, or Welcome."
@@ -2106,6 +2123,10 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "eraRoll": {
+          "type": "boolean",
+          "description": "Optional explicit Partridge v2 archive era roll flag for channel conversations. When true, rolls eraId += 1 atomically with this Commit without relying on server wall-clock timestamps."
         }
       },
       "description": "Ordinary generic signedCommitTransition requires zero Add proposals and zero membership changes; only signedLeafRecoveryFulfillment may contain exactly one request-bound Add. It requires the same conversationId, generation, active lifecycle, and groupId as prior; next.stateVersion = prior.stateVersion + 1 and next.epoch = prior.epoch + 1. The next GroupContext hash is derived from validated merged public state and differs from prior. The exact 32-byte confirmation tag also differs and must byte-equal the parsed authenticated Commit, merged OpenMLS public state, signed next, authoritative coordinate, and persisted snapshot. The public-only service does not cryptographically derive or verify that secret confirmation MAC; recipients do after processing. Checked increment overflow rejects the entire transition."
@@ -3273,6 +3294,11 @@
         "avatar": {
           "type": "ref",
           "ref": "#metadataAvatarEmbed"
+        },
+        "workspaceBinding": {
+          "type": "ref",
+          "ref": "#workspaceBinding",
+          "description": "Optional typed Atmosphere Group workspace binding writable only by an MLS admin (roleAtOrigin == 'admin', never moderator). groupDid is immutable once set; channelSpaceUri and channelRkey may change within the same groupDid."
         }
       }
     },
@@ -3349,7 +3375,7 @@
           "ref": "#metadataAuthorProof"
         }
       },
-      "description": "Exporter label blue.catbird.chat.metadata.v1 with exact metadataExporterContext derives 32 bytes. metadataVersion participates in that context, so snapshots at different metadata versions in one epoch may use different keys. Every non-idempotent snapshot nevertheless uses a fresh unpredictable 96-bit CSPRNG nonce, and the server enforces uniqueness across the deliberately broader exact (conversationId,generation,epoch,nonce) tuple as defense-in-depth that subsumes nonce uniqueness whenever the exact metadataExporterContext and key are the same. Only exact idempotent replay may repeat a nonce; every other collision returns MetadataNonceReuse atomically. AES-256-GCM AAD uses exact metadataAad. Hash covers ciphertext plus appended tag, excluding nonce. avatarBinding, when present, is the exact metadataAvatarBinding with purpose metadata; applicationAttachmentBinding and generic uploadedBlobBinding are forbidden. Creation uses metadataVersion 1 and its create transition as origin. A metadata update increments version and uses its own transition as origin. Epoch-changing commits reencrypt byte-identical signed content/version/origin; reset either reencrypts that same content or creates an empty activator-signed prior-version-plus-one snapshot. policy-only transitions leave the snapshot unchanged."
+      "description": "Encrypted conversation metadata snapshot (<= 16 KiB). Live clients (catbird-mls/src/metadata.rs) derive the 32-byte AES-256-GCM key via RFC 9420 MLS-Exporter label 'blue.catbird/group-metadata/v1' with context group_id || u64_be(epoch), serialize GroupMetadataV1 JSON (carrying optional typed admin-only workspaceBinding) into fixed ciphertext buckets (512B, 2KB, 8KB, 16KB), and authenticate AAD group_id || u64_be(epoch) || u64_be(metadataVersion); see CHAT_PROTOCOL.md section 7. Every non-idempotent snapshot uses a fresh unpredictable 96-bit CSPRNG nonce, and the server enforces uniqueness across (conversationId, generation, epoch, nonce) returning MetadataNonceReuse on collision. Hash covers ciphertext plus appended tag, excluding nonce. Creation uses metadataVersion 1 and its create transition as origin; metadata updates increment version; epoch-changing commits reencrypt byte-identical plaintext, version, and origin; policy-only transitions leave the snapshot unchanged."
     },
     "metadataTransitionBody": {
       "type": "object",
@@ -4061,6 +4087,10 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "eraRoll": {
+          "type": "boolean",
+          "description": "Optional explicit Partridge v2 archive era roll flag for channel conversations. When true, rolls eraId += 1 atomically with this Commit without relying on server wall-clock timestamps."
         }
       },
       "description": "A different current leaf fulfills the request with an ordinary Commit coordinate increment. The requester DID is active in prior state. add contains exactly one matching addLeafByRecovery. replace contains exactly one removeLeaf and one addLeafByRecovery for the same requester's (userDid, deviceId), with no other leaf effect for that tuple. Under the mutation lock, block policy is rechecked for every unordered pair in the resulting roster immediately before the final Add. Honest poison containment selects a healthy different-DID fulfiller, but the server enforces only different-current-leaf because poison has no server-visible marker. Replacement opens a new application interval and never backfills history."
@@ -4129,12 +4159,12 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "Present iff recoveryKind is joinAdd. Equals boundCoordinate.generation and scopes this recovery to (conversationId, generation) so sibling stateVersion and epoch increments within the same generation do not supersede it."
+          "description": "Present when this recovery is generation-scoped rather than exact-coordinate-scoped: always present for joinAdd, and in Wave 2 channel conversations also present for add and replace. Equals boundCoordinate.generation and scopes this recovery to (conversationId, generation) so sibling stateVersion and epoch increments within the same generation do not supersede it."
         },
         "inviteLinkId": {
           "type": "ref",
           "ref": "#operationId",
-          "description": "Present iff recoveryKind is joinAdd. Identifies the active invite link whose redemption or approval authorized this recovery."
+          "description": "Present when recoveryKind is joinAdd and admission came from an invite link (group or OD-1A channel). Omitted on OD-1C channel joinAdd recoveries authorized by a workspace delegation token without an invite link."
         },
         "joinRequestId": {
           "type": "ref",
@@ -4728,6 +4758,10 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "eraRoll": {
+          "type": "boolean",
+          "description": "Optional explicit Partridge v2 archive era roll flag for channel conversations. When true, rolls eraId += 1 atomically with this Commit without relying on server wall-clock timestamps."
         }
       },
       "description": "Group-only fulfillment. For an active requester with one or more leaves, a current leaf of a different DID fulfills the exact unexpired request with an ordinary Commit. The manifest contains exactly one removeParticipant for requesterDid and removeLeaf for every and only current requester leaf, with no Add, reservation, or Welcome. The requester's signature supplies consent, but removal still rejects if requester is the last active admin."
@@ -5584,7 +5618,9 @@
         "#signedPolicyTransition",
         "#signedLeafRecoveryFulfillment",
         "#signedMetadataTransition",
-        "#signedLeaveCommitFulfillment"
+        "#signedLeaveCommitFulfillment",
+        "#signedBatchMembershipFulfillment",
+        "#signedSetWorkspaceBinding"
       ],
       "closed": true
     },
@@ -5618,7 +5654,7 @@
             "type": "ref",
             "ref": "#participantView"
           },
-          "minLength": 1,
+          "minLength": 0,
           "maxLength": 100
         },
         "leaves": {
@@ -5627,7 +5663,7 @@
             "type": "ref",
             "ref": "#deviceLeafView"
           },
-          "minLength": 1,
+          "minLength": 0,
           "maxLength": 100
         },
         "metadataSnapshot": {
@@ -5651,6 +5687,33 @@
         "directRequest": {
           "type": "ref",
           "ref": "#directRequestState"
+        },
+        "memberCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Total active and pending logical participants in this conversation."
+        },
+        "leafCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Total active MLS device leaves in this conversation."
+        },
+        "rosterVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Monotonic roster snapshot version passed to blue.catbird.chat.getConversationRoster."
+        },
+        "rosterTruncated": {
+          "type": "boolean",
+          "description": "True when participantCount > 100 in a channel and participants/leaves contain only the caller's own participant row and leaves; fetch the complete roster via getConversationRoster."
+        },
+        "workspaceBinding": {
+          "type": "ref",
+          "ref": "#workspaceBinding",
+          "description": "Optional Atmosphere Group workspace binding registered on mls-ds for channel conversations under OD-1C; omitted for direct, group, and server-blind OD-1A channels."
         }
       },
       "description": "conversationKind is immutable across every transition and reset and is never inferred from participant count. Every active post-state has 1-100 unique logical participants, at least one active admin, and 1-100 MLS leaves. Group pending participants are members; the sole direct pending invitee is admin-role but unauthorized until active. Every pending participant has zero leaves and every MLS leaf belongs to an active participant. Direct has exactly two fixed admin-role participants until close and at most one nonterminal conversation per unordered DID pair; group remains group at every participant count. A DID has at most 20 leaves. There is exactly one leaf per (userDid, deviceId), BasicCredential identity, and public-tree leaf index; every leaf binds the exact registered immutable device/key and may open only while both are active. Later revocation immediately removes authentication and delivery eligibility but may leave that dead cryptographic leaf MLS-active until a signed Remove, reset, or close. snapshotSeq is the greatest committed conversation seq included in the transactionally observed state snapshot; it is not a caller entry cursor or proof of application visibility. Output participants are strictly ordered by userDid exact UTF-8 bytes; leaves are strictly ordered by (userDid exact UTF-8 bytes, deviceId raw UUID bytes)."
@@ -5735,6 +5798,26 @@
         "deletionsCursor": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "pendingJoinRequestCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "memberCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "leafCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "rosterVersion": {
+          "type": "integer",
+          "minimum": 0,
           "maximum": 9007199254740991
         }
       },
@@ -6599,7 +6682,9 @@
         "#inviteLinkCreatedEntry",
         "#inviteLinkRevokedEntry",
         "#inviteLinkRedemptionEntry",
-        "#joinRequestApprovedEntry"
+        "#joinRequestApprovedEntry",
+        "#batchMembershipFulfillmentEntry",
+        "#setWorkspaceBindingEntry"
       ],
       "closed": true,
       "description": "The union is closed. For each of its signed-request non-application variants, the immutable control outer-entry fingerprint is raw SHA-256 of UTF8(CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\\0) followed by canonical DAG-CBOR of exactly {entryKind,entryId:bytes16,conversationId:bytes16,seq:positive-safe-integer,requestDigest:bytes32,signature:bytes64,serverFields,receivedAt:canonical-text}. entryKind is the exact full type ID of the selected conversationEntry variant. requestDigest is raw SHA-256 of the exact variant domain-prefixed canonical unsigned signing transcript. signature is the exact 64-byte signedRequest signature. serverFields is always present: {} for an ordinary five-field control row (including inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry when recovery is absent), {recovery: exact #leafRecoveryView} for participantAcceptanceEntry and joinRequestApprovedEntry when recovery is present, {next: exact #conversationCoordinates, recovery: exact #leafRecoveryView} for inviteLinkRedemptionEntry, or {tombstone: exact #conversationCloseTombstone} for conversationCloseEntry. For inviteLinkRedemptionEntry, sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\\0) || requestDigest || canonical-DAG-CBOR(serverFields.next)); for inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry, archiveCommitment is requestDigest. Unknown, missing, or extra fields reject at the row, selected variant, serverFields, and fingerprint-projection levels. Every nested closed-union value in an unsigned signing projection carries its exact full $type. Missing, wrong, or unknown nested tags reject before signature acceptance. Exact row/body conversation binding, closed variant consistency, canonical transcript reconstruction, and historical Ed25519 signature verification all succeed before fingerprinting. Raw JSON, generated DTO bytes, and signature-containing wrapper bytes are forbidden fingerprint inputs. accountDeletedEntry is sequencer-recorded under #mls-receipt-1."
@@ -9202,7 +9287,8 @@
         "maxUses": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 100
+          "maximum": 2000,
+          "description": "Optional redemption cap. Group conversations enforce <= 100; channel invite links normally omit maxUses for unbounded workspace membership."
         },
         "expiresAt": {
           "type": "ref",
@@ -9352,7 +9438,6 @@
         "signatureDomain",
         "conversationId",
         "sequencerDid",
-        "inviteLinkId",
         "transitionId",
         "actorDid",
         "actorDeviceId",
@@ -9360,7 +9445,6 @@
         "authGeneration",
         "recoveryRequestId",
         "keyPackageRef",
-        "linkProofSignature",
         "idempotencyKey",
         "signedAt"
       ],
@@ -9379,7 +9463,8 @@
         },
         "inviteLinkId": {
           "type": "ref",
-          "ref": "#operationId"
+          "ref": "#operationId",
+          "description": "Invite link UUIDv4. Required for group invite-link redemptions and OD-1A channel invite-link redemptions; omitted for OD-1C channel approvalRequired knocks keyed by (conversationId, requesterDid)."
         },
         "transitionId": {
           "type": "ref",
@@ -9416,7 +9501,7 @@
           "type": "bytes",
           "minLength": 64,
           "maxLength": 64,
-          "description": "Ed25519 signature under sk_inv over UTF8(CATBIRD-CHAT-INVITE-LINK-PROOF\\0) || canonical-DAG-CBOR({actorDeviceId:bytes16, actorDid:text, conversationId:bytes16, inviteLinkId:bytes16, keyPackageRef:bytes32, recoveryRequestId:bytes16, sequencerDid:text, transitionId:bytes16})."
+          "description": "Ed25519 signature under sk_inv over UTF8(CATBIRD-CHAT-INVITE-LINK-PROOF\\0) || canonical-DAG-CBOR({actorDeviceId:bytes16, actorDid:text, conversationId:bytes16, inviteLinkId:bytes16, keyPackageRef:bytes32, recoveryRequestId:bytes16, sequencerDid:text, transitionId:bytes16}). Required whenever inviteLinkId is present; omitted on OD-1C channel knocks without an inviteLinkId."
         },
         "idempotencyKey": {
           "type": "ref",
@@ -9427,7 +9512,7 @@
           "ref": "#canonicalDatetime"
         }
       },
-      "description": "Redeemer device-signed invite-link redemption carrying sk_inv proof-of-possession. Deliberately omits prior and next coordinates so simultaneous open-link redemptions serialize cleanly under the sequencer lock without StaleCoordinates races, and approvalRequired knocks stay strictly off-coordinate until an active admin approves."
+      "description": "Redeemer device-signed invite-link redemption or OD-1C channel join knock. Carries inviteLinkId and sk_inv linkProofSignature for group and OD-1A channel links; omits both for OD-1C channel approvalRequired knocks authorized by a workspace Space delegationToken and keyed by (conversationId, requesterDid). Deliberately omits prior and next coordinates so simultaneous joins serialize cleanly under the sequencer lock."
     },
     "signedInviteLinkRedemption": {
       "type": "object",
@@ -10023,7 +10108,6 @@
       "required": [
         "joinRequestId",
         "conversationId",
-        "inviteLinkId",
         "requesterDid",
         "requesterDeviceId",
         "recoveryRequestId",
@@ -10045,7 +10129,8 @@
         },
         "inviteLinkId": {
           "type": "ref",
-          "ref": "#operationId"
+          "ref": "#operationId",
+          "description": "Invite link UUIDv4 when this join request originated from an invite link; omitted for OD-1C channel approvalRequired knocks keyed by (conversationId, requesterDid)."
         },
         "requesterDid": {
           "type": "ref",
@@ -10102,7 +10187,6 @@
         "joinRequestId",
         "conversationId",
         "sequencerDid",
-        "inviteLinkId",
         "status",
         "requestedAt"
       ],
@@ -10121,7 +10205,8 @@
         },
         "inviteLinkId": {
           "type": "ref",
-          "ref": "#operationId"
+          "ref": "#operationId",
+          "description": "Invite link UUIDv4 when this join request originated from an invite link; omitted for OD-1C channel approvalRequired knocks keyed by (conversationId, requesterDid)."
         },
         "status": {
           "type": "ref",
@@ -10144,7 +10229,6 @@
         "kind",
         "conversationId",
         "sequencerDid",
-        "inviteLinkId",
         "joinRequestId",
         "requesterDid"
       ],
@@ -10163,7 +10247,8 @@
         },
         "inviteLinkId": {
           "type": "ref",
-          "ref": "#operationId"
+          "ref": "#operationId",
+          "description": "Invite link UUIDv4 when this join request originated from an invite link; omitted for OD-1C channel approvalRequired knocks keyed by (conversationId, requesterDid)."
         },
         "joinRequestId": {
           "type": "ref",
@@ -10175,6 +10260,461 @@
         }
       },
       "description": "Durable event delivered to active admins (on requested/withdrawn) and to all active devices of requesterDid (on approved/rejected/linkRevoked), keeping approvalRequired knocks strictly off the conversation coordinate chain."
+    },
+    "delegationToken": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 4096,
+      "description": "Single-use ATProto Space delegation JWT (typ='atproto-space-delegation+jwt', kid='#atproto') minted by the member's PDS via com.atproto.space.getDelegationToken for a channel's bound channelSpaceUri."
+    },
+    "workspaceBinding": {
+      "type": "object",
+      "required": [
+        "groupDid",
+        "channelSpaceUri",
+        "channelRkey"
+      ],
+      "properties": {
+        "groupDid": {
+          "type": "ref",
+          "ref": "#bareDid",
+          "description": "Canonical DID of the Atmosphere Group owning this channel. Immutable once bound to a conversation."
+        },
+        "channelSpaceUri": {
+          "type": "string",
+          "format": "space-ref",
+          "description": "ATProto Space reference for the blue.catbird.chat.channels Space holding this channel record (mutable within the same groupDid by an MLS admin only)."
+        },
+        "channelRkey": {
+          "type": "string",
+          "format": "record-key",
+          "maxLength": 64,
+          "description": "Record key of the blue.catbird.chat.channel record inside channelSpaceUri (mutable within the same groupDid by an MLS admin only)."
+        },
+        "channelMode": {
+          "type": "string",
+          "maxLength": 32,
+          "knownValues": [
+            "mls"
+          ]
+        },
+        "historyPolicy": {
+          "type": "string",
+          "maxLength": 32,
+          "knownValues": [
+            "shared",
+            "fromJoin"
+          ]
+        },
+        "postPolicy": {
+          "type": "string",
+          "enum": [
+            "allMembers",
+            "moderatorsAndAdmins",
+            "adminsOnly"
+          ]
+        },
+        "predecessorConversationId": {
+          "type": "ref",
+          "ref": "#operationId",
+          "description": "Optional predecessor conversationId if this channel succeeded an earlier closed conversation."
+        }
+      },
+      "description": "Two-way Atmosphere Group workspace binding carried inside MLS admin-signed GroupMetadataV1 and optionally registered on mls-ds via setWorkspaceBinding under OD-1C."
+    },
+    "batchWelcomeDelivery": {
+      "type": "object",
+      "required": [
+        "recipientDid",
+        "recipientDeviceId",
+        "recoveryRequestId",
+        "keyPackageRef",
+        "encryptedGroupSecretsSha256"
+      ],
+      "properties": {
+        "recipientDid": {
+          "type": "ref",
+          "ref": "#bareDid"
+        },
+        "recipientDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "recoveryRequestId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "keyPackageRef": {
+          "type": "bytes",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "encryptedGroupSecretsSha256": {
+          "type": "ref",
+          "ref": "#artifactHash",
+          "description": "Raw 32-byte SHA-256 of this recipient's TLS-serialized EncryptedGroupSecrets entry inside the multi-recipient Welcome."
+        }
+      },
+      "description": "Per-recipient provenance and signed component hash inside a batched multi-recipient Welcome."
+    },
+    "batchWelcomeBundle": {
+      "type": "object",
+      "required": [
+        "welcomeId",
+        "framing",
+        "contentType",
+        "opaqueWelcome",
+        "sharedEncryptedGroupInfoSha256",
+        "deliveries"
+      ],
+      "properties": {
+        "welcomeId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "framing": {
+          "type": "string",
+          "const": "mlsMessage"
+        },
+        "contentType": {
+          "type": "string",
+          "const": "welcome"
+        },
+        "opaqueWelcome": {
+          "type": "bytes",
+          "minLength": 8,
+          "maxLength": 4194304,
+          "description": "Multi-recipient MLSMessage(Welcome) omitting ratchet_tree extension 2 (served out-of-band via getRatchetTree). mls-ds stores encrypted_group_info once and rebuilds canonical single-recipient Welcomes per recipient."
+        },
+        "sharedEncryptedGroupInfoSha256": {
+          "type": "ref",
+          "ref": "#artifactHash",
+          "description": "Raw 32-byte SHA-256 of the shared encrypted_group_info bytes in opaqueWelcome."
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#batchWelcomeDelivery"
+          },
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "description": "Multi-recipient Welcome bundle for signedBatchMembershipFulfillment (1 to 64 deliveries) with per-component SHA-256 hashes verified by each recipient after server single-recipient Welcome reconstruction."
+    },
+    "batchMembershipFulfillmentManifest": {
+      "type": "object",
+      "required": [
+        "participantChanges",
+        "leafChanges"
+      ],
+      "properties": {
+        "participantChanges": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#participantChange"
+          },
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "leafChanges": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#leafChange"
+          },
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "recoveryRequestIds": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operationId"
+          },
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "leaveRequestIds": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operationId"
+          },
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "welcomeBundle": {
+          "type": "ref",
+          "ref": "#batchWelcomeBundle"
+        }
+      },
+      "description": "Canonical batched membership manifest bundling 1 to 64 open recovery requests, voluntary leave requests, and/or admin/moderator removals into one OpenMLS Commit. Batches containing any joinAdd MUST NOT contain same-DID sibling add or replace requests (D-2/O13)."
+    },
+    "batchMembershipFulfillmentBody": {
+      "type": "object",
+      "required": [
+        "signatureDomain",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "prior",
+        "next",
+        "aad",
+        "manifest",
+        "commit",
+        "metadataSnapshot",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "properties": {
+        "signatureDomain": {
+          "type": "string",
+          "const": "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\u0000"
+        },
+        "transitionId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "actorDid": {
+          "type": "ref",
+          "ref": "#bareDid"
+        },
+        "actorDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "keyId": {
+          "type": "ref",
+          "ref": "#keyId"
+        },
+        "authGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "prior": {
+          "type": "ref",
+          "ref": "#conversationCoordinates"
+        },
+        "next": {
+          "type": "ref",
+          "ref": "#conversationCoordinates"
+        },
+        "aad": {
+          "type": "ref",
+          "ref": "#commitAad"
+        },
+        "manifest": {
+          "type": "ref",
+          "ref": "#batchMembershipFulfillmentManifest"
+        },
+        "commit": {
+          "type": "ref",
+          "ref": "#publicCommit"
+        },
+        "metadataSnapshot": {
+          "type": "ref",
+          "ref": "#metadataSnapshot"
+        },
+        "eraRoll": {
+          "type": "boolean",
+          "description": "Optional explicit Partridge v2 archive era roll flag for channel conversations. When true, rolls eraId += 1 atomically with this Commit without relying on server wall-clock timestamps."
+        },
+        "idempotencyKey": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "signedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        }
+      },
+      "description": "Channel batched membership fulfillment committing 1 to 64 open recovery requests, leave requests, and/or admin/moderator removals in a single OpenMLS Commit under signing domain CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\\0. Strictly rejects mixing joinAdd with same-DID sibling add or replace requests so 0xFF03 history keys never reach a pending_approval sibling device (D-2/O13)."
+    },
+    "signedBatchMembershipFulfillment": {
+      "type": "object",
+      "required": [
+        "body",
+        "signature"
+      ],
+      "properties": {
+        "body": {
+          "type": "union",
+          "refs": [
+            "#batchMembershipFulfillmentBody"
+          ],
+          "closed": true
+        },
+        "signature": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "batchMembershipFulfillmentEntry": {
+      "type": "object",
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "receivedAt"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "conversationId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signedRequest": {
+          "type": "ref",
+          "ref": "#signedBatchMembershipFulfillment"
+        },
+        "sequencerReceipt": {
+          "type": "ref",
+          "ref": "#sequencerReceipt"
+        },
+        "receivedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        }
+      }
+    },
+    "setWorkspaceBindingBody": {
+      "type": "object",
+      "required": [
+        "signatureDomain",
+        "transitionId",
+        "actorDid",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "prior",
+        "next",
+        "workspaceBinding",
+        "idempotencyKey",
+        "signedAt"
+      ],
+      "properties": {
+        "signatureDomain": {
+          "type": "string",
+          "const": "CATBIRD-CHAT-SET-WORKSPACE-BINDING\u0000"
+        },
+        "transitionId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "actorDid": {
+          "type": "ref",
+          "ref": "#bareDid"
+        },
+        "actorDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "keyId": {
+          "type": "ref",
+          "ref": "#keyId"
+        },
+        "authGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "prior": {
+          "type": "ref",
+          "ref": "#conversationCoordinates"
+        },
+        "next": {
+          "type": "ref",
+          "ref": "#conversationCoordinates"
+        },
+        "workspaceBinding": {
+          "type": "ref",
+          "ref": "#workspaceBinding"
+        },
+        "idempotencyKey": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "signedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        }
+      },
+      "description": "Active-admin-only channel transition registering or updating (groupDid, channelSpaceUri, channelRkey) on mls-ds for OD-1C delegation-token enforcement. Moderators are rejected. Once set, workspaceBinding.groupDid is immutable forever; channelSpaceUri and channelRkey may move within the same groupDid. mls-ds probes authorizeSpaceSync without a delegationToken and fails closed (PublicReadSpaceForbidden) if the target Space has publicRead: true. next equals prior except stateVersion = prior.stateVersion + 1."
+    },
+    "signedSetWorkspaceBinding": {
+      "type": "object",
+      "required": [
+        "body",
+        "signature"
+      ],
+      "properties": {
+        "body": {
+          "type": "union",
+          "refs": [
+            "#setWorkspaceBindingBody"
+          ],
+          "closed": true
+        },
+        "signature": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "setWorkspaceBindingEntry": {
+      "type": "object",
+      "required": [
+        "entryId",
+        "conversationId",
+        "seq",
+        "signedRequest",
+        "receivedAt"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "conversationId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signedRequest": {
+          "type": "ref",
+          "ref": "#signedSetWorkspaceBinding"
+        },
+        "sequencerReceipt": {
+          "type": "ref",
+          "ref": "#sequencerReceipt"
+        },
+        "receivedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        }
+      }
     }
   }
 }

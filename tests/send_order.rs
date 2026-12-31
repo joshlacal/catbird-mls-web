@@ -251,8 +251,9 @@ export function installDs(receipt, repoOp, didDoc, crossHomeDidDoc) {
         return reply({items: ds.inbox[device] || [], hasMore: false});
       case 'blue.catbird.chat.getConversationState': {
         const cid = url.searchParams.get('conversationId');
-        const state = {conversationId: cid, coordinates: ds.coords[cid]};
-        if (ds.participants[cid]) state.participants = ds.participants[cid];
+        // The lexicon requires `participants`; a conversation with no fixture serves none.
+        const state = {conversationId: cid, coordinates: ds.coords[cid],
+          participants: ds.participants[cid] || []};
         return reply({state,
           pendingLeafRecoveryRequests: ds.recoveries[cid] || []});
       }
@@ -4034,7 +4035,7 @@ async fn remove_group_member_ignores_spoofed_is_admin_and_rejects_non_admin_peer
         .as_string()
         .unwrap_or_default();
     assert!(
-        perm_err.contains("not an active admin"),
+        perm_err.contains("lacks admin/moderator permission"),
         "expected InsufficientPermissions, got: {perm_err}"
     );
     drop(bob_client);

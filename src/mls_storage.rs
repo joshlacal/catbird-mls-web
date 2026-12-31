@@ -5,7 +5,7 @@
 //! SQLCipher over `sqlite-wasm-rs` (`opfs-sahpool` + `sqlite3mc` ChaCha20).
 
 use catbird_mls::storage::openmls_kv::{OpenMlsKvError, OpenMlsKvStorage};
-use catbird_mls::storage::UNIFIED_SCHEMA_DDL;
+use catbird_mls::storage::{KvWriteBatch, KvWriteOverlay, OpenMlsKvProvider, UNIFIED_SCHEMA_DDL};
 use openmls_traits::storage::{traits, StorageProvider, CURRENT_VERSION};
 use std::rc::Rc;
 
@@ -45,6 +45,48 @@ impl WasmSqliteStorage {
     pub fn open(db_name: &str, key: &str) -> Result<Self, WasmSqliteError> {
         let conn = SqliteConn::open(db_name, key)?;
         Ok(Self::new(Rc::new(conn)))
+    }
+
+    /// Create a temporary copy-on-write staging storage backed by [`KvWriteOverlay`] over this
+    /// SQLite handle (`Workstream C C-Q1`, `openmls#2316`).
+    ///
+    /// Dropping the returned storage without calling [`Self::apply_staging_batch`] discards every
+    /// write and delete (including OpenMLS's premature one-time `KeyPackageBundle` consumption in
+    /// `StagedWelcome::new_from_welcome`), keeping the one-time key intact in OPFS SQLite.
+    pub fn staging_overlay(&self) -> OpenMlsKvStorage<KvWriteOverlay<Rc<SqliteConn>>> {
+        self.inner.staging_overlay()
+    }
+
+    /// Atomically apply a verified staging [`KvWriteBatch`] to the underlying OPFS SQLite database.
+    pub fn apply_staging_batch(&self, batch: &KvWriteBatch) -> Result<(), WasmSqliteError> {
+        self.conn.transaction(|| {
+            batch
+                .apply(&self.conn)
+                .map_err(|e| WasmSqliteError::Sqlite {
+                    code: 1,
+                    message: format!("apply staging kv batch: {e}"),
+                })
+        })
+    }
+
+    /// Stage an OpenMLS Welcome processing closure strictly against a copy-on-write
+    /// [`KvWriteOverlay`] (`Workstream C C-Q1`, `openmls#2316`), applying the resulting
+    /// [`KvWriteBatch`] atomically ONLY if `f` succeeds.
+    ///
+    /// If `f` returns `Err`, the overlay is dropped and zero deletes/writes touch SQLite.
+    pub fn process_welcome_staged<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&OpenMlsKvProvider<&KvWriteOverlay<Rc<SqliteConn>>>) -> Result<T, E>,
+        E: From<catbird_mls::MLSError>,
+    {
+        let overlay = KvWriteOverlay::new(Rc::clone(&self.conn));
+        let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+        let output = f(&provider)?;
+        drop(provider);
+        let batch = overlay.into_batch();
+        self.apply_staging_batch(&batch)
+            .map_err(|e| catbird_mls::MLSError::Internal(format!("commit staged welcome: {e}")))?;
+        Ok(output)
     }
 }
 

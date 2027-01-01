@@ -788,44 +788,54 @@ impl WasmMlsClient {
         let dr_rcpt_json = receipts.dr_rcpt_json;
         let welcome_input = receipts.welcome_input;
         db.write_tx(|tx| {
-            let provider = OpenMlsKvProvider::new(catbird_mls::storage::OpenMlsKvStorage::new(tx))?;
-            let mls_welcome = MlsMessageIn::tls_deserialize_exact(&pub_data.bootstrap.welcome)
-                .map_err(|e| MLSError::Cryptography(format!("deserialize C33 Welcome: {e:?}")))?;
-            let MlsMessageBodyIn::Welcome(welcome) = mls_welcome.extract() else {
-                return Err(MLSError::Cryptography(
-                    "C33 opaqueWelcome is not an MLS Welcome".into(),
-                ));
-            };
-            let staged = catbird_mls::sim_hooks::build_staged_welcome_at(
-                &provider,
-                &build_join_config(),
-                welcome,
-                None,
-                ts.max(0) as u64 / 1000,
-            )
-            .map_err(|e| MLSError::Cryptography(format!("stage C33 Welcome: {e:?}")))?;
-            let sender_member = staged
-                .welcome_sender()
-                .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
-            chat_wire::verify_leaf_pds_map_i4(
-                sender_member.credential().serialized_content(),
-                sender_member.signature_key().as_slice(),
-                &pub_data.peer_map,
-            )?;
-            let mut group = staged
-                .into_group(&provider)
-                .map_err(|e| MLSError::Cryptography(format!("into_group C33: {e:?}")))?;
-            for m in group.members() {
+            // Workstream C `C-Q1` (`openmls#2316`): stage Welcome strictly in a copy-on-write
+            // `KvWriteOverlay` so a damaged or unauthorized Welcome NEVER deletes a one-time
+            // `KeyPackageBundle` from OPFS SQLite; apply the batch only after full verification.
+            let overlay = KvWriteOverlay::new(tx);
+            let (group_id, epoch, intro_json, opening, expected_member_dids) = {
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+                let mls_welcome = MlsMessageIn::tls_deserialize_exact(&pub_data.bootstrap.welcome)
+                    .map_err(|e| {
+                        MLSError::Cryptography(format!("deserialize C33 Welcome: {e:?}"))
+                    })?;
+                let MlsMessageBodyIn::Welcome(welcome) = mls_welcome.extract() else {
+                    return Err(MLSError::Cryptography(
+                        "C33 opaqueWelcome is not an MLS Welcome".into(),
+                    ));
+                };
+                let staged = catbird_mls::sim_hooks::build_staged_welcome_at(
+                    &provider,
+                    &build_join_config(),
+                    welcome,
+                    None,
+                    ts.max(0) as u64 / 1000,
+                )
+                .map_err(|e| MLSError::Cryptography(format!("stage C33 Welcome: {e:?}")))?;
+                let sender_member = staged
+                    .welcome_sender()
+                    .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
                 chat_wire::verify_leaf_pds_map_i4(
-                    m.credential.serialized_content(),
-                    m.signature_key.as_slice(),
+                    sender_member.credential().serialized_content(),
+                    sender_member.signature_key().as_slice(),
                     &pub_data.peer_map,
                 )?;
-            }
-            let group_id = group.group_id().as_slice().to_vec();
-            let epoch = group.epoch().as_u64() as i64;
-            let (intro_json, opening) =
-                match decrypt_introduction_with_provider(&provider, &mut group, &welcome_input)? {
+                let mut group = staged
+                    .into_group(&provider)
+                    .map_err(|e| MLSError::Cryptography(format!("into_group C33: {e:?}")))?;
+                for m in group.members() {
+                    chat_wire::verify_leaf_pds_map_i4(
+                        m.credential.serialized_content(),
+                        m.signature_key.as_slice(),
+                        &pub_data.peer_map,
+                    )?;
+                }
+                let group_id = group.group_id().as_slice().to_vec();
+                let epoch = group.epoch().as_u64() as i64;
+                let (intro_json, opening) = match decrypt_introduction_with_provider(
+                    &provider,
+                    &mut group,
+                    &welcome_input,
+                )? {
                     DirectRequestIntroductionResult::Ready { plaintext, opening } => {
                         let intro_val =
                             dr_transcript::decode_direct_request_introduction(&plaintext)
@@ -838,6 +848,10 @@ impl WasmMlsClient {
                         None,
                     ),
                 };
+                let expected_member_dids = crate::wasm_client_mutations::member_root_dids(&group)?;
+                (group_id, epoch, intro_json, opening, expected_member_dids)
+            };
+            overlay.into_batch().apply(tx)?;
             let space_uri = Some(crate::wasm_client::conversation_space_uri(
                 &pub_data.effective_seq_did,
                 cid,
@@ -926,7 +940,7 @@ impl WasmMlsClient {
                     group_id_hex: hex::encode(&group_id),
                     epoch,
                     seq: entry_seq,
-                    expected_member_dids: crate::wasm_client_mutations::member_root_dids(&group)?,
+                    expected_member_dids,
                     sender_did: pub_data.sender_did.clone(),
                     sender_device_id: pub_data.sender_device_id.clone(),
                     sequencer_did: pub_data.effective_seq_did.clone(),

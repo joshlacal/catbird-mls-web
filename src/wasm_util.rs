@@ -123,6 +123,25 @@ pub(crate) fn require_uuid_v4(raw: &str, field: &str) -> Result<uuid::Uuid, MLSE
     uuid_v4(raw).ok_or_else(|| MLSError::invalid_input(format!("{field} must be a UUIDv4")))
 }
 
+/// The DID document's `#atproto` repository signing key in the form repository proofs verify with.
+/// `None` when the point does not convert, which callers treat as a missing key.
+pub(crate) fn repo_signing_key(
+    key: &atproto_spaces::tokens::SpaceVerifyingKey,
+) -> Option<petrel_crypto::PublicKey> {
+    use atproto_spaces::tokens::SpaceVerifyingKey;
+    use petrel_crypto::{ATProtoKeyCurve, PublicKey};
+    match key {
+        SpaceVerifyingKey::P256(vk) => {
+            PublicKey::from_sec1(ATProtoKeyCurve::P256, vk.to_sec1_point(true).as_bytes())
+        }
+        SpaceVerifyingKey::K256(vk) => PublicKey::from_sec1(
+            ATProtoKeyCurve::Secp256k1,
+            vk.to_sec1_point(true).as_bytes(),
+        ),
+    }
+    .ok()
+}
+
 /// Generates a fixed-size cryptographically random byte array via `getrandom`.
 pub(crate) fn random_array<const N: usize>() -> Result<[u8; N], MLSError> {
     let mut out = [0u8; N];

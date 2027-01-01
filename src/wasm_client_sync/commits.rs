@@ -324,7 +324,10 @@ impl WasmMlsClient {
         );
         let mut invitation_seq = None;
         let (body, request_digest) = match kind {
-            K::PolicyTransition | K::MetadataTransition | K::LeaveRequest => {
+            K::PolicyTransition
+            | K::MetadataTransition
+            | K::SetWorkspaceBinding
+            | K::LeaveRequest => {
                 chat_wire::verify_signed_mutation_body_and_digest(signed, kind, &leaf_key?)?
             }
             K::ConversationClose if leaf_key.is_ok() => {
@@ -412,6 +415,7 @@ impl WasmMlsClient {
             )?),
             K::PolicyTransition
             | K::MetadataTransition
+            | K::SetWorkspaceBinding
             | K::ParticipantAcceptance
             | K::ZeroLeafLeave => Some(chat_wire::verify_state_version_step(&body, cid)?),
             _ if binds_only(&body, cid) => None,
@@ -513,6 +517,9 @@ impl WasmMlsClient {
             SignedMutationKind::LeafRecoveryFulfillment => {
                 crate::security_policy::CommitKindPolicy::LeafRecoveryFulfillment
             }
+            SignedMutationKind::BatchMembershipFulfillment => {
+                crate::security_policy::CommitKindPolicy::BatchMembershipFulfillment
+            }
             _ => return Err(refused("unexpected Commit kind")),
         };
         let verified_prior_leave = if !own && kind == SignedMutationKind::LeaveCommitFulfillment {
@@ -531,6 +538,28 @@ impl WasmMlsClient {
         } else {
             None
         };
+        let mut batch_leaves = Vec::new();
+        if !own && kind == SignedMutationKind::BatchMembershipFulfillment {
+            let leave_ids: BTreeSet<&str> = body
+                .pointer("/manifest/leaveRequestIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for leave_id in leave_ids {
+                batch_leaves.extend(
+                    self.resolve_verified_prior_leave_request(
+                        session,
+                        &sequencer_did,
+                        cid,
+                        leave_id,
+                        entry_seq,
+                    )
+                    .await?,
+                );
+            }
+        }
         // Evict cached PDS device keys for Commit actors and affected participants (`acf_314eb14b`).
         {
             let mut cache = self.pds_device_key_cache.borrow_mut();
@@ -568,6 +597,7 @@ impl WasmMlsClient {
             own_leaf: &own_leaf,
             peer_map,
             verified_prior_leave: verified_prior_leave.as_ref(),
+            batch_leaves: &batch_leaves,
             ts,
         };
         let kicked = self.require_db_mls()?.write_tx(|tx| {
@@ -596,7 +626,16 @@ impl WasmMlsClient {
                 )?;
                 (kicked, true)
             };
-            finalize_synced_commit_in_tx(tx, &group, &mut c, &commit_ctx, kicked, merged)?;
+            finalize_synced_commit_in_tx(
+                tx,
+                &provider,
+                &self.account_did,
+                &group,
+                &mut c,
+                &commit_ctx,
+                kicked,
+                merged,
+            )?;
             Ok(kicked)
         })?;
         for event in leaf_events {
@@ -667,6 +706,11 @@ impl WasmMlsClient {
                 stored_roster: roster.as_ref(),
                 verified_prior_leave: ctx.verified_prior_leave,
                 canonical_body_prior: Some(ctx.canonical_prior),
+                batch_leaves: Some(crate::security_policy::BatchLeaveConsents {
+                    records: ctx.batch_leaves,
+                    sequenced_at_ms,
+                    is_channel: is_channel_in_tx(tx, ctx.cid)?,
+                }),
             },
         )
         .map_err(map_commit_auth_err)?;
@@ -678,12 +722,18 @@ impl WasmMlsClient {
                         && member.credential.serialized_content() == ctx.own_leaf
                 })
             });
+        let mut newly_added_d1_leaves: Vec<(String, String, Vec<u8>)> = Vec::new();
         if !kicked {
             for add_prop in staged.add_proposals() {
                 let leaf_node = add_prop.add_proposal().key_package().leaf_node();
                 if let Ok((added_did, added_dev)) = crate::security_policy::split_leaf_credential(
                     leaf_node.credential().serialized_content(),
                 ) {
+                    newly_added_d1_leaves.push((
+                        added_did.clone(),
+                        added_dev.clone(),
+                        leaf_node.signature_key().as_slice().to_vec(),
+                    ));
                     if added_did == self.account_did {
                         if added_dev != ctx.canonical_dev_id {
                             let expected_hex = hex::encode(leaf_node.signature_key().as_slice());
@@ -766,6 +816,9 @@ impl WasmMlsClient {
                 &snapshot.to_string(),
                 ctx.ts,
             )?;
+        }
+        if !kicked && is_channel_in_tx(tx, ctx.cid)? {
+            record_channel_commit_leaves_in_tx(tx, group, ctx, &newly_added_d1_leaves)?;
         }
         Ok(kicked)
     }
@@ -881,6 +934,7 @@ impl WasmMlsClient {
                         prior: canon_prior,
                         seq,
                         cancelled: false,
+                        issued_at_ms: entry["sequencerReceipt"]["issuedAtMs"].as_i64(),
                     });
                 } else if ekind == SignedMutationKind::LeaveCancellation
                     && entry
@@ -1397,6 +1451,7 @@ struct SyncedCommitTxContext<'a> {
     own_leaf: &'a [u8],
     peer_map: &'a BTreeMap<String, Vec<(String, Vec<u8>)>>,
     verified_prior_leave: Option<&'a crate::security_policy::VerifiedLeaveRequestRecord>,
+    batch_leaves: &'a [crate::security_policy::VerifiedLeaveRequestRecord],
     ts: i64,
 }
 
@@ -1477,8 +1532,64 @@ fn apply_own_synced_commit_in_tx(
     Ok(OwnCommitOutcome::Applied { merged })
 }
 
+fn is_channel_in_tx(tx: &SqliteConn, cid: &str) -> Result<bool, MLSError> {
+    Ok(tx
+        .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+        .is_some_and(|kind| kind == "channel"))
+}
+
+/// Track the `D-1` state, leaf count and update-path size of a merged channel Commit.
+fn record_channel_commit_leaves_in_tx(
+    tx: &SqliteConn,
+    group: &MlsGroup,
+    ctx: &SyncedCommitTxContext<'_>,
+    newly_added: &[(String, String, Vec<u8>)],
+) -> Result<(), MLSError> {
+    use catbird_mls::client::channel_scaling;
+    let d1_key = channel_scaling::channel_d1_state_key(ctx.cid);
+    let mut d1_state: channel_scaling::ChannelD1VerificationState = tx
+        .get_account_meta(&d1_key)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for (added_did, added_dev, added_key) in newly_added {
+        d1_state.upsert_leaf(
+            added_did,
+            added_dev,
+            added_key,
+            channel_scaling::ChannelD1LeafStatus::Verified,
+            ctx.ts,
+        );
+    }
+    let live_leaves: Vec<(String, String, Vec<u8>)> = group
+        .members()
+        .filter_map(|m| {
+            chat_wire::parse_scoped_credential_did_device(m.credential.serialized_content())
+                .ok()
+                .map(|(did, device)| (did, device, m.signature_key))
+        })
+        .collect();
+    d1_state.sync_with_live_leaves(&live_leaves, ctx.ts);
+    tx.put_account_meta(&d1_key, &serde_json::to_string(&d1_state)?, ctx.ts)?;
+    tx.put_account_meta(
+        &channel_scaling::channel_leaf_count_key(ctx.cid),
+        &live_leaves.len().to_string(),
+        ctx.ts,
+    )?;
+    if let Ok(ct_count) = channel_scaling::count_commit_update_path_ciphertexts(ctx.commit) {
+        tx.put_account_meta(
+            &channel_scaling::channel_last_commit_ct_key(ctx.cid),
+            &ct_count.to_string(),
+            ctx.ts,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_synced_commit_in_tx(
     tx: &SqliteConn,
+    provider: &OpenMlsKvProvider<impl catbird_mls::storage::KvBackend>,
+    account_did: &str,
     group: &MlsGroup,
     c: &mut ConversationRow,
     ctx: &SyncedCommitTxContext<'_>,
@@ -1487,6 +1598,22 @@ fn finalize_synced_commit_in_tx(
 ) -> Result<(), MLSError> {
     if let Some(prior) = ctx.body["prior"]["epoch"].as_u64() {
         advance_wasm_counter_epoch(tx, ctx.cid, c.generation, prior, group, ctx.ts)?;
+    }
+    // An own Commit that its verified answer already applied moved the era then.
+    if merged && !kicked && is_channel_in_tx(tx, ctx.cid)? {
+        let factors = catbird_mls::client::channel_archive::extract_commit_era_factors(
+            ctx.kind, ctx.body, false,
+        );
+        crate::wasm_channel_archive::apply_channel_commit_era_tx(
+            tx,
+            group,
+            provider,
+            ctx.cid,
+            c.generation.max(0) as u64,
+            &factors,
+            account_did,
+            ctx.ts,
+        )?;
     }
     c.epoch = group.epoch().as_u64() as i64;
     tx.put_account_meta(
@@ -1507,15 +1634,64 @@ fn finalize_synced_commit_in_tx(
     }
     if ctx.kind == SignedMutationKind::CommitTransition {
         record_invite_link_removals(tx, ctx.cid, &removed_dids, ctx.entry_seq, ctx.ts)?;
+        record_removed_dids_in_timeline(tx, ctx.cid, ctx.entry_seq, &removed_dids, ctx.ts)?;
     } else if ctx.kind == SignedMutationKind::LeaveCommitFulfillment {
         purge_pending_join_adds_for_dids(tx, ctx.cid, &removed_dids, ctx.ts)?;
+        record_removed_dids_in_timeline(tx, ctx.cid, ctx.entry_seq, &removed_dids, ctx.ts)?;
     } else if ctx.kind == SignedMutationKind::LeafRecoveryFulfillment {
         if let Some(rec_id) = ctx.body["recoveryRequestId"].as_str() {
             consume_verified_join_add(tx, ctx.cid, rec_id, ctx.ts)?;
         }
+    } else if ctx.kind == SignedMutationKind::BatchMembershipFulfillment {
+        for rec_id in ctx
+            .body
+            .pointer("/manifest/recoveryRequestIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            consume_verified_join_add(tx, ctx.cid, rec_id, ctx.ts)?;
+        }
+        let batch_leave_ids: BTreeSet<&str> = ctx
+            .body
+            .pointer("/manifest/leaveRequestIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !removed_dids.is_empty() {
+            if batch_leave_ids.is_empty() {
+                record_invite_link_removals(tx, ctx.cid, &removed_dids, ctx.entry_seq, ctx.ts)?;
+            } else {
+                purge_pending_join_adds_for_dids(tx, ctx.cid, &removed_dids, ctx.ts)?;
+                for leave_id in &batch_leave_ids {
+                    tx.delete_account_meta(&crate::security_policy::verified_leave_request_key(
+                        ctx.cid, leave_id,
+                    ))?;
+                }
+            }
+            record_removed_dids_in_timeline(tx, ctx.cid, ctx.entry_seq, &removed_dids, ctx.ts)?;
+        }
     }
     if merged {
         apply_verified_roster_effects(tx, ctx.cid, ctx.kind, ctx.body, ctx.ts)?;
+        if let Some(updated_roster) = stored_roster(tx, ctx.cid)? {
+            if is_channel_in_tx(tx, ctx.cid)?
+                || tx
+                    .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(ctx.cid))?
+                    .is_some()
+            {
+                record_roster_roles_in_timeline(
+                    tx,
+                    ctx.cid,
+                    ctx.entry_seq,
+                    &updated_roster,
+                    ctx.ts,
+                )?;
+            }
+        }
     }
     if ctx.kind == SignedMutationKind::LeaveCommitFulfillment {
         if let Some(leave_req_id) = ctx.body["leaveRequestId"].as_str() {

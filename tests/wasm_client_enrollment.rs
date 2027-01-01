@@ -19,7 +19,7 @@ let ds;
 export function installDs() {
   originalFetch = globalThis.fetch;
   ds = {keys: {}, revisions: {}, calls: {}, loseEnroll: false, loseKeys: false, answerKey: null,
-    pdsDevices: {}, failDeviceWrites: 0, loseDeviceWrite: false};
+    pdsDevices: {}, failDeviceWrites: 0, loseDeviceWrite: false, failDeclaration: false};
   globalThis.fetch = async (request) => {
     const reply = (body, status = 200) => {
       const r = new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}});
@@ -41,6 +41,8 @@ export function installDs() {
       return reply({uri: 'at://fixture', cid: 'bafyfixture'});
     }
     if (nsid === 'com.atproto.repo.getRecord') {
+      if (ds.failDeclaration && new URL(request.url).searchParams.get('collection') === 'org.atgrp.declaration')
+        return fail('UpstreamFailure', 503);
       const value = ds.pdsDevices[new URL(request.url).searchParams.get('rkey')];
       return value ? reply({uri: 'at://fixture', cid: 'bafyfixture', value}) : fail('RecordNotFound');
     }
@@ -88,6 +90,7 @@ export function loseNextEnrollResponse() { ds.loseEnroll = true; }
 export function loseNextRequestKeysResponse() { ds.loseKeys = true; }
 export function holdDeviceKey(deviceId, key) { ds.keys[deviceId] = key; }
 export function answerEnrollWithKey(key) { ds.answerKey = key; }
+export function failDeclarationReads(fail) { ds.failDeclaration = fail; }
 export function failDeviceRecordWrites(count) { ds.failDeviceWrites = count; }
 export function loseNextDeviceRecordResponse() { ds.loseDeviceWrite = true; }
 export function holdPdsDeviceKey(deviceId, key) {
@@ -105,6 +108,7 @@ extern "C" {
     fn loseNextRequestKeysResponse();
     fn holdDeviceKey(device_id: &str, key: &str);
     fn answerEnrollWithKey(key: &str);
+    fn failDeclarationReads(fail: bool);
     fn failDeviceRecordWrites(count: u32);
     fn loseNextDeviceRecordResponse();
     fn holdPdsDeviceKey(device_id: &str, key: &str);
@@ -195,6 +199,29 @@ async fn reenrolling_after_reopen_keeps_the_signer_and_skips_the_ds() {
     );
     assert!(error.contains("Enrollment device identity"), "{error}");
     assert_eq!(dsCalls(ENROLL), 1, "identity mismatch is rejected locally");
+}
+
+/// A group account must never enroll, so a new device waits until its PDS answers that it is none.
+/// A device already enrolled starts without that answer.
+#[wasm_bindgen_test]
+async fn a_new_device_enrolls_only_once_the_group_check_is_answered() {
+    installDs();
+    let _restore = RestoreFetch;
+    let (did, device) = (
+        "did:plc:groupcheckaaaaaaaaaaaaaa",
+        "00000000-0000-4000-8000-00000000e0a1",
+    );
+    let client = open(did, device).await;
+    failDeclarationReads(true);
+    enroll(&client)
+        .await
+        .expect_err("an unanswered check refuses a new device");
+    assert_eq!(dsCalls(ENROLL), 0);
+    failDeclarationReads(false);
+    let enrolled = enroll(&client).await.unwrap();
+    failDeclarationReads(true);
+    assert_eq!(enroll(&client).await.unwrap(), enrolled);
+    assert_eq!(dsCalls(ENROLL), 1);
 }
 
 /// `mls-ds` applied `enrollDevice` but its response was lost. The retry reuses the persisted

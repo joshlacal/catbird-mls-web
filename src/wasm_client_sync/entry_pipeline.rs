@@ -425,6 +425,21 @@ pub(super) fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBa
             convo.updated_at_ms = entry.ts;
             return Ok(());
         }
+        // Mandatory §5.4 postPolicy enforcement AFTER MLS decrypt + sendCounter + I13 receipt:
+        // unauthorized messages advance seq & ratchet without wedging sync, are excluded from
+        // `messages` and archive, and are recorded under `channel_post_policy_rejections_key`.
+        if !evaluate_channel_post_policy_in_tx(
+            tx,
+            lookup.cid,
+            &sender_did,
+            entry.entry_seq,
+            entry.msg_id,
+            entry.ts,
+        )? {
+            convo.last_seq = convo.last_seq.max(entry.entry_seq);
+            convo.updated_at_ms = entry.ts;
+            return Ok(());
+        }
         tx.insert_message(&MessageRow {
             message_id: entry.msg_id.to_string(),
             conversation_id: lookup.cid.to_string(),
@@ -443,7 +458,25 @@ pub(super) fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBa
         // Witness copy: pre-removal history must not depend on its sender flushing.
         // An own-account message stays the sending device's archive duty.
         if sender_did != lookup.account_did {
-            wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
+            let is_channel = tx
+                .get_account_meta(&crate::security_policy::conversation_kind_key(lookup.cid))?
+                .is_some_and(|k| k == "channel");
+            let should_witness = if is_channel {
+                crate::wasm_channel_archive::record_channel_witness_observation_and_select_tx(
+                    tx,
+                    lookup.cid,
+                    convo.generation.max(0) as u64,
+                    entry.entry_seq.max(0) as u64,
+                    &sender_did,
+                    lookup.account_did,
+                    entry.ts,
+                )?
+            } else {
+                true
+            };
+            if should_witness {
+                wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
+            }
         } else {
             // A sibling's own message is its sending device's archive duty, but its
             // authenticated policy frame still applies to this device.
@@ -863,7 +896,11 @@ impl WasmMlsClient {
         let _ = self.require_db_mls()?;
 
         // Phase 1: DID pre-warming
-        let (mut peer_map, mut cached_dids) = self
+        let EntryDidPrewarm {
+            mut peer_map,
+            mut cached_dids,
+            channel,
+        } = self
             .prewarm_entry_dids(session_token, convo, &sorted_entries)
             .await?;
 
@@ -886,6 +923,7 @@ impl WasmMlsClient {
             entry_idx: 0,
             expected_next_seq,
             pass,
+            channel,
         };
 
         while state.entry_idx < sorted_entries.len() {
@@ -933,6 +971,7 @@ impl WasmMlsClient {
                     &parsed,
                     &mut peer_map,
                     &mut cached_dids,
+                    &state.channel,
                     state.pass,
                 )
                 .await?;
@@ -966,7 +1005,15 @@ impl WasmMlsClient {
         session_token: &str,
         convo: &ConversationRow,
         sorted_entries: &[Value],
-    ) -> Result<(BTreeMap<String, Vec<(String, Vec<u8>)>>, BTreeSet<String>), MLSError> {
+    ) -> Result<EntryDidPrewarm, MLSError> {
+        let is_channel = self
+            .require_db_mls()?
+            .backend()
+            .get_account_meta(&crate::security_policy::conversation_kind_key(
+                &convo.conversation_id,
+            ))?
+            .as_deref()
+            == Some("channel");
         let mut candidate_dids = BTreeMap::new();
         let mut deleting_dids = BTreeSet::new();
         for entry in sorted_entries {
@@ -994,7 +1041,7 @@ impl WasmMlsClient {
             }
             !is_application_entry(et, bt, bd, entry)
         });
-        if has_non_application {
+        if has_non_application && !is_channel {
             if let Ok(roster) = self.cached_epoch_roster(&convo.group_id, convo.epoch) {
                 for d in roster.member_dids {
                     candidate_dids.insert(d, ());
@@ -1076,20 +1123,39 @@ impl WasmMlsClient {
                     other => other,
                 };
                 match fetched {
-                    Ok(pairs) => Ok((did, pairs)),
+                    Ok(pairs) => Ok((did, pairs, None)),
                     Err(error) if is_deleting => {
                         tracing::warn!(%did, %error, "deleted account PDS keys unavailable; retaining deletion evidence");
-                        Ok((did, Vec::new()))
+                        Ok((did, Vec::new(), None))
                     }
+                    // `O12`: one sender's failed device proof quarantines that sender's channel
+                    // messages; it never stops the channel for everyone else.
+                    Err(
+                        MLSError::InsufficientPermissions { operation: reason }
+                        | MLSError::Cryptography(reason),
+                    ) if is_channel => Ok((did, Vec::new(), Some(reason))),
                     Err(error) => Err(error),
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_PEER_VERIFICATIONS);
+        let mut pds_failures = BTreeMap::new();
         while let Some(res) = fetch_stream.next().await {
-            let (did, pairs) = res?;
+            let (did, pairs, failure) = res?;
+            if let Some(reason) = failure {
+                pds_failures.insert(did.clone(), reason);
+            }
             peer_map.insert(did, pairs);
         }
-        Ok((peer_map, cached_dids))
+        drop(fetch_stream);
+        Ok(EntryDidPrewarm {
+            peer_map,
+            cached_dids,
+            channel: ChannelEntryPass {
+                is_channel,
+                pds_failures,
+                deleting_dids,
+            },
+        })
     }
 
     /// Collect up to 64 contiguous normal unpruned `applicationEntry` items for the batch fast-path.
@@ -1162,6 +1228,20 @@ impl WasmMlsClient {
                 .unwrap_or("");
             if cand_msg_id.is_empty() {
                 break;
+            }
+            if state.channel.is_channel {
+                if let (Some(actor_did), Some(actor_dev)) = (
+                    cand_raw_body.get("actorDid").and_then(Value::as_str),
+                    cand_raw_body.get("actorDeviceId").and_then(Value::as_str),
+                ) {
+                    if state.channel.pds_failures.contains_key(actor_did)
+                        || channel_d1_state(db.backend(), cid)?
+                            .is_leaf_failed(actor_did, actor_dev)
+                            .is_some()
+                    {
+                        break;
+                    }
+                }
             }
             let Ok(verified_body) =
                 verify_application_body(cand_signed, cand, peer_map, cid, cand_msg_id)
@@ -1637,6 +1717,7 @@ impl WasmMlsClient {
 
     /// Phase 5: sequential application entry decryption (pruned receipts, send journal recovery,
     /// archive evidence finalization, and single-entry decrypt/undecryptable gap handling).
+    #[allow(clippy::too_many_arguments)]
     async fn decrypt_application_entry_sequential(
         &self,
         session: &SyncSessionContext<'_>,
@@ -1644,6 +1725,7 @@ impl WasmMlsClient {
         parsed: &ParsedPipelineEntry<'_>,
         peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
         cached_dids: &mut BTreeSet<String>,
+        channel: &ChannelEntryPass,
         pass: &mut EntryPass,
     ) -> Result<(), MLSError> {
         let cid = convo.conversation_id.as_str();
@@ -1661,6 +1743,23 @@ impl WasmMlsClient {
                 "application entry at seq {} has no message id",
                 parsed.entry_seq
             )));
+        }
+        if channel.is_channel
+            && !is_pruned
+            && self
+                .quarantine_channel_entry_if_unproved(
+                    session,
+                    convo,
+                    parsed,
+                    msg_id,
+                    peer_map,
+                    cached_dids,
+                    channel,
+                )
+                .await?
+        {
+            pass.max_seq = pass.max_seq.max(parsed.entry_seq);
+            return Ok(());
         }
         let verified_body = if is_pruned {
             None
@@ -1861,6 +1960,181 @@ impl WasmMlsClient {
         Ok(())
     }
 
+    /// Scheduled `D-1` JIT receive check (`Spec §6.4 #4`, `O12`): on `channel`, quarantine an
+    /// unpruned inbound application message whose sender failed PDS proof authoritatively, is
+    /// absent from its proved PDS device directory, or conflicts with its MLS leaf signature key.
+    /// Its `I13` receipt verifies and the cursor advances, but nothing is attributed or inserted
+    /// into `messages`. Keys served from the cache are read again before they can quarantine
+    /// anything, and a leaf that failed `D-1` before is cleared once its key proves. Returns
+    /// whether the entry was quarantined.
+    #[allow(clippy::too_many_arguments)]
+    async fn quarantine_channel_entry_if_unproved(
+        &self,
+        session: &SyncSessionContext<'_>,
+        convo: &ConversationRow,
+        parsed: &ParsedPipelineEntry<'_>,
+        msg_id: &str,
+        peer_map: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        cached_dids: &mut BTreeSet<String>,
+        channel: &ChannelEntryPass,
+    ) -> Result<bool, MLSError> {
+        use catbird_mls::client::channel_scaling;
+        let cid = convo.conversation_id.as_str();
+        let db = self.require_db_mls()?;
+        let claimed_did = parsed.body["actorDid"].as_str().unwrap_or_default();
+        let claimed_dev = parsed.body["actorDeviceId"].as_str().unwrap_or_default();
+        if claimed_did.is_empty()
+            || claimed_dev.is_empty()
+            || channel.deleting_dids.contains(claimed_did)
+        {
+            return Ok(false);
+        }
+        let leaf_key: Option<Vec<u8>> = self
+            .cached_epoch_roster(&convo.group_id, convo.epoch)
+            .ok()
+            .and_then(|roster| {
+                roster
+                    .leaves_with_keys
+                    .into_iter()
+                    .find_map(|(did, dev, sig)| {
+                        (did == claimed_did && dev == claimed_dev).then(|| sig.to_vec())
+                    })
+            });
+        let directory_failure = |peer_map: &BTreeMap<String, Vec<(String, Vec<u8>)>>| {
+            match peer_map
+                .get(claimed_did)
+                .and_then(|devs| devs.iter().find(|(dev, _)| dev == claimed_dev))
+            {
+                None => Some(format!(
+                    "O12: sender {claimed_did}#{claimed_dev} absent from proved PDS device directory"
+                )),
+                Some((_, pds_key)) => leaf_key.as_ref().filter(|leaf| *leaf != pds_key).map(|_| {
+                    format!(
+                        "O12: sender {claimed_did}#{claimed_dev} MLS leaf key conflicts with PDS device key"
+                    )
+                }),
+            }
+        };
+        let failure = match channel.pds_failures.get(claimed_did) {
+            Some(reason) => Some(format!(
+                "O12: sender {claimed_did}#{claimed_dev} PDS device proof failed: {reason}"
+            )),
+            None => {
+                let mut failure = directory_failure(peer_map);
+                if failure.is_some() && cached_dids.remove(claimed_did) {
+                    let fresh = self
+                        .fetch_peer_device_keys_via_pds_fresh(
+                            session.session_token,
+                            claimed_did,
+                            false,
+                        )
+                        .await?;
+                    peer_map.insert(claimed_did.to_owned(), fresh);
+                    failure = directory_failure(peer_map);
+                }
+                failure
+            }
+        };
+        let Some(reason) = failure else {
+            // The directory now proves the key, so an earlier failed proof no longer holds.
+            let mut d1_state = channel_d1_state(db.backend(), cid)?;
+            if d1_state.is_leaf_failed(claimed_did, claimed_dev).is_some() {
+                let pds_key = peer_map
+                    .get(claimed_did)
+                    .and_then(|devs| devs.iter().find(|(dev, _)| dev == claimed_dev))
+                    .map(|(_, key)| key.as_slice())
+                    .unwrap_or_default();
+                d1_state.upsert_leaf(
+                    claimed_did,
+                    claimed_dev,
+                    pds_key,
+                    channel_scaling::ChannelD1LeafStatus::Verified,
+                    parsed.ts,
+                );
+                let encoded = serde_json::to_string(&d1_state)?;
+                db.write_tx(|tx| {
+                    tx.put_account_meta(
+                        &channel_scaling::channel_d1_state_key(cid),
+                        &encoded,
+                        parsed.ts,
+                    )
+                })?;
+            }
+            return Ok(false);
+        };
+        let receipt = parsed
+            .entry
+            .get("sequencerReceipt")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!(
+                    "I13: quarantined channel applicationEntry {msg_id} missing sequencerReceipt"
+                ))
+            })?;
+        let entry_id = parsed
+            .entry
+            .get("entryId")
+            .and_then(Value::as_str)
+            .unwrap_or(msg_id);
+        let receipt_key = self
+            .receipt_key_for(session.session_token, &convo.sequencer_did, receipt)
+            .await?;
+        let entry_seq = parsed.entry_seq;
+        let ts = parsed.ts;
+        db.write_tx(|tx| {
+            let mut c = tx
+                .get_conversation(cid)?
+                .ok_or_else(|| MLSError::group_not_found(cid))?;
+            let verified = chat_wire::verify_pruned_application_receipt(
+                receipt,
+                receipt_key.as_slice(),
+                &c.sequencer_did,
+                cid,
+                &c.group_id,
+                entry_id,
+                entry_seq,
+            )?;
+            if verified.generation != c.generation {
+                return Err(MLSError::Cryptography(
+                    "I13: quarantined channel entry receipt generation mismatch".into(),
+                ));
+            }
+            let record = channel_scaling::ChannelD1QuarantineRecord {
+                conversation_id: cid.to_owned(),
+                seq: entry_seq,
+                entry_id: entry_id.to_owned(),
+                claimed_sender_did: claimed_did.to_owned(),
+                claimed_device_id: claimed_dev.to_owned(),
+                reason: reason.clone(),
+                recorded_at_ms: ts,
+            };
+            tx.put_account_meta(
+                &channel_scaling::channel_d1_quarantine_key(cid, entry_seq),
+                &serde_json::to_string(&record)?,
+                ts,
+            )?;
+            let mut d1_state = channel_d1_state(tx, cid)?;
+            d1_state.upsert_leaf(
+                claimed_did,
+                claimed_dev,
+                leaf_key.as_deref().unwrap_or_default(),
+                channel_scaling::ChannelD1LeafStatus::Failed {
+                    reason: reason.clone(),
+                },
+                ts,
+            );
+            tx.put_account_meta(
+                &channel_scaling::channel_d1_state_key(cid),
+                &serde_json::to_string(&d1_state)?,
+                ts,
+            )?;
+            c.last_seq = c.last_seq.max(entry_seq);
+            c.updated_at_ms = ts;
+            tx.upsert_conversation(&c)
+        })?;
+        Ok(true)
+    }
+
     fn apply_pruned_application_entry(
         &self,
         cid: &str,
@@ -1964,6 +2238,33 @@ struct EntryLoopState<'a> {
     entry_idx: usize,
     expected_next_seq: i64,
     pass: &'a mut EntryPass,
+    channel: ChannelEntryPass,
+}
+
+/// What one entry pass knows about a channel's senders before it applies anything.
+struct ChannelEntryPass {
+    is_channel: bool,
+    /// Senders whose PDS device proof failed authoritatively, with the reason.
+    pds_failures: BTreeMap<String, String>,
+    deleting_dids: BTreeSet<String>,
+}
+
+struct EntryDidPrewarm {
+    peer_map: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+    cached_dids: BTreeSet<String>,
+    channel: ChannelEntryPass,
+}
+
+fn channel_d1_state(
+    backend: &impl WasmSqlBackend,
+    cid: &str,
+) -> Result<catbird_mls::client::channel_scaling::ChannelD1VerificationState, MLSError> {
+    Ok(backend
+        .get_account_meta(&catbird_mls::client::channel_scaling::channel_d1_state_key(
+            cid,
+        ))?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
 }
 
 struct ParsedPipelineEntry<'a> {

@@ -31,24 +31,10 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-const VENDORED_ARTIFACTS: &[(&str, &str)] = &[
-    (
-        "src/generated/blue.catbird.chat.defs.json",
-        "src/orchestrator/generated/blue.catbird.chat.defs.json",
-    ),
-    (
-        "tests/fixtures/mls_chat_signing_domain_vectors.json",
-        "src/orchestrator/generated/mls_chat_signing_domain_vectors.json",
-    ),
-    (
-        "tests/fixtures/mls_chat_contract_vectors.json",
-        "src/orchestrator/generated/mls_chat_contract_vectors.json",
-    ),
-    (
-        "tests/fixtures/mls_chat_control_fingerprint_source.json",
-        "src/orchestrator/generated/mls_chat_control_fingerprint_source.json",
-    ),
-];
+const VENDORED_ARTIFACTS: &[(&str, &str)] = &[(
+    "src/generated/blue.catbird.chat.defs.json",
+    "src/chat_v2/transcript/vectors/blue.catbird.chat.defs.json",
+)];
 
 #[test]
 fn vendored_artifacts_match_pinned_sibling_byte_for_byte() {
@@ -105,8 +91,18 @@ fn vendored_artifacts_match_sealed_input_manifest() {
     for entry in manifest["artifacts"].as_array().unwrap() {
         let output = read_bytes(&vendored(entry["target"].as_str().unwrap()));
         assert_eq!(sha256(&output), entry["sha256"].as_str().unwrap());
-        let pinned = pinned_sibling_file(revision, entry["source"].as_str().unwrap());
-        assert_eq!(pinned, output);
+        let entry_rev = entry
+            .get("sourceRevision")
+            .and_then(|v| v.as_str())
+            .unwrap_or(revision);
+        // Live artifacts pinned to `coreRevision` are always verified against the checked-out
+        // sibling; historical pre-deletion corpus fixtures verify against sibling history whenever
+        // full history is present (e.g. local jj/git checkouts), while shallow CI checkouts still
+        // enforce exact SHA-256 and corpus counts above.
+        if entry_rev == revision || crate_root().join("../catbird-mls/.jj").exists() {
+            let pinned = pinned_sibling_file(entry_rev, entry["source"].as_str().unwrap());
+            assert_eq!(pinned, output);
+        }
     }
     let schema: serde_json::Value = serde_json::from_slice(&read_bytes(&vendored(
         "src/generated/blue.catbird.chat.defs.json",
@@ -153,8 +149,8 @@ fn service_auth_audience_and_inventory_schema_match_partridge_contract() {
     let schema_bytes = read_bytes(&vendored("src/generated/blue.catbird.chat.defs.json"));
     assert_eq!(
         sha256(&schema_bytes),
-        "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b",
-        "vendored blue.catbird.chat.defs.json must match the sealed Partridge PetrelCatbird schema"
+        "9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4",
+        "vendored blue.catbird.chat.defs.json must match the sealed Wave 0 Atmosphere Groups PetrelCatbird schema"
     );
     let schema: serde_json::Value = serde_json::from_slice(&schema_bytes).unwrap();
     assert_eq!(schema["lexicon"].as_u64(), Some(1));
@@ -162,6 +158,10 @@ fn service_auth_audience_and_inventory_schema_match_partridge_contract() {
     assert!(
         schema["defs"].get("recoveryChainProof").is_some(),
         "Partridge blue.catbird.chat.defs.json must include recoveryChainProof"
+    );
+    assert!(
+        schema["defs"].get("workspaceBinding").is_some(),
+        "Wave 0 Atmosphere Groups blue.catbird.chat.defs.json must include workspaceBinding"
     );
     let inv_props = &schema["defs"]["conversationInventoryState"]["properties"];
     assert_eq!(inv_props["lastSeq"]["type"].as_str(), Some("integer"));

@@ -67,10 +67,11 @@ pub(crate) struct BoundedHttpOutput {
     pub(crate) body: Vec<u8>,
 }
 
-/// A `mls-ds` answer of any status, for `c33_refused` and `ds_post_json` to inspect.
+/// A `mls-ds` answer of any status, for `c33_refused`, `ds_post_json`, and OD-1C to inspect.
 pub(crate) struct DsResponse {
     pub(crate) status: u16,
     pub(crate) retry_after: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -506,6 +507,7 @@ impl WasmMlsClient {
         Ok(DsResponse {
             status: out.status,
             retry_after,
+            headers: out.headers,
             body: out.body,
         })
     }
@@ -604,7 +606,42 @@ impl WasmMlsClient {
         )
         .then(|| serde_json::from_slice::<Value>(&request))
         .transpose()?;
-        let bytes = self.ds_post_json(session_token, nsid, request).await?;
+        let od1c_ctx = if matches!(
+            operation,
+            CanonicalOperation::SendMessage
+                | CanonicalOperation::SubmitTransition
+                | CanonicalOperation::RequestLeafRecovery
+                | CanonicalOperation::PublishTyping
+        ) {
+            let cid_opt = serde_json::from_slice::<Value>(&request)
+                .ok()
+                .and_then(|v| {
+                    let body = v.pointer("/signedRequest/body").unwrap_or(&v);
+                    body.get("prior")
+                        .or_else(|| body.get("boundCoordinate"))
+                        .or_else(|| body.get("next"))
+                        .and_then(|c| c.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .or_else(|| body.get("conversationId").and_then(Value::as_str))
+                        .map(str::to_owned)
+                });
+            match cid_opt {
+                Some(cid) => self.load_channel_od1c_binding_context(&cid)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let force_mint_when_enabled = matches!(operation, CanonicalOperation::RequestLeafRecovery);
+        let bytes = self
+            .ds_post_json_with_od1c(
+                session_token,
+                nsid,
+                request,
+                od1c_ctx.as_ref().map(|(b, e)| (b, *e)),
+                force_mint_when_enabled,
+            )
+            .await?;
         if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
                 "POST {nsid} returned empty response body"
@@ -845,6 +882,64 @@ impl WasmMlsClient {
     ) -> Result<(u16, Option<String>, Vec<u8>), MLSError> {
         self.pds_request(session_token, http::Method::GET, path, None)
             .await
+    }
+
+    pub(crate) async fn pds_get_with_headers(
+        &self,
+        session_token: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), MLSError> {
+        let petrel_auth = self.petrel_auth.borrow().clone();
+        if let Some(auth) = petrel_auth {
+            let (nsid, params) =
+                crate::wasm_auth::split_xrpc_path(path).map_err(MLSError::Internal)?;
+            let mut hmap = http::HeaderMap::new();
+            for (k, v) in extra_headers {
+                if let (Ok(name), Ok(val)) = (
+                    http::header::HeaderName::from_bytes(k.as_bytes()),
+                    http::header::HeaderValue::from_str(v),
+                ) {
+                    hmap.insert(name, val);
+                }
+            }
+            let resp = auth
+                .pds_exchange(
+                    &self.account_did,
+                    http::Method::GET,
+                    &nsid,
+                    params,
+                    hmap,
+                    None,
+                )
+                .await
+                .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                })
+                .collect();
+            return Ok((status, headers, resp.into_body().to_vec()));
+        }
+        let url = format!("{}{path}", self.pds_base());
+        let mut req = self.http.get(&url).bearer_auth(session_token);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        let out = send_bounded_http(
+            req,
+            catbird_mls::labyrinth::transport::MAX_LABYRINTH_XRPC_RESPONSE_BYTES,
+            crate::security_policy::MAX_HTTP_ERROR_EXCERPT_BYTES,
+            crate::security_policy::DEFAULT_HTTP_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| MLSError::Internal(format!("GET {path} failed: {e}")))?;
+        Ok((out.status, out.headers, out.body))
     }
 
     /// Mint a `blue.catbird.chat.getSubscriptionTicket` ticket bound to the current account/device.

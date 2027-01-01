@@ -3020,6 +3020,9 @@ impl WasmMlsClient {
                 &mls_roster,
             )
             .map_err(mls_to_js_err)?;
+        report.invite_link_rotation_needed |= self
+            .channel_publication_needs_repair(&report, &snapshot, &mls_roster)
+            .map_err(mls_to_js_err)?;
         if !report.members_to_remove.is_empty() {
             let mut joined_rosters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for sp in &snapshot.channel_spaces {
@@ -3183,6 +3186,14 @@ impl WasmMlsClient {
                 .map_err(mls_to_js_err)?;
             rotated_invite_link_id = Some(new_id);
             updated_space_record = updated;
+        } else if self
+            .channel_publication_needs_repair(&drift, &snapshot, &mls_roster)
+            .map_err(mls_to_js_err)?
+        {
+            (rotated_invite_link_id, updated_space_record) = self
+                .resume_channel_publication(&conversation_id)
+                .await
+                .map_err(mls_to_js_err)?;
         }
         if let Some(err) = first_error {
             return Err(mls_to_js_err(err));

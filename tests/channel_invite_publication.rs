@@ -34,7 +34,7 @@ const DS: &str = "did:web:chat.example.com";
 
 #[wasm_bindgen(inline_js = r#"
 let publication;
-export function installPublicationFixture(group, space, rkey, record) {
+export function installPublicationFixture(group, space, rkey, record, owner) {
     const collection = "blue.catbird.chat.channel";
     const cid = "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
     const state = publication = {reads: 0, grants: 0, attempts: [], value: JSON.parse(record)};
@@ -46,11 +46,21 @@ export function installPublicationFixture(group, space, rkey, record) {
         const invalid = () => reply({error: "InvalidFixtureRequest", message: name}, 400);
         if (name === "com.atproto.server.getServiceAuth") {
             const lxm = url.searchParams.get("lxm");
-            if (!["org.atgrp.internal.listSpaceRecords", "org.atgrp.internal.getGroupAuth"].includes(lxm)) return invalid();
+            if (!["org.atgrp.internal.listSpaceRecords", "org.atgrp.internal.getGroupAuth", "org.atgrp.internal.getGroup", "org.atgrp.internal.listMembers"].includes(lxm)) return invalid();
             return reply({token: "fixture.workspace.service"});
+        }
+        if (name === "org.atgrp.internal.listMembers") {
+            if (url.searchParams.get("group") !== group) return invalid();
+            return reply({members: [{actor: {did: owner}, roles: [{role: state.role || "admin"}]}]});
+        }
+        if (name === "org.atgrp.internal.getGroup") {
+            return reply({group: {did: group, handle: "group.example.com"},
+                spaces: [{uri: space, spaceType: "blue.catbird.chat.channels",
+                    policy: {$type: "org.atgrp.policy", grants: [{role:"admin", read:true}, {role:"member",read:true}]}}]});
         }
         if (name === "org.atgrp.internal.listSpaceRecords") {
             const q = url.searchParams;
+            if (q.get("group") === group && q.get("collection") === "org.atgrp.role") return reply({records: []});
             if (q.get("group") !== group || q.get("space") !== space || q.get("collection") !== collection) return invalid();
             state.reads++;
             return reply({records: [{
@@ -80,12 +90,14 @@ export function installPublicationFixture(group, space, rkey, record) {
         return invalid();
     };
 }
+export function publicationRole(role) { publication.role = role; }
 export function publicationFixtureState() {
     return JSON.stringify(publication);
 }
 "#)]
 extern "C" {
-    fn installPublicationFixture(group: &str, space: &str, rkey: &str, record: &str);
+    fn installPublicationFixture(group: &str, space: &str, rkey: &str, record: &str, owner: &str);
+    fn publicationRole(role: &str);
     fn publicationFixtureState() -> String;
 }
 
@@ -146,6 +158,11 @@ fn seed_verified_replacement(space: &str) {
             })?;
             tx.put_account_meta(&conversation_kind_key(CID), "channel", 0)?;
             tx.put_account_meta(
+                &catbird_mls::client::chat_wire::conversation_roster_key(CID),
+                &json!({(OWNER):{"role":"admin","status":"active"}}).to_string(),
+                0,
+            )?;
+            tx.put_account_meta(
                 &channel_workspace_binding_meta_key(CID),
                 &serde_json::to_string(&binding)?,
                 0,
@@ -182,7 +199,7 @@ async fn retry_channel_publication_after_reopen_without_another_rotation() {
             "inviteLinkId": OLD, "inviteSecret": "old", "mode": "approvalRequired"},
         "createdAt": "2026-12-31T00:00:00.000Z"
     });
-    installPublicationFixture(GROUP, &space, RKEY, &record.to_string());
+    installPublicationFixture(GROUP, &space, RKEY, &record.to_string(), OWNER);
     let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
     SqliteConn::initialize_opfs().await.unwrap();
     seed_verified_replacement(&space);
@@ -226,4 +243,92 @@ async fn retry_channel_publication_after_reopen_without_another_rotation() {
     assert_eq!(result["value"]["joinAccess"]["inviteLinkId"], NEW);
     assert_eq!(result["value"]["joinAccess"]["mode"], "approvalRequired");
     assert!(result["value"]["joinAccess"]["inviteSecret"] == URL_SAFE_NO_PAD.encode([7; 32]));
+}
+
+#[wasm_bindgen_test]
+async fn workspace_reconcile_retries_only_the_pending_publication_for_a_current_admin() {
+    let _guard = RestoreFetch::capture();
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    let record = json!({
+        "$type": "blue.catbird.chat.channel", "channelMode": "mls", "conversationId": CID,
+        "sequencerDid": DS, "name": "General", "order": 12, "postPolicy": "allMembers",
+        "historyVisibility": {"$type": "blue.catbird.chat.channel#historyFromJoin"},
+        "joinAccess": {"$type": "blue.catbird.chat.channel#inviteLinkAccess",
+            "inviteLinkId": OLD, "inviteSecret": "old", "mode": "approvalRequired"},
+        "createdAt": "2026-12-31T00:00:00.000Z"
+    });
+    installPublicationFixture(GROUP, &space, RKEY, &record.to_string(), OWNER);
+    let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
+    SqliteConn::initialize_opfs().await.unwrap();
+    seed_verified_replacement(&space);
+    let origin = "https://groups.example.com";
+    let host = "did:web:groups.example.com";
+    {
+        let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+        client
+            .cache_workspace_host_hint(GROUP.into(), origin.into(), host.into())
+            .unwrap();
+        assert!(client
+            .auto_rotate_channel_invite_links_if_needed(CID.into())
+            .await
+            .is_err());
+        assert_eq!(state()["attempts"], json!([NEW]));
+        client.close();
+    }
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    let check = || {
+        client.inspect_workspace_channel_drift(
+            GROUP.into(),
+            origin.into(),
+            host.into(),
+            space.clone(),
+            RKEY.into(),
+            CID.into(),
+        )
+    };
+    let repair = || {
+        client.reconcile_workspace_channel(
+            GROUP.into(),
+            origin.into(),
+            host.into(),
+            space.clone(),
+            RKEY.into(),
+            CID.into(),
+        )
+    };
+    let value = |v| serde_wasm_bindgen::from_value::<Value>(v).unwrap();
+
+    publicationRole("member");
+    assert_eq!(
+        value(check().await.unwrap())["inviteLinkRotationNeeded"],
+        false
+    );
+    let skipped = value(repair().await.unwrap());
+    assert_eq!(skipped["updatedChannelSpaceRecord"], false);
+    assert_eq!(state()["attempts"], json!([NEW]));
+    assert!(pending().is_some());
+
+    publicationRole("admin");
+    let drift = value(check().await.unwrap());
+    assert_eq!(drift["membersToRemove"], json!([]));
+    assert_eq!(drift["roleUpdates"], json!([]));
+    assert_eq!(drift["inviteLinkRotationNeeded"], true);
+    assert_eq!(state()["attempts"], json!([NEW]));
+    let finished = value(repair().await.unwrap());
+    assert_eq!(finished["rotatedInviteLinkId"], NEW);
+    assert_eq!(finished["updatedChannelSpaceRecord"], true);
+    assert!(pending().is_none());
+    assert_eq!(
+        value(check().await.unwrap())["inviteLinkRotationNeeded"],
+        false
+    );
+    assert_eq!(
+        value(repair().await.unwrap())["updatedChannelSpaceRecord"],
+        false
+    );
+    assert_eq!(state()["attempts"], json!([NEW, NEW]));
+    assert_eq!(state()["grants"], 2);
+    assert_eq!(state()["value"]["topic"], "Changed before retry");
+    assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], NEW);
+    client.close();
 }

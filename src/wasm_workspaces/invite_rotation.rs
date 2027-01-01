@@ -203,14 +203,15 @@ impl WasmMlsClient {
         &self,
         target: &mut ChannelTarget,
         pair: &Publication,
-    ) -> Result<(), MLSError> {
+    ) -> Result<bool, MLSError> {
         let ChannelTarget {
             host_origin,
             host_did,
             binding,
             record,
         } = target;
-        if self.apply_channel_replacement(record, pair)? {
+        let changed = self.apply_channel_replacement(record, pair)?;
+        if changed {
             let grant = self
                 .ws_get_group_auth(
                     host_origin,
@@ -228,7 +229,58 @@ impl WasmMlsClient {
             )
             .await?;
         }
-        self.clear_publication(&record.conversation_id, pair)
+        self.clear_publication(&record.conversation_id, pair)?;
+        Ok(changed)
+    }
+
+    /// Offer a repair only for an existing replacement. Checking drift must
+    /// never create links or modify the Space. Both rosters must still allow
+    /// this account to manage the channel.
+    pub(super) fn channel_publication_needs_repair(
+        &self,
+        report: &WorkspaceDriftReport,
+        snapshot: &WorkspaceMembersSnapshot,
+        roster: &BTreeMap<String, MemberRole>,
+    ) -> Result<bool, MLSError> {
+        if report.binding_status != WorkspaceBindingStatus::Verified
+            || !matches!(
+                roster.get(&self.account_did),
+                Some(MemberRole::Admin | MemberRole::Moderator)
+            )
+            || report.members_to_remove.contains(&self.account_did)
+        {
+            return Ok(false);
+        }
+        let Some(roles) = snapshot.members.get(&self.account_did) else {
+            return Ok(false);
+        };
+        if map_atgrp_roles_to_mls_role(roles, &snapshot.role_definitions) == MemberRole::Member {
+            return Ok(false);
+        }
+        let cid = &report.conversation_id;
+        let Some(pair) = self.pending_publication(cid)? else {
+            return Ok(false);
+        };
+        let links = stored_invite_links(self.require_db_mls()?.backend(), cid)?;
+        Ok(!links.active.contains_key(&pair.previous)
+            && links.active.contains_key(&pair.replacement))
+    }
+
+    /// The delivery service already rotated the link. Use the explicit Reconcile
+    /// action to finish only the missing Space publication, even after a restart.
+    pub(super) async fn resume_channel_publication(
+        &self,
+        cid: &str,
+    ) -> Result<(Option<String>, bool), MLSError> {
+        let Some(pair) = self.pending_publication(cid)? else {
+            return Ok((None, false));
+        };
+        let mut target = self.channel_publication_target(cid).await?;
+        let changed = self.finish_channel_publication(&mut target, &pair).await?;
+        let published = published_link(&target.record)
+            .filter(|_| changed)
+            .map(str::to_owned);
+        Ok((published, changed))
     }
 
     pub(crate) async fn rotate_denied_channel_links(

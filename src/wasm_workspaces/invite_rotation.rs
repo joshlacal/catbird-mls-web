@@ -150,6 +150,13 @@ impl WasmMlsClient {
     /// Only a verified replacement can supply the new access. The journal
     /// contains IDs alone. The existing local record remains the single source
     /// of the secret across reloads and failed Space writes.
+    ///
+    /// Returns `false` when there is nothing left to publish. That includes a
+    /// pair that can no longer be published: a verified creation swaps the two
+    /// links in one step, so while it is still on its way the previous link is
+    /// active. With neither link active the replacement was itself revoked,
+    /// replaced or used up, or the previous link was revoked first and the
+    /// delivery service refuses to replace it.
     fn apply_channel_replacement(
         &self,
         record: &mut ChannelRecord,
@@ -170,6 +177,11 @@ impl WasmMlsClient {
         }
         let db = self.require_db_mls()?;
         let links = stored_invite_links(db.backend(), cid)?;
+        if !links.active.contains_key(&pair.previous)
+            && !links.active.contains_key(&pair.replacement)
+        {
+            return Ok(false);
+        }
         let link = links
             .active
             .get(&pair.replacement)
@@ -199,19 +211,52 @@ impl WasmMlsClient {
         Ok(true)
     }
 
+    /// A publication can outlive the role that started it. Read both current
+    /// rosters before each Space write, so that an account that was demoted or
+    /// removed since then cannot finish it. The journal stays in place for an
+    /// account that gets its role back.
+    async fn require_current_channel_manager(
+        &self,
+        target: &ChannelTarget,
+    ) -> Result<(), MLSError> {
+        self.require_active_group_for_invite_admin(&target.record.conversation_id)?;
+        let group_did = &target.binding.group_did;
+        let member = self
+            .ws_list_members(&target.host_origin, &target.host_did, group_did)
+            .await?
+            .into_iter()
+            .find(|member| member.actor.did.as_str() == self.account_did);
+        let definitions = self
+            .ws_fetch_group_role_definitions(&target.host_origin, &target.host_did, group_did)
+            .await?;
+        let manages = member.is_some_and(|member| {
+            let roles: Vec<String> = member.roles.into_iter().map(|role| role.role).collect();
+            map_atgrp_roles_to_mls_role(&roles, &definitions) != MemberRole::Member
+        });
+        if !manages {
+            return Err(MLSError::NotAuthorized {
+                reason: "only a current workspace admin or moderator may publish a channel \
+                         invitation"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn finish_channel_publication(
         &self,
         target: &mut ChannelTarget,
         pair: &Publication,
     ) -> Result<bool, MLSError> {
+        let changed = self.apply_channel_replacement(&mut target.record, pair)?;
         let ChannelTarget {
             host_origin,
             host_did,
             binding,
             record,
-        } = target;
-        let changed = self.apply_channel_replacement(record, pair)?;
+        } = &*target;
         if changed {
+            self.require_current_channel_manager(target).await?;
             let grant = self
                 .ws_get_group_auth(
                     host_origin,
@@ -384,6 +429,20 @@ mod tests {
         (client, pair)
     }
 
+    fn store_active_links(client: &WasmMlsClient, ids: &[&str]) {
+        let mut links = VerifiedInviteLinkTable::default();
+        for id in ids {
+            let mut link = verified();
+            link.invite_link_id = (*id).into();
+            links.active.insert((*id).into(), link);
+        }
+        client
+            .require_db_mls()
+            .unwrap()
+            .write_tx(|tx| store_invite_links(tx, CID, &links, now_ms()))
+            .unwrap();
+    }
+
     #[wasm_bindgen_test]
     fn denial_rotation_preserves_link_restrictions() {
         let link = verified();
@@ -398,6 +457,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn denial_rotation_retries_publication_with_no_new_denials() {
         let (client, pair) = staged();
+        store_active_links(&client, &[OLD]);
         // A failed channel lookup leaves the journal in place. The normal
         // early return for an empty list of links must not consume it.
         assert!(client.rotate_denied_channel_links(CID).await.is_err());
@@ -405,8 +465,7 @@ mod tests {
         assert!(client
             .apply_channel_replacement(&mut channel, &pair)
             .is_err());
-        let mut links = VerifiedInviteLinkTable::default();
-        links.active.insert(NEW.to_owned(), verified());
+        store_active_links(&client, &[NEW]);
         let secret = AdminInviteLinkSecretRecord::new(
             NEW.into(),
             CID.into(),
@@ -419,7 +478,6 @@ mod tests {
             .require_db_mls()
             .unwrap()
             .write_tx(|tx| {
-                store_invite_links(tx, CID, &links, now_ms())?;
                 tx.put_account_meta(
                     &local_invite_link_secret_key(NEW),
                     &serde_json::to_string(&secret)?,
@@ -459,6 +517,31 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn denial_rotation_waits_for_the_creation_but_gives_up_on_a_revoked_replacement() {
+        let (client, pair) = staged();
+        let mut channel = record();
+        // The creation has not been synchronized yet: the old link is active.
+        store_active_links(&client, &[OLD]);
+        assert!(client
+            .apply_channel_replacement(&mut channel, &pair)
+            .is_err());
+        // The replacement is active, but its local secret is not there yet.
+        store_active_links(&client, &[NEW]);
+        assert!(client
+            .apply_channel_replacement(&mut channel, &pair)
+            .is_err());
+        // The replacement was revoked. Nothing can ever be published for it,
+        // whatever other links the channel has.
+        for others in [&[][..], &["00000000-0000-4000-8000-000000000004"][..]] {
+            store_active_links(&client, others);
+            assert!(!client
+                .apply_channel_replacement(&mut channel, &pair)
+                .unwrap());
+            assert!(channel == record());
+        }
     }
 
     #[wasm_bindgen_test]

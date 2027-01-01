@@ -571,7 +571,7 @@ impl WasmMlsClient {
         Ok((session_token, canonical_dev_id, signer, auth_gen))
     }
 
-    fn require_active_group_for_invite_admin(
+    pub(crate) fn require_active_group_for_invite_admin(
         &self,
         cid: &str,
     ) -> Result<(String, Value, Option<String>, Option<String>), MLSError> {

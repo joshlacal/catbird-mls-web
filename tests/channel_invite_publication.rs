@@ -558,3 +558,117 @@ async fn threshold_rotation_survives_failed_publication_and_a_second_client_requ
     assert_eq!(state()["redemptions"], 1);
     joining.close();
 }
+
+fn cache_host_hint(client: &catbird_mls_web::WasmMlsClient) {
+    client
+        .cache_workspace_host_hint(
+            GROUP.into(),
+            "https://groups.example.com".into(),
+            "did:web:groups.example.com".into(),
+        )
+        .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_demoted_or_removed_account_cannot_finish_a_publication_by_retrying() {
+    let _guard = RestoreFetch::capture();
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    install_channel(&space, OWNER);
+    let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
+    SqliteConn::initialize_opfs().await.unwrap();
+    seed_channel(&space, OWNER, PublicationState::WaitingForSpace);
+    let journal = pending().unwrap();
+    let set_channel_roster = |roster: Value| {
+        account_db(OWNER)
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls::client::chat_wire::conversation_roster_key(CID),
+                    &roster.to_string(),
+                    0,
+                )
+            })
+            .unwrap();
+    };
+    let retry = || async {
+        let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+        cache_host_hint(&client);
+        let result = client
+            .auto_rotate_channel_invite_links_if_needed(CID.into())
+            .await;
+        client.close();
+        result.map(|links| js_sys::Array::from(&links).length())
+    };
+    // The account still manages the channel, and only the Space write fails.
+    assert!(retry().await.is_err());
+    assert_eq!(state()["attempts"], json!([NEW]));
+    assert_eq!(state()["grants"], 1);
+
+    let refused = |result: Result<u32, JsValue>| {
+        assert!(result.is_err());
+        // Refused before asking for write access, with the retry preserved.
+        assert_eq!(state()["grants"], 1);
+        assert_eq!(state()["attempts"], json!([NEW]));
+        assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], OLD);
+        assert_eq!(pending().unwrap(), journal);
+    };
+    // Demoted in the workspace.
+    publicationRole("member");
+    refused(retry().await);
+    publicationRole("admin");
+    // Demoted in the channel, then removed from it.
+    set_channel_roster(json!({(OWNER):{"role":"member","status":"active"}}));
+    refused(retry().await);
+    set_channel_roster(json!({}));
+    refused(retry().await);
+
+    // The same publication completes once the account manages both again.
+    set_channel_roster(json!({(OWNER):{"role":"admin","status":"active"}}));
+    assert_eq!(retry().await.unwrap(), 0);
+    assert_eq!(state()["attempts"], json!([NEW, NEW]));
+    assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], NEW);
+    assert!(pending().is_none());
+}
+
+#[wasm_bindgen_test]
+async fn a_revoked_replacement_does_not_block_later_rotations() {
+    let _guard = RestoreFetch::capture();
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    install_channel(&space, OWNER);
+    let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
+    SqliteConn::initialize_opfs().await.unwrap();
+    seed_channel(&space, OWNER, PublicationState::WaitingForSpace);
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    cache_host_hint(&client);
+    assert!(client
+        .auto_rotate_channel_invite_links_if_needed(CID.into())
+        .await
+        .is_err());
+    assert_eq!(state()["attempts"], json!([NEW]));
+    client.close();
+
+    // A verified revocation of the replacement leaves no active link behind.
+    account_db(OWNER)
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &verified_invite_links_key(CID),
+                &serde_json::to_string(&VerifiedInviteLinkTable::default())?,
+                0,
+            )
+        })
+        .unwrap();
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    cache_host_hint(&client);
+    for _ in 0..2 {
+        let rotated = client
+            .auto_rotate_channel_invite_links_if_needed(CID.into())
+            .await
+            .unwrap();
+        assert_eq!(js_sys::Array::from(&rotated).length(), 0);
+    }
+    client.close();
+    assert!(pending().is_none());
+    // The revoked link was never offered to the channel again.
+    assert_eq!(state()["attempts"], json!([NEW]));
+    assert_eq!(state()["grants"], 1);
+    assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], OLD);
+}

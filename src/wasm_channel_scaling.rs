@@ -40,7 +40,7 @@ use catbird_mls::client::channel_scaling::{
     ChannelRosterParticipant, ChannelVerificationProgress, PaginatedRosterPage,
     PendingLeaveCandidate, PendingRecoveryCandidate, PlannedMembershipBatch,
 };
-use catbird_mls::client::{chat_wire, CreateInviteLinkInput, InviteLinkInfo};
+use catbird_mls::client::{chat_wire, InviteLinkInfo};
 use catbird_mls::storage::driver_wasm::WasmSqlBackend;
 use catbird_mls::storage::{KvWriteOverlay, OpenMlsKvProvider, OpenMlsKvStorage};
 use catbird_mls::MLSError;
@@ -1319,37 +1319,16 @@ impl WasmMlsClient {
         let cid = uuid_v4(conversation_id, "conversation_id")?
             .hyphenated()
             .to_string();
-        let links_to_rotate = {
-            let db = self.require_db_mls()?;
-            let is_channel = db
-                .backend()
-                .get_account_meta(&crate::security_policy::conversation_kind_key(&cid))?
-                .as_deref()
-                == Some("channel");
-            if !is_channel {
-                Vec::new()
-            } else {
-                stored_invite_links(db.backend(), &cid)?.links_needing_denial_auto_rotation()
-            }
-        };
-        let mut rotated = Vec::with_capacity(links_to_rotate.len());
-        for link in links_to_rotate {
-            let replacement = self
-                .create_invite_link_impl(CreateInviteLinkInput {
-                    conversation_id: cid.clone(),
-                    mode: link.mode.into(),
-                    allowed_dids: link.allowed_dids,
-                    max_uses: link.max_uses.and_then(|v| u32::try_from(v).ok()),
-                    expires_at: link.expires_at,
-                    replace_invite_link_id: Some(link.invite_link_id),
-                    preview_title: None,
-                    preview_description: None,
-                    inviter_handle: None,
-                })
-                .await?;
-            rotated.push(replacement);
+        let db = self.require_db_mls()?;
+        if db
+            .backend()
+            .get_account_meta(&crate::security_policy::conversation_kind_key(&cid))?
+            .as_deref()
+            != Some("channel")
+        {
+            return Ok(Vec::new());
         }
-        Ok(rotated)
+        self.rotate_denied_channel_links(&cid).await
     }
 
     /// Deterministic-jitter committer delay (ms) for this device in `conversation_id` at its

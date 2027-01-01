@@ -109,7 +109,7 @@ fn preview_invite_link_url(
     ))
 }
 
-fn secret_matches_verified_link(
+pub(crate) fn secret_matches_verified_link(
     rec: &AdminInviteLinkSecretRecord,
     cid: &str,
     verified: &VerifiedActiveInviteLink,
@@ -621,7 +621,7 @@ impl WasmMlsClient {
         &self,
         input: CreateInviteLinkInput,
     ) -> Result<InviteLinkInfo, MLSError> {
-        let (info, _) = self.create_invite_link_internal(input).await?;
+        let (info, _) = self.create_invite_link_internal(input, false).await?;
         Ok(info)
     }
 
@@ -633,23 +633,27 @@ impl WasmMlsClient {
         preview_title: Option<String>,
         preview_description: Option<String>,
     ) -> Result<(InviteLinkInfo, String), MLSError> {
-        self.create_invite_link_internal(CreateInviteLinkInput {
-            conversation_id: conversation_id.to_owned(),
-            mode,
-            allowed_dids: None,
-            max_uses: None,
-            expires_at: None,
-            replace_invite_link_id,
-            preview_title,
-            preview_description,
-            inviter_handle: None,
-        })
+        self.create_invite_link_internal(
+            CreateInviteLinkInput {
+                conversation_id: conversation_id.to_owned(),
+                mode,
+                allowed_dids: None,
+                max_uses: None,
+                expires_at: None,
+                replace_invite_link_id,
+                preview_title,
+                preview_description,
+                inviter_handle: None,
+            },
+            false,
+        )
         .await
     }
 
-    async fn create_invite_link_internal(
+    pub(crate) async fn create_invite_link_internal(
         &self,
         input: CreateInviteLinkInput,
+        publish_channel_replacement: bool,
     ) -> Result<(InviteLinkInfo, String), MLSError> {
         let (session_token, canonical_dev_id, signer, auth_gen) =
             self.require_active_enrolled_session()?;
@@ -878,6 +882,15 @@ impl WasmMlsClient {
         )?;
         let wire_body = serde_json::to_vec(&submitted)
             .map_err(|e| MLSError::Internal(format!("serialize createInviteLink body: {e}")))?;
+
+        if publish_channel_replacement {
+            // Persist the pair before sending. A sync may accept the verified echo
+            // even when this call never receives the delivery service response.
+            let previous = replace_id.as_deref().ok_or_else(|| {
+                MLSError::InvalidState("channel publication requires a replaced link".into())
+            })?;
+            self.stage_channel_invite_publication(cid, previous, &invite_link_id)?;
+        }
 
         let resp_bytes = match self
             .ds_post_json(

@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod invite_rotation;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use petrel_core::{Did, Handle, SpaceRef};
@@ -3018,6 +3020,9 @@ impl WasmMlsClient {
                 &mls_roster,
             )
             .map_err(mls_to_js_err)?;
+        report.invite_link_rotation_needed |= self
+            .channel_publication_needs_repair(&report, &snapshot, &mls_roster)
+            .map_err(mls_to_js_err)?;
         if !report.members_to_remove.is_empty() {
             let mut joined_rosters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for sp in &snapshot.channel_spaces {
@@ -3181,6 +3186,14 @@ impl WasmMlsClient {
                 .map_err(mls_to_js_err)?;
             rotated_invite_link_id = Some(new_id);
             updated_space_record = updated;
+        } else if self
+            .channel_publication_needs_repair(&drift, &snapshot, &mls_roster)
+            .map_err(mls_to_js_err)?
+        {
+            (rotated_invite_link_id, updated_space_record) = self
+                .resume_channel_publication(&conversation_id)
+                .await
+                .map_err(mls_to_js_err)?;
         }
         if let Some(err) = first_error {
             return Err(mls_to_js_err(err));
@@ -3432,7 +3445,7 @@ mod tests {
     const GROUP: &str = "did:plc:group123456789012345678";
     const CHANNEL: &str = "11111111-2222-4333-8444-555555555555";
 
-    fn test_client() -> WasmMlsClient {
+    pub(super) fn test_client() -> WasmMlsClient {
         WasmMlsClient::open_in_memory_for_test(
             "did:plc:alice123456789012345678".into(),
             "00000000-0000-4000-8000-000000000001".into(),

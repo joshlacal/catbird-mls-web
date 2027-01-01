@@ -1661,3 +1661,88 @@ async fn per_nsid_token_pool_pipelining_and_invalidation() {
         0
     );
 }
+
+/// Compare the room set used for post-flush acknowledgements against the former
+/// payload scan. A backlog may span many more than one 100-row flush page.
+#[wasm_bindgen_test]
+async fn archive_sync_room_discovery_skips_queued_payloads() {
+    use catbird_mls::storage::LabyrinthQueueRow;
+    use std::collections::BTreeSet;
+
+    const ROWS: usize = 1_024;
+    const BYTES: usize = 4_096;
+    const ROOMS: usize = 17;
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("queue-discovery-{}.db", uuid::Uuid::new_v4());
+    let db = WasmAccountDb::new(SqliteConn::open(&path, &"ac".repeat(32)).unwrap());
+    let conn = db.backend();
+    assert!(conn
+        .list_labyrinth_queue_conversations()
+        .unwrap()
+        .is_empty());
+    db.write_tx(|tx| {
+        for index in 0..ROWS {
+            tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: format!("item-{index}"),
+                // The final room appears only on the last page.
+                conversation_id: format!(
+                    "room-{}",
+                    if index + 1 == ROWS {
+                        ROOMS - 1
+                    } else {
+                        index % (ROOMS - 1)
+                    }
+                ),
+                group_id_hex: "00".into(),
+                seq: index as i64,
+                payload_bytes: vec![b'x'; BYTES],
+                created_at_ms: index as i64,
+            })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let mut scan_ms = Vec::new();
+    let mut ids_ms = Vec::new();
+    for _ in 0..11 {
+        let start = perfNowMs();
+        let rooms: BTreeSet<_> = conn
+            .list_labyrinth_queue(None, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation_id)
+            .collect();
+        scan_ms.push(perfNowMs() - start);
+        assert_eq!(rooms.len(), ROOMS);
+        // These IDs are nonempty, so the uploader and sync see the same rooms.
+        // Include sync's ordered set and average across the browser timer's resolution.
+        let start = perfNowMs();
+        for _ in 0..10 {
+            let ids: BTreeSet<_> = conn
+                .list_labyrinth_queue_conversations()
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(ids, rooms);
+        }
+        ids_ms.push((perfNowMs() - start) / 10.0);
+    }
+    scan_ms.sort_by(f64::total_cmp);
+    ids_ms.sort_by(f64::total_cmp);
+    console_log!(
+        "[PERF_WASM] archive_sync_room_discovery rows={} bytes={} rooms={} scan_p50_ms={:.2} ids_p50_ms={:.2}",
+        ROWS, ROWS * BYTES, ROOMS, scan_ms[5], ids_ms[5],
+    );
+    assert_eq!(conn.labyrinth_queue_usage().unwrap(), (ROWS, ROWS * BYTES));
+    let ids = conn.list_labyrinth_queue_conversations().unwrap();
+    drop(db);
+    let reopened = SqliteConn::open(&path, &"ac".repeat(32)).unwrap();
+    assert_eq!(
+        reopened.labyrinth_queue_usage().unwrap(),
+        (ROWS, ROWS * BYTES)
+    );
+    assert_eq!(reopened.list_labyrinth_queue_conversations().unwrap(), ids);
+    drop(reopened);
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}

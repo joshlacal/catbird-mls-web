@@ -3171,20 +3171,22 @@ impl SqliteConn {
         Ok(())
     }
 
-    /// Distinct conversation IDs currently holding rows in `labyrinth_queue`.
+    /// All queued IDs, including an empty ID, for the pre-flush sync snapshot.
+    pub(crate) fn queued_conversation_ids(&self) -> Result<Vec<String>, catbird_mls::MLSError> {
+        self.query_map(
+            "SELECT DISTINCT conversation_id FROM labyrinth_queue ORDER BY conversation_id ASC",
+            &[],
+            &[],
+            |row| Ok(row.text(0)),
+        )
+        .map_err(map_wasm_mls_err)
+    }
+
+    /// Only nonempty conversation IDs are eligible for upload.
     pub fn list_labyrinth_queue_conversations(&self) -> Result<Vec<String>, catbird_mls::MLSError> {
-        let rows = self
-            .query_text(
-                "SELECT DISTINCT conversation_id FROM labyrinth_queue ORDER BY conversation_id ASC",
-                &[],
-                1,
-            )
-            .map_err(map_wasm_mls_err)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|mut r| r.pop().flatten())
-            .filter(|cid| !cid.is_empty())
-            .collect())
+        let mut ids = self.queued_conversation_ids()?;
+        ids.retain(|cid| !cid.is_empty());
+        Ok(ids)
     }
 
     /// Total `(item_count, total_payload_bytes)` stored in `labyrinth_queue`.

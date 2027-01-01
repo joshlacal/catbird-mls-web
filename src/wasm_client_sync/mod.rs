@@ -1193,7 +1193,7 @@ impl WasmMlsClient {
         if let Err(error) = self.retry_pending_invite_secret_uploads().await {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
         }
-        self.finish_sync_archive(None, &canonical_dev_id, &mut failures)
+        self.finish_sync_archive(&canonical_dev_id, &mut failures)
             .await?;
         if failures.is_empty() {
             Ok(applied)
@@ -1277,8 +1277,7 @@ impl WasmMlsClient {
                 }),
             }
         }
-        self.finish_sync_archive(None, device, &mut failures)
-            .await?;
+        self.finish_sync_archive(device, &mut failures).await?;
         Ok((applied, failures))
     }
 
@@ -1287,7 +1286,6 @@ impl WasmMlsClient {
     /// room. A partial archive failure can still have made other rooms' batches durable.
     async fn finish_sync_archive(
         &self,
-        scope: Option<&str>,
         device: &str,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<(), MLSError> {
@@ -1295,11 +1293,12 @@ impl WasmMlsClient {
             return Ok(());
         }
         let db = self.require_db_mls()?;
+        // Snapshot every queued room before the flush can dequeue it. A backlog
+        // can span many upload pages, and its payloads are unnecessary here.
         let rooms: BTreeSet<_> = db
             .backend()
-            .list_labyrinth_queue(scope, usize::MAX)?
+            .queued_conversation_ids()?
             .into_iter()
-            .map(|row| row.conversation_id)
             .collect();
         if rooms.is_empty() {
             if let Err(error) = self.run_archive_upkeep_on_sync().await {
@@ -1307,7 +1306,7 @@ impl WasmMlsClient {
             }
             return Ok(());
         }
-        if let Err(error) = self.flush_labyrinth_queue_impl(scope).await {
+        if let Err(error) = self.flush_labyrinth_queue_impl(None).await {
             tracing::warn!(%error, "sync archive upload deferred");
         }
         const ACK_ENTRIES_NSID: &str = "blue.catbird.chat.acknowledgeEntries";
@@ -2175,6 +2174,47 @@ mod tests {
     use super::*;
     use openmls::prelude::tls_codec::Serialize as _;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn sync_room_snapshot_keeps_empty_ids_without_changing_uploads() {
+        use catbird_mls::storage::LabyrinthQueueRow;
+
+        let conn = SqliteConn::open_in_memory(&"01".repeat(32)).unwrap();
+        assert!(conn.queued_conversation_ids().unwrap().is_empty());
+        for (index, cid) in ["", "z", "a", "", "a"].into_iter().enumerate() {
+            conn.enqueue_labyrinth_item(&LabyrinthQueueRow {
+                item_id: format!("item-{index}"),
+                conversation_id: cid.into(),
+                group_id_hex: "00".into(),
+                seq: index as i64,
+                payload_bytes: vec![index as u8],
+                created_at_ms: index as i64,
+            })
+            .unwrap();
+            if index == 0 {
+                assert_eq!(conn.queued_conversation_ids().unwrap(), [""]);
+                assert!(conn
+                    .list_labyrinth_queue_conversations()
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        let before = conn.list_labyrinth_queue(None, usize::MAX).unwrap();
+        let expected: BTreeSet<_> = before
+            .iter()
+            .map(|row| row.conversation_id.clone())
+            .collect();
+        for _ in 0..2 {
+            let ids = conn.queued_conversation_ids().unwrap();
+            assert_eq!(ids, ["", "a", "z"]);
+            assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), expected);
+            assert_eq!(
+                conn.list_labyrinth_queue_conversations().unwrap(),
+                ["a", "z"]
+            );
+        }
+        assert_eq!(conn.list_labyrinth_queue(None, usize::MAX).unwrap(), before);
+    }
 
     #[wasm_bindgen_test]
     fn inventory_refusal_must_match_method_status_and_code() {

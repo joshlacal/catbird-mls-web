@@ -811,6 +811,59 @@ async fn inventory_retry_after_is_scoped_to_signed_discovery() {
     }
 }
 
+/// A channel client without a complete witness lookback abstains from copying
+/// peer traffic. It still has to honor a sequenced opt-out before the next send.
+#[wasm_bindgen_test]
+async fn channel_non_witness_honors_peer_opt_out_after_reopen() {
+    let _guard = install_perf_ds();
+    let alice_did = fresh_plc_did("policyalice");
+    let bob_did = fresh_plc_did("policybob");
+    enroll(&alice_did, ALICE_DEVICE).await;
+    enroll(&bob_did, BOB_DEVICE).await;
+    let cid = uuid::Uuid::new_v4().to_string();
+    {
+        let alice_db = account_db(&alice_did);
+        let bob_db = account_db(&bob_did);
+        seed_one_group(&alice_did, &alice_db, &bob_did, &bob_db, &cid, "Policy");
+        for db in [alice_db, bob_db] {
+            db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls_web::security_policy::conversation_kind_key(&cid),
+                    "channel",
+                    1,
+                )
+            })
+            .unwrap();
+        }
+    }
+    let alice = open_client(&alice_did, ALICE_DEVICE).await;
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+    alice
+        .set_history_backup_enabled(cid.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(bob.sync_conversation(cid.clone()).await.unwrap(), 1);
+    drop(bob);
+
+    let bob = open_client(&bob_did, BOB_DEVICE).await;
+    let reply = uuid::Uuid::new_v4().to_string();
+    bob.send_message(cid.clone(), reply.clone(), "after opt-out".into())
+        .await
+        .unwrap();
+    drop(bob);
+    let db = account_db(&bob_did);
+    let evidence = db
+        .backend()
+        .get_labyrinth_state(&format!("native.message:{cid}:{reply}"))
+        .unwrap()
+        .unwrap();
+    let sent: catbird_mls::client::QueuedLabyrinthArchivePayload =
+        serde_json::from_slice(&evidence).unwrap();
+    let frame: Value = serde_json::from_str(&sent.labyrinth_frame_json).unwrap();
+    assert_eq!(frame["noBackup"], true);
+    assert_eq!(db.backend().labyrinth_queue_usage().unwrap(), (0, 0));
+}
+
 #[wasm_bindgen_test]
 async fn round2_wire_protocol_speedups_and_jti_invariants() {
     let _guard = install_perf_ds();

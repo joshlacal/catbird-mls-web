@@ -455,33 +455,28 @@ pub(super) fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBa
         let archive_bytes =
             serde_json::to_vec(&archive).map_err(|e| MLSError::Internal(e.to_string()))?;
         tx.put_labyrinth_state(&evidence_key, &archive_bytes, entry.ts)?;
-        // Witness copy: pre-removal history must not depend on its sender flushing.
-        // An own-account message stays the sending device's archive duty.
-        if sender_did != lookup.account_did {
-            let is_channel = tx
-                .get_account_meta(&crate::security_policy::conversation_kind_key(lookup.cid))?
-                .is_some_and(|k| k == "channel");
-            let should_witness = if is_channel {
-                crate::wasm_channel_archive::record_channel_witness_observation_and_select_tx(
-                    tx,
-                    lookup.cid,
-                    convo.generation.max(0) as u64,
-                    entry.entry_seq.max(0) as u64,
-                    &sender_did,
-                    lookup.account_did,
-                    entry.ts,
-                )?
-            } else {
-                true
-            };
-            if should_witness {
-                wasm_archive_policy::enqueue_inbound_witness(tx, &archive)?;
-            }
+        // A sibling device handles its own archive copy. Peer messages are
+        // witnessed by all recipients outside channels, or by selected channel
+        // members. Every accepted frame still carries policy for this device.
+        let should_witness = if sender_did == lookup.account_did {
+            false
+        } else if tx
+            .get_account_meta(&crate::security_policy::conversation_kind_key(lookup.cid))?
+            .is_some_and(|k| k == "channel")
+        {
+            crate::wasm_channel_archive::record_channel_witness_observation_and_select_tx(
+                tx,
+                lookup.cid,
+                convo.generation.max(0) as u64,
+                entry.entry_seq.max(0) as u64,
+                &sender_did,
+                lookup.account_did,
+                entry.ts,
+            )?
         } else {
-            // A sibling's own message is its sending device's archive duty, but its
-            // authenticated policy frame still applies to this device.
-            wasm_archive_policy::observe_frame(tx, &archive)?;
-        }
+            true
+        };
+        wasm_archive_policy::observe_inbound_frame(tx, &archive, should_witness)?;
         convo.last_seq = convo.last_seq.max(entry.entry_seq);
         if sender_did != lookup.account_did {
             convo.unread_count = convo.unread_count.saturating_add(1);

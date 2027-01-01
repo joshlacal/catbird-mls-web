@@ -66,10 +66,11 @@ export function installPublicationFixture(group, space, rkey, record, owner) {
             if (q.get("group") === group && q.get("collection") === "org.atgrp.role") return reply({records: []});
             if (q.get("group") !== group || q.get("space") !== space || q.get("collection") !== collection) return invalid();
             state.reads++;
-            return reply({records: [{
+            const entry = {
                 uri: "at://" + group + "/" + collection + "/" + rkey, repo: group, cid,
                 value: state.value, createdAt: "2026-12-28T00:00:00.000Z"
-            }]});
+            };
+            return reply({records: state.duplicate ? [entry, entry] : [entry]});
         }
         if (name === "org.atgrp.internal.getGroupAuth") {
             const body = await request.json();

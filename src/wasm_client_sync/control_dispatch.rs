@@ -34,7 +34,8 @@ impl WasmMlsClient {
         match kind {
             SignedMutationKind::CommitTransition
             | SignedMutationKind::LeafRecoveryFulfillment
-            | SignedMutationKind::LeaveCommitFulfillment => {
+            | SignedMutationKind::LeaveCommitFulfillment
+            | SignedMutationKind::BatchMembershipFulfillment => {
                 pass.was_kicked |= self
                     .apply_synced_commit(ctx.session, cid, ctx.entry, kind, peer_map)
                     .await?;
@@ -516,7 +517,10 @@ impl WasmMlsClient {
             )?,
             None => false,
         };
-        if kind == SignedMutationKind::PolicyTransition && steps {
+        if (kind == SignedMutationKind::PolicyTransition
+            || kind == SignedMutationKind::SetWorkspaceBinding)
+            && steps
+        {
             let roster = stored_roster(db.backend(), cid)?;
             chat_wire::require_active_admin(roster.as_ref(), actor, cid)?;
         }
@@ -549,7 +553,7 @@ impl WasmMlsClient {
             invitations_closed.push(actor.to_owned());
         }
         let (verified_leave_record, cancel_leave_key) =
-            prepare_leave_request_meta(cid, kind, &verified, actor, ctx.entry_seq)?;
+            prepare_leave_request_meta(cid, kind, &verified, actor, ctx.entry_seq, ctx.entry)?;
         db.write_tx(|tx| {
             let mut c = tx
                 .get_conversation(cid)?
@@ -571,6 +575,9 @@ impl WasmMlsClient {
                     tx.put_account_meta(key, &serde_json::to_string(&record)?, ctx.ts)?;
                 }
             }
+            if kind == SignedMutationKind::SetWorkspaceBinding && steps {
+                apply_verified_workspace_binding(tx, cid, &verified, ctx.entry_seq, ctx.ts)?;
+            }
             if kind == SignedMutationKind::MetadataTransition && steps {
                 apply_verified_metadata_snapshot(
                     tx,
@@ -589,11 +596,33 @@ impl WasmMlsClient {
                     ctx.ts,
                 )?;
                 apply_verified_roster_effects(tx, cid, kind, &verified, ctx.ts)?;
+                if let Some(updated_roster) = stored_roster(tx, cid)? {
+                    let is_channel = tx
+                        .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                        .is_some_and(|kind| kind == "channel");
+                    if is_channel
+                        || tx
+                            .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(
+                                cid,
+                            ))?
+                            .is_some()
+                    {
+                        record_roster_roles_in_timeline(
+                            tx,
+                            cid,
+                            ctx.entry_seq,
+                            &updated_roster,
+                            ctx.ts,
+                        )?;
+                    }
+                }
                 let removed_dids = chat_wire::removed_participants(kind, &verified);
                 if kind == SignedMutationKind::PolicyTransition {
                     record_invite_link_removals(tx, cid, &removed_dids, ctx.entry_seq, ctx.ts)?;
+                    record_removed_dids_in_timeline(tx, cid, ctx.entry_seq, &removed_dids, ctx.ts)?;
                 } else if kind == SignedMutationKind::ZeroLeafLeave {
                     purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ctx.ts)?;
+                    record_removed_dids_in_timeline(tx, cid, ctx.entry_seq, &removed_dids, ctx.ts)?;
                 }
             }
             for did in &invitations_closed {
@@ -631,6 +660,7 @@ fn prepare_leave_request_meta(
     verified: &Value,
     actor: &str,
     entry_seq: i64,
+    entry: &Value,
 ) -> Result<PreparedLeaveMeta, MLSError> {
     let verified_leave_record = if kind == SignedMutationKind::LeaveRequest {
         let leave_req_id = verified["leaveRequestId"]
@@ -647,6 +677,7 @@ fn prepare_leave_request_meta(
                 prior: canon_prior,
                 seq: entry_seq,
                 cancelled: false,
+                issued_at_ms: entry["sequencerReceipt"]["issuedAtMs"].as_i64(),
             },
         ))
     } else {
@@ -690,6 +721,16 @@ fn apply_verified_metadata_snapshot(
         if let Some((m_epoch, m_ver, meta)) =
             chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snapshot)
         {
+            let prior_binding = tx
+                .get_group_metadata(cid)?
+                .as_ref()
+                .map(chat_wire::group_metadata_v1_from_row)
+                .and_then(|prior| prior.workspace_binding);
+            catbird_mls::metadata::validate_workspace_binding_transition(
+                prior_binding.as_ref(),
+                meta.workspace_binding.as_ref(),
+                chat_wire::metadata_snapshot_role_at_origin(snapshot).unwrap_or_default(),
+            )?;
             let row = chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, ts)?;
             convo.title = row.title.clone();
             wasm_archive_policy::accept_snapshot(
@@ -701,6 +742,9 @@ fn apply_verified_metadata_snapshot(
                 ts,
             )?;
             tx.upsert_group_metadata(&row)?;
+            if let Some(ref binding) = meta.workspace_binding {
+                record_post_policy_in_timeline(tx, cid, entry_seq, binding.post_policy, ts)?;
+            }
             tx.put_account_meta(
                 &format!("metadata_snapshot_json:{cid}"),
                 &snapshot.to_string(),
@@ -709,4 +753,39 @@ fn apply_verified_metadata_snapshot(
         }
     }
     Ok(())
+}
+
+/// Adopt an admin's verified `setWorkspaceBinding`: the binding must be a permitted transition
+/// from the one this device holds.
+fn apply_verified_workspace_binding(
+    tx: &impl WasmSqlBackend,
+    cid: &str,
+    verified: &Value,
+    entry_seq: i64,
+    ts: i64,
+) -> Result<(), MLSError> {
+    use catbird_mls::workspaces::{
+        channel_od1c_enabled_meta_key, channel_workspace_binding_meta_key,
+    };
+    let binding: catbird_mls::metadata::WorkspaceBinding =
+        serde_json::from_value(verified["workspaceBinding"].clone()).map_err(|e| {
+            MLSError::Cryptography(format!(
+                "setWorkspaceBindingEntry invalid workspaceBinding: {e}"
+            ))
+        })?;
+    let prior_binding = super::stored_workspace_binding(tx, cid)?;
+    // The delivery service's body cannot express a rolling history window.
+    let binding = binding.with_rolling_days_from(prior_binding.as_ref());
+    catbird_mls::metadata::validate_workspace_binding_transition(
+        prior_binding.as_ref(),
+        Some(&binding),
+        "admin",
+    )?;
+    tx.put_account_meta(
+        &channel_workspace_binding_meta_key(cid),
+        &serde_json::to_string(&binding)?,
+        ts,
+    )?;
+    tx.put_account_meta(&channel_od1c_enabled_meta_key(cid), "true", ts)?;
+    record_post_policy_in_timeline(tx, cid, entry_seq, binding.post_policy, ts)
 }

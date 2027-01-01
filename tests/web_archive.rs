@@ -110,6 +110,7 @@ export function installArchiveFixture(spaceHandler) {
         fx.lastKey = b.keyPackages[0].bytes.$bytes || b.keyPackages[0].bytes;
         return reply({acceptedCount: b.keyPackages.length});
       case 'com.atproto.repo.getRecord':
+        if (q('collection') === 'org.atgrp.declaration') return reply({error: 'RecordNotFound'}, 400);
         return ownPds ? mailboxKeys(fx.ownPds, q('repo'), q('rkey')) : denied();
       case 'blue.catbird.partridge.getMailboxKeysRecord':
         return ds ? mailboxKeys(fx.relay, q('did'), q('rkey')) : denied();
@@ -248,7 +249,7 @@ fn publish_record_proof(did: &str, collection: &str, rkey: &str, value: &Value) 
     let typed: petrel_core::Value = serde_json::from_value(value.clone()).unwrap();
     let dagcbor = petrel_core::to_dag_cbor(&typed).unwrap();
     let cid = compute_dagcbor_cid(&dagcbor).to_string();
-    let signing_key = SpaceSigningKey::from_p256_secret(&p256_key(did, b"sign"), "#atproto");
+    let signing_key = common::pds::repo_proof_key(&p256_key(did, b"sign"));
     let (_, car) = build_repo_proof_car_v1(
         did,
         "3lb2zzzzzzzzz",

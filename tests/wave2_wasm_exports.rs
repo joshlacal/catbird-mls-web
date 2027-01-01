@@ -832,7 +832,7 @@ fn dispatch_fetch_inner(
                 Ok(rows) => rows,
                 Err(response) => return response,
             };
-            let key = SpaceSigningKey::from_p256_secret(&p256_key(did, b"sign"), "#atproto");
+            let key = common::pds::repo_proof_key(&p256_key(did, b"sign"));
             let rev = "3lb2zzzzzzzzz";
             let (root, car) = build_repo_proof_car_v1(did, rev, &records, &key).unwrap();
             if nsid == "com.atproto.sync.getLatestCommit" {
@@ -905,7 +905,7 @@ fn dispatch_fetch_inner(
             } else {
                 did.as_str()
             };
-            let sk = SpaceSigningKey::from_p256_secret(&p256_key(signing_did, b"sign"), "#atproto");
+            let sk = common::pds::repo_proof_key(&p256_key(signing_did, b"sign"));
             let (_, car) = build_repo_proof_car_v1(
                 did,
                 "3lb2zzzzzzzzz",
@@ -3758,6 +3758,7 @@ async fn space_attachments_voice_reindex_leave_and_fail_closed_d3_delete() {
             prior: chat_wire::canonicalize_wire_coordinate(&coords, Some(cid)).unwrap(),
             seq: 5,
             cancelled: false,
+            issued_at_ms: None,
         };
         let verified_roster = json!({
             alice.clone(): { "status": "active", "role": "admin" },
@@ -4419,6 +4420,7 @@ async fn leave_and_close_decisions_are_gated_on_verified_local_state_and_receipt
             prior: chat_wire::canonicalize_wire_coordinate(&synced_coords, Some(&cid)).unwrap(),
             seq: 5,
             cancelled: true,
+            issued_at_ms: None,
         };
         db.write_tx(|tx| {
             tx.put_account_meta(

@@ -4,11 +4,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
-use atproto_spaces::tokens::SpaceSigningKey;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_mls::labyrinth::repo_proof::{
     build_repo_proof_car_v1, encode_atproto_json_record_dagcbor,
 };
+use labyrinth::store::space::petrel_spaces::SigningKeyPair;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::closure::Closure;
@@ -21,6 +21,11 @@ pub fn pds_repo_key(did: &str) -> P256SecretKey {
     seed.copy_from_slice(&h.finalize());
     seed[0] = (seed[0] & 0x7f) | 1;
     P256SecretKey::from_slice(&seed).unwrap()
+}
+
+/// `secret` in the form repository proofs are signed with.
+pub fn repo_proof_key(secret: &P256SecretKey) -> SigningKeyPair {
+    SigningKeyPair::from_p256_bytes(&secret.to_bytes()).unwrap()
 }
 
 pub fn derived_p256_key(domain: &[u8], did: &str, purpose: &[u8]) -> P256SecretKey {
@@ -75,7 +80,7 @@ pub fn pds_repo_op(op: String, a: String, b: String, c: String, d: String) -> St
         "car" => {
             let v: Value = serde_json::from_str(&d).unwrap();
             let (_, dagcbor) = encode_atproto_json_record_dagcbor(&v).unwrap();
-            let sk = SpaceSigningKey::from_p256_secret(&pds_repo_key(&a), "#atproto");
+            let sk = repo_proof_key(&pds_repo_key(&a));
             let rev = pds_tid(REV_SEQ.fetch_add(1, Ordering::Relaxed));
             let (_, car) =
                 build_repo_proof_car_v1(&a, &rev, &[(format!("{b}/{c}"), dagcbor)], &sk).unwrap();

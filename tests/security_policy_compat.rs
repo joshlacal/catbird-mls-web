@@ -124,6 +124,7 @@ fn legacy_validate_outbound_leave_fulfillment_signature_compiles_and_forwards() 
         prior: coords.clone(),
         seq: 5,
         cancelled: false,
+        issued_at_ms: None,
     };
 
     assert!(validate_fn(

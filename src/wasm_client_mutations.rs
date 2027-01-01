@@ -107,6 +107,8 @@ struct GroupCreationRequest<'a> {
     peers: &'a [String],
     title: Option<String>,
     description: Option<String>,
+    conversation_kind: &'a str,
+    workspace_binding: Option<catbird_mls::metadata::WorkspaceBinding>,
 }
 
 /// Encrypted `account_meta` journal and global operation-id index for exact creation replay.
@@ -1531,7 +1533,7 @@ impl WasmMlsClient {
             )
             .await?;
 
-        self.create_group_conversation_live(GroupCreationRequest {
+        self.create_group_or_channel_conversation_live(GroupCreationRequest {
             session_token: &session_token,
             canonical_convo_id: &canonical_convo_id,
             convo_uuid: &convo_uuid,
@@ -1540,11 +1542,108 @@ impl WasmMlsClient {
             peers: &peers,
             title,
             description,
+            conversation_kind: "group",
+            workspace_binding: None,
         })
         .await
     }
 
-    async fn create_group_conversation_live(
+    pub(crate) async fn create_channel_conversation_impl(
+        &self,
+        conversation_id: String,
+        sequencer_did: String,
+        member_dids: Vec<String>,
+        title: Option<String>,
+        description: Option<String>,
+        workspace_binding: catbird_mls::metadata::WorkspaceBinding,
+    ) -> Result<ConversationRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        catbird_mls::metadata::validate_workspace_binding(&workspace_binding)?;
+
+        let mut peer_set = BTreeSet::new();
+        for raw_did in member_dids {
+            let trimmed = raw_did.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_account_did(trimmed)?;
+            if norm != self.account_did {
+                peer_set.insert(norm);
+            }
+        }
+        let peers: Vec<String> = peer_set.into_iter().collect();
+
+        let convo_uuid = uuid_v4(&conversation_id, "conversationId")?;
+        let (session_token, canonical_dev_id) = self.require_live_session()?;
+        for peer in &peers {
+            BareDid::parse(peer)
+                .map_err(|e| MLSError::invalid_input(format!("invalid peer DID `{peer}`: {e}")))?;
+        }
+        let canonical_convo_id = convo_uuid.hyphenated().to_string();
+        if let Some(conversation) = self
+            .require_db_mls()?
+            .backend()
+            .get_conversation(&canonical_convo_id)?
+        {
+            return Ok(conversation);
+        }
+        if group_creation_for_conversation(self.require_db_mls()?.backend(), &canonical_convo_id)?
+            .is_some()
+        {
+            return self
+                .resume_pending_group_creation(&session_token, &canonical_convo_id)
+                .await?
+                .ok_or_else(|| MLSError::Internal("group creation journal disappeared".into()));
+        }
+
+        self.verify_peer_device_keys_batch(
+            &session_token,
+            std::iter::once(self.account_did.clone()).chain(peers.iter().cloned()),
+        )
+        .await?;
+
+        let row = self
+            .create_group_or_channel_conversation_live(GroupCreationRequest {
+                session_token: &session_token,
+                canonical_convo_id: &canonical_convo_id,
+                convo_uuid: &convo_uuid,
+                sequencer_did: chat_wire::bare_sequencer_did(&sequencer_did),
+                canonical_dev_id: &canonical_dev_id,
+                peers: &peers,
+                title: title.clone(),
+                description: description.clone(),
+                conversation_kind: "channel",
+                workspace_binding: Some(workspace_binding.clone()),
+            })
+            .await?;
+
+        // Ensure local `group_metadata` retains the sealed `workspace_binding`.
+        let ts = now_ms();
+        self.require_db_mls()?.write_tx(|tx| {
+            let existing = tx.get_group_metadata(&canonical_convo_id)?;
+            let mut meta = existing
+                .as_ref()
+                .map(chat_wire::group_metadata_v1_from_row)
+                .unwrap_or_else(|| {
+                    GroupMetadataV1::new(
+                        title.clone().unwrap_or_default(),
+                        description.clone().unwrap_or_default(),
+                    )
+                });
+            meta.workspace_binding = Some(workspace_binding.clone());
+            tx.upsert_group_metadata(&chat_wire::group_metadata_row_from_v1(
+                &canonical_convo_id,
+                1,
+                0,
+                &meta,
+                ts,
+            )?)?;
+            Ok(())
+        })?;
+        Ok(row)
+    }
+
+    async fn create_group_or_channel_conversation_live(
         &self,
         req: GroupCreationRequest<'_>,
     ) -> Result<ConversationRow, MLSError> {
@@ -1557,6 +1656,8 @@ impl WasmMlsClient {
             peers,
             title,
             description,
+            conversation_kind,
+            workspace_binding,
         } = req;
         let group_id_bytes = random_array::<32>()?.to_vec();
         let now_s = now_secs();
@@ -1630,25 +1731,49 @@ impl WasmMlsClient {
                     0,
                 )
                 .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
-                let snap = chat_wire::build_encrypted_metadata_snapshot_json(
-                    &meta_key,
-                    &group_id_bytes,
-                    convo_uuid,
-                    0,
-                    0,
-                    &gch,
-                    &ctag,
-                    &transition_id,
-                    1,
-                    1,
-                    &self.account_did,
-                    canonical_dev_id,
-                    auth_gen,
-                    signer.public(),
-                    &title_str,
-                    &desc_str,
-                    None,
-                )?;
+                let snap = if let Some(ref binding) = workspace_binding {
+                    let mut meta_v1 = GroupMetadataV1::new(&title_str, &desc_str);
+                    meta_v1.workspace_binding = Some(binding.clone());
+                    let nonce: [u8; 12] = random_array()?;
+                    chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
+                        &meta_key,
+                        &group_id_bytes,
+                        convo_uuid,
+                        0,
+                        0,
+                        &gch,
+                        &ctag,
+                        &transition_id,
+                        1,
+                        1,
+                        &self.account_did,
+                        canonical_dev_id,
+                        auth_gen,
+                        signer.public(),
+                        &meta_v1,
+                        nonce,
+                    )?
+                } else {
+                    chat_wire::build_encrypted_metadata_snapshot_json(
+                        &meta_key,
+                        &group_id_bytes,
+                        convo_uuid,
+                        0,
+                        0,
+                        &gch,
+                        &ctag,
+                        &transition_id,
+                        1,
+                        1,
+                        &self.account_did,
+                        canonical_dev_id,
+                        auth_gen,
+                        signer.public(),
+                        &title_str,
+                        &desc_str,
+                        None,
+                    )?
+                };
                 (ggi, gch, ctag, snap)
             };
             (signer, auth_gen, ggi, gch, ctag, snap, overlay.into_batch())
@@ -1688,11 +1813,11 @@ impl WasmMlsClient {
             "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
             "lifecycle": "active",
         });
-        let create_body = json!({
+        let mut create_body = json!({
             "$type": "blue.catbird.chat.defs#creationBody",
             "signatureDomain": "CATBIRD-CHAT-CREATE\0",
             "conversationId": canonical_convo_id,
-            "conversationKind": "group",
+            "conversationKind": conversation_kind,
             "transitionId": transition_id,
             "idempotencyKey": transition_id,
             "actorDid": self.account_did,
@@ -1718,6 +1843,14 @@ impl WasmMlsClient {
             "metadataSnapshot": meta_snap_json,
             "signedAt": chat_wire::now_rfc3339_millis(),
         });
+        if conversation_kind == "channel" {
+            if let Some(ref wb) = workspace_binding {
+                if self.is_od1c_enforcement_enabled_impl()? {
+                    create_body["workspaceBinding"] =
+                        catbird_mls::workspaces::workspace_binding_to_wire_json(wb)?;
+                }
+            }
+        }
         let prepared = chat_wire::sign_clean_chat_mutation(
             &self.account_did,
             canonical_dev_id,
@@ -1755,6 +1888,8 @@ impl WasmMlsClient {
             retry_code: None,
             rate_limited_until_ms: None,
             last_server_refusal: None,
+            conversation_kind: Some(conversation_kind.to_string()),
+            workspace_binding,
         };
         db.write_tx(|tx| put_group_creation(tx, &pending).map(|_| ()))?;
         self.resume_pending_group_creation(session_token, canonical_convo_id)
@@ -1892,7 +2027,10 @@ impl WasmMlsClient {
                 .map_err(|e| MLSError::Internal(format!("load journaled genesis group: {e:?}")))?
                 .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
             chat_wire::require_coordinate_names_group(&signed_next, &group, &provider)?;
-            if pending.title.is_some() || pending.description.is_some() {
+            if pending.title.is_some()
+                || pending.description.is_some()
+                || pending.workspace_binding.is_some()
+            {
                 let metadata = GroupMetadataV1 {
                     version: 1,
                     title: title_str.clone(),
@@ -1900,6 +2038,7 @@ impl WasmMlsClient {
                     avatar_blob_locator: None,
                     avatar_content_type: None,
                     space_avatar: None,
+                    workspace_binding: pending.workspace_binding.clone(),
                     extra: Default::default(),
                 };
                 tx.upsert_group_metadata(&chat_wire::group_metadata_row_from_v1(
@@ -1937,11 +2076,71 @@ impl WasmMlsClient {
                 &snapshot,
                 ts,
             )?;
+            let created_kind = verified_body["conversationKind"]
+                .as_str()
+                .filter(|k| matches!(*k, "direct" | "group" | "channel"))
+                .unwrap_or("group");
             tx.put_account_meta(
                 &crate::security_policy::conversation_kind_key(conversation_id),
-                "group",
+                created_kind,
                 ts,
             )?;
+            if created_kind == "channel" || pending.workspace_binding.is_some() {
+                crate::wasm_client_sync::record_roster_roles_in_timeline(
+                    tx,
+                    conversation_id,
+                    server_seq,
+                    &roster,
+                    ts,
+                )?;
+            }
+            if let Some(ref binding) = pending.workspace_binding {
+                crate::wasm_client_sync::record_post_policy_in_timeline(
+                    tx,
+                    conversation_id,
+                    server_seq,
+                    binding.post_policy,
+                    ts,
+                )?;
+                if verified_body.get("workspaceBinding").is_some() {
+                    if let Ok(binding_str) = serde_json::to_string(binding) {
+                        tx.put_account_meta(
+                            &catbird_mls::workspaces::channel_workspace_binding_meta_key(
+                                conversation_id,
+                            ),
+                            &binding_str,
+                            ts,
+                        )?;
+                        tx.put_account_meta(
+                            &catbird_mls::workspaces::channel_od1c_enabled_meta_key(
+                                conversation_id,
+                            ),
+                            "true",
+                            ts,
+                        )?;
+                    }
+                }
+            }
+            if created_kind == "channel" {
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                if let Ok(Some(group)) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&pending.group_id))
+                {
+                    crate::wasm_channel_archive::init_channel_genesis_era_tx(
+                        tx,
+                        &group,
+                        &provider,
+                        conversation_id,
+                        generation.max(0) as u64,
+                        pending
+                            .workspace_binding
+                            .as_ref()
+                            .map(catbird_mls::client::channel_archive::ChannelHistoryVisibilityDto::from_binding),
+                        &self.account_did,
+                        ts,
+                    )?;
+                }
+            }
             store_roster(tx, conversation_id, &roster, ts)?;
             remove_group_creation_operation(tx, &journal_id)?;
             Ok(row)
@@ -2108,6 +2307,37 @@ impl WasmMlsClient {
             let removed_dids =
                 chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &policy_body);
             record_invite_link_removals(tx, conversation_id, &removed_dids, policy_seq, ts)?;
+            crate::wasm_client_sync::record_removed_dids_in_timeline(
+                tx,
+                conversation_id,
+                policy_seq,
+                &removed_dids,
+                ts,
+            )?;
+            if let Some(updated_roster) =
+                crate::wasm_client_sync::stored_roster(tx, conversation_id)?
+            {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                if is_channel
+                    || tx
+                        .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(
+                            conversation_id,
+                        ))?
+                        .is_some()
+                {
+                    crate::wasm_client_sync::record_roster_roles_in_timeline(
+                        tx,
+                        conversation_id,
+                        policy_seq,
+                        &updated_roster,
+                        ts,
+                    )?;
+                }
+            }
             Ok(row)
         })?;
         let _ = self
@@ -2894,6 +3124,24 @@ impl WasmMlsClient {
             tx.dequeue_labyrinth_item(&queued.message_id)?;
             wasm_archive_policy::enqueue(tx, &queued)?;
             tx.delete_account_meta(&journal_key)?;
+            // Track active-sender own-sent count on `channel` for relaxed PCS (`Spec §6.3 #5`).
+            if tx
+                .get_account_meta(&crate::security_policy::conversation_kind_key(
+                    &queued.conversation_id,
+                ))?
+                .as_deref()
+                == Some("channel")
+            {
+                let sent_key =
+                    catbird_mls::client::channel_scaling::channel_own_sent_since_update_key(
+                        &queued.conversation_id,
+                    );
+                let prev_sent = tx
+                    .get_account_meta(&sent_key)?
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(0);
+                tx.put_account_meta(&sent_key, &(prev_sent.saturating_add(1)).to_string(), ts)?;
+            }
             Ok((row, gap_convo))
         })
     }
@@ -2920,7 +3168,29 @@ impl WasmMlsClient {
             .get_conversation(conversation_id)?
             .ok_or_else(|| MLSError::group_not_found(format!("missing {conversation_id}")))?;
         let roster = crate::wasm_client_sync::stored_roster(db.backend(), conversation_id)?;
-        chat_wire::require_active_admin(roster.as_ref(), &self.account_did, conversation_id)?;
+        let convo_kind =
+            db.backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(
+                    conversation_id,
+                ))?;
+        let actor_role = chat_wire::require_active_admin_or_channel_moderator(
+            roster.as_ref(),
+            convo_kind.as_deref(),
+            &self.account_did,
+            conversation_id,
+        )?;
+        let target_role = roster
+            .as_ref()
+            .and_then(|r| r.get(target_did))
+            .and_then(|row| row["role"].as_str())
+            .and_then(|raw| catbird_mls::groups::lifecycle::MemberRole::from_wire_str(raw).ok());
+        catbird_mls::groups::lifecycle::enforce_channel_removal_policy(
+            convo_kind.as_deref(),
+            &self.account_did,
+            actor_role,
+            target_did,
+            target_role,
+        )?;
         let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
         let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
         let prior_epoch = prior_coords["epoch"].as_u64().unwrap_or(0);
@@ -3150,14 +3420,22 @@ impl WasmMlsClient {
                     Err(err) => return Err(err),
                 },
             };
-            let participant = current
-                .pointer("/state/participants")
-                .and_then(Value::as_array)
-                .and_then(|participants| {
-                    participants
-                        .iter()
-                        .find(|p| p["userDid"].as_str() == Some(target_did.as_str()))
-                });
+            let all_participants = match current.get("state") {
+                Some(state_obj) => {
+                    self.state_participants_json_full(
+                        session_token,
+                        conversation_id,
+                        canonical_dev_id,
+                        signer,
+                        state_obj,
+                    )
+                    .await?
+                }
+                None => Vec::new(),
+            };
+            let participant = all_participants
+                .iter()
+                .find(|p| p["userDid"].as_str() == Some(target_did.as_str()));
             let Some(participant) = participant else {
                 db.write_tx(|tx| remove_participant_removal(tx, conversation_id, &target_did))?;
                 state = Some(current);
@@ -3251,6 +3529,37 @@ impl WasmMlsClient {
                 let removed_dids =
                     chat_wire::removed_participants(SignedMutationKind::PolicyTransition, &body);
                 record_invite_link_removals(tx, conversation_id, &removed_dids, new_seq, ts)?;
+                crate::wasm_client_sync::record_removed_dids_in_timeline(
+                    tx,
+                    conversation_id,
+                    new_seq,
+                    &removed_dids,
+                    ts,
+                )?;
+                if let Some(updated_roster) =
+                    crate::wasm_client_sync::stored_roster(tx, conversation_id)?
+                {
+                    let is_channel = tx
+                        .get_account_meta(&crate::security_policy::conversation_kind_key(
+                            conversation_id,
+                        ))?
+                        .is_some_and(|k| k == "channel");
+                    if is_channel
+                        || tx
+                            .get_account_meta(&catbird_mls::workspaces::channel_role_timeline_key(
+                                conversation_id,
+                            ))?
+                            .is_some()
+                    {
+                        crate::wasm_client_sync::record_roster_roles_in_timeline(
+                            tx,
+                            conversation_id,
+                            new_seq,
+                            &updated_roster,
+                            ts,
+                        )?;
+                    }
+                }
                 Ok(false)
             })?;
         }
@@ -3262,6 +3571,27 @@ impl WasmMlsClient {
         conversation_id: &str,
         title: String,
         description: String,
+    ) -> Result<GroupMetadataRow, MLSError> {
+        self.update_group_metadata_inner(conversation_id, Some(title), Some(description), None)
+            .await
+    }
+
+    pub(crate) async fn update_channel_workspace_binding_impl(
+        &self,
+        conversation_id: &str,
+        binding: catbird_mls::metadata::WorkspaceBinding,
+    ) -> Result<GroupMetadataRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        self.update_group_metadata_inner(conversation_id, None, None, Some(binding))
+            .await
+    }
+
+    async fn update_group_metadata_inner(
+        &self,
+        conversation_id: &str,
+        title_override: Option<String>,
+        description_override: Option<String>,
+        workspace_binding_override: Option<catbird_mls::metadata::WorkspaceBinding>,
     ) -> Result<GroupMetadataRow, MLSError> {
         let db = self.require_db_mls()?;
         let ts = now_ms();
@@ -3282,9 +3612,23 @@ impl WasmMlsClient {
             .as_ref()
             .map(chat_wire::group_metadata_v1_from_row)
             .unwrap_or_else(|| GroupMetadataV1::new("", ""));
+        if let Some(ref binding) = workspace_binding_override {
+            let roster = crate::wasm_client_sync::stored_roster(backend, conversation_id)?;
+            chat_wire::require_active_admin(roster.as_ref(), &self.account_did, conversation_id)?;
+            catbird_mls::metadata::validate_workspace_binding_transition(
+                meta_v1.workspace_binding.as_ref(),
+                Some(binding),
+                "admin",
+            )?;
+            meta_v1.workspace_binding = Some(binding.clone());
+        }
         meta_v1.version = 1;
-        meta_v1.title = title.clone();
-        meta_v1.description = description.clone();
+        if let Some(title) = title_override {
+            meta_v1.title = title;
+        }
+        if let Some(description) = description_override {
+            meta_v1.description = description;
+        }
         meta_v1.avatar_blob_locator = None;
         meta_v1.avatar_content_type = preserved_avatar
             .as_ref()
@@ -3433,6 +3777,19 @@ impl WasmMlsClient {
             db.write_tx(|tx| {
                 kv_batch.apply(tx)?;
                 tx.upsert_group_metadata(&row)?;
+                let seq_for_policy = tx
+                    .get_conversation(conversation_id)?
+                    .map(|c| c.last_seq.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(ref binding) = meta_v1.workspace_binding {
+                    crate::wasm_client_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        seq_for_policy,
+                        binding.post_policy,
+                        ts,
+                    )?;
+                }
                 if let Some(mut c) = tx.get_conversation(conversation_id)? {
                     c.title = row.title.clone();
                     c.updated_at_ms = ts;
@@ -3452,6 +3809,19 @@ impl WasmMlsClient {
         } else {
             db.write_tx(|tx| {
                 tx.upsert_group_metadata(&row)?;
+                let seq_for_policy = tx
+                    .get_conversation(conversation_id)?
+                    .map(|c| c.last_seq.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(ref binding) = meta_v1.workspace_binding {
+                    crate::wasm_client_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        seq_for_policy,
+                        binding.post_policy,
+                        ts,
+                    )?;
+                }
                 if let Some(mut c) = tx.get_conversation(conversation_id)? {
                     c.title = row.title.clone();
                     c.updated_at_ms = ts;
@@ -3525,6 +3895,7 @@ impl WasmMlsClient {
                 return Ok((false, None));
             }
             pending.kv_batch.apply(tx)?;
+            let advances_epoch = convo.as_ref().is_some_and(|c| epoch > c.epoch);
             let mut applied_group_id = None;
             if let Some(mut c) = convo {
                 applied_group_id = Some(c.group_id.clone());
@@ -3567,6 +3938,113 @@ impl WasmMlsClient {
                     if let Some(rec_id) = body["recoveryRequestId"].as_str() {
                         consume_verified_join_add(tx, cid, rec_id, ts)?;
                     }
+                } else if kind == SignedMutationKind::BatchMembershipFulfillment {
+                    for rec_id in body
+                        .pointer("/manifest/recoveryRequestIds")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        consume_verified_join_add(tx, cid, rec_id, ts)?;
+                    }
+                    let batch_leave_ids: BTreeSet<&str> = body
+                        .pointer("/manifest/leaveRequestIds")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    if !removed_dids.is_empty() {
+                        if batch_leave_ids.is_empty() {
+                            record_invite_link_removals(tx, cid, &removed_dids, seq, ts)?;
+                        } else {
+                            purge_pending_join_adds_for_dids(tx, cid, &removed_dids, ts)?;
+                            for leave_id in &batch_leave_ids {
+                                tx.delete_account_meta(
+                                    &crate::security_policy::verified_leave_request_key(
+                                        cid, leave_id,
+                                    ),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            if tx
+                .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                .as_deref()
+                == Some("channel")
+            {
+                if let Some(ref gid) = applied_group_id {
+                    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                    if let Some(group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(gid))
+                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        let live_leaves: Vec<(String, String, Vec<u8>)> = group
+                            .members()
+                            .filter_map(|m| {
+                                chat_wire::parse_scoped_credential_did_device(
+                                    m.credential.serialized_content(),
+                                )
+                                .ok()
+                                .map(|(d, dev)| (d, dev, m.signature_key))
+                            })
+                            .collect();
+                        let d1_key = catbird_mls::client::channel_scaling::channel_d1_state_key(cid);
+                        let mut d1_state: catbird_mls::client::channel_scaling::ChannelD1VerificationState = tx
+                            .get_account_meta(&d1_key)?
+                            .and_then(|raw| serde_json::from_str(&raw).ok())
+                            .unwrap_or_default();
+                        d1_state.sync_with_live_leaves(&live_leaves, ts);
+                        tx.put_account_meta(&d1_key, &serde_json::to_string(&d1_state)?, ts)?;
+                        tx.put_account_meta(
+                            &catbird_mls::client::channel_scaling::channel_leaf_count_key(cid),
+                            &live_leaves.len().to_string(),
+                            ts,
+                        )?;
+                        let kind = body["$type"]
+                            .as_str()
+                            .and_then(SignedMutationKind::from_type_id);
+                        if let Some(kind) = kind.filter(|_| advances_epoch) {
+                            crate::wasm_channel_archive::apply_channel_commit_era_tx(
+                                tx,
+                                &group,
+                                &provider,
+                                cid,
+                                generation.max(0) as u64,
+                                &catbird_mls::client::channel_archive::extract_commit_era_factors(
+                                    kind, body, false,
+                                ),
+                                &self.account_did,
+                                ts,
+                            )?;
+                        }
+                    }
+                }
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_own_sent_since_update_key(cid),
+                    "0",
+                    ts,
+                )?;
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_last_path_update_ms_key(cid),
+                    &ts.to_string(),
+                    ts,
+                )?;
+                tx.delete_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_join_self_update_due_key(
+                        cid, generation,
+                    ),
+                )?;
+                if let Some(prior_epoch) = pending.prior["epoch"].as_u64() {
+                    tx.delete_account_meta(
+                        &catbird_mls::client::channel_scaling::channel_committer_spread_ready_key(
+                            cid,
+                            prior_epoch,
+                        ),
+                    )?;
                 }
             }
             remove_commit_transition(tx, cid, transition_id)?;
@@ -4210,6 +4688,9 @@ impl WasmMlsClient {
                 prior,
                 seq,
                 cancelled: false,
+                issued_at_ms: res
+                    .pointer("/entry/sequencerReceipt/issuedAtMs")
+                    .and_then(Value::as_i64),
             };
             let meta_key =
                 crate::security_policy::verified_leave_request_key(&canonical_cid, &request_id);
@@ -4345,7 +4826,7 @@ impl WasmMlsClient {
             let local_kind = backend.get_account_meta(
                 &crate::security_policy::conversation_kind_key(&canonical_cid),
             )?;
-            if local_kind.as_deref() != Some("group") {
+            if !matches!(local_kind.as_deref(), Some("group" | "channel")) {
                 return Ok(0);
             }
             let Some(local_coords) = stored_local_coordinates(backend, &canonical_cid)? else {

@@ -404,6 +404,7 @@ impl WasmMlsClient {
                     avatar_blob_locator: None,
                     avatar_content_type: None,
                     space_avatar: None,
+                    workspace_binding: None,
                     extra: Default::default(),
                 },
             },

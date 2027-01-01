@@ -298,9 +298,13 @@ impl WebArchiveGateway {
             ))?;
         let doc = DidDocument::parse_json(did, &doc_bytes)
             .map_err(|_| labyrinth::Error::Malformed("mailboxKeys DID document"))?;
-        let atproto_key = doc.atproto_key.as_ref().ok_or(labyrinth::Error::Malformed(
-            "mailboxKeys #atproto key missing",
-        ))?;
+        let atproto_key = doc
+            .atproto_key
+            .as_ref()
+            .and_then(crate::wasm_util::repo_signing_key)
+            .ok_or(labyrinth::Error::Malformed(
+                "mailboxKeys #atproto key missing",
+            ))?;
         let inline_proof = response.get("proof").and_then(|p| {
             p.as_str()
                 .or_else(|| p.get("$bytes").and_then(Value::as_str))
@@ -344,7 +348,7 @@ impl WebArchiveGateway {
             rkey,
             Some(expected_cid),
             record_val,
-            atproto_key,
+            &atproto_key,
         )
         .map_err(|_| labyrinth::Error::BadSignature)?;
         self.client
@@ -1643,7 +1647,7 @@ impl WasmMlsClient {
         Ok(())
     }
 
-    fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
+    pub(crate) fn wasm_archive_deps(&self) -> Result<SessionDeps, MLSError> {
         self.wasm_archive_deps_with_gateway().map(|(deps, _)| deps)
     }
 
@@ -3407,7 +3411,11 @@ impl WasmMlsClient {
         let unavailable = || MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into());
         let atproto_key = DidDocument::parse_json(sender_did, &doc_bytes)
             .ok()
-            .and_then(|doc| doc.atproto_key)
+            .and_then(|doc| {
+                doc.atproto_key
+                    .as_ref()
+                    .and_then(crate::wasm_util::repo_signing_key)
+            })
             .ok_or_else(unavailable)?;
         let repo_url = |method: &str| {
             format!(
@@ -3753,8 +3761,57 @@ impl WasmMlsClient {
                  )",
                 &[(1, conversation_id), (2, &self.account_did)],
             ).map_err(|e| MLSError::Internal(e.to_string()))?;
+            let channel_policy_ctx = {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                let stored_binding = tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|meta| meta.workspace_binding);
+                let timeline_raw = tx.get_account_meta(
+                    &catbird_mls::workspaces::channel_role_timeline_key(conversation_id),
+                )?;
+                if is_channel || stored_binding.is_some() || timeline_raw.is_some() {
+                    let timeline = timeline_raw
+                        .and_then(|raw| {
+                            serde_json::from_str::<catbird_mls::workspaces::ChannelRoleTimeline>(
+                                &raw,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                    let fallback_policy = stored_binding
+                        .map(|b| b.post_policy)
+                        .unwrap_or(catbird_mls::metadata::ChannelPostPolicy::AllMembers);
+                    let stored_roster =
+                        crate::wasm_client_sync::stored_roster(tx, conversation_id)?;
+                    Some((timeline, fallback_policy, stored_roster))
+                } else {
+                    None
+                }
+            };
             let mut count = 0u32;
             for (row, evidence, _) in chosen_by_id.into_values() {
+                if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
+                {
+                    let fallback_role =
+                        chat_wire::active_roster_role(stored_roster.as_ref(), &row.sender_did);
+                    if matches!(
+                        timeline.evaluate_archived_post_at_seq(
+                            &row.sender_did,
+                            row.seq,
+                            fallback_policy,
+                            fallback_role,
+                        ),
+                        catbird_mls::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+                    ) {
+                        continue;
+                    }
+                }
                 let existing = tx.get_message(&row.message_id)?;
                 let gap_key =
                     chat_wire::undecryptable_evidence_key(conversation_id, &row.message_id);
@@ -3952,8 +4009,57 @@ impl WasmMlsClient {
                     .cmp(&b.seq)
                     .then_with(|| a.message_id.cmp(&b.message_id))
             });
+            let channel_policy_ctx = {
+                let is_channel = tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|k| k == "channel");
+                let stored_binding = tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|meta| meta.workspace_binding);
+                let timeline_raw = tx.get_account_meta(
+                    &catbird_mls::workspaces::channel_role_timeline_key(conversation_id),
+                )?;
+                if is_channel || stored_binding.is_some() || timeline_raw.is_some() {
+                    let timeline = timeline_raw
+                        .and_then(|raw| {
+                            serde_json::from_str::<catbird_mls::workspaces::ChannelRoleTimeline>(
+                                &raw,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                    let fallback_policy = stored_binding
+                        .map(|b| b.post_policy)
+                        .unwrap_or(catbird_mls::metadata::ChannelPostPolicy::AllMembers);
+                    let stored_roster =
+                        crate::wasm_client_sync::stored_roster(tx, conversation_id)?;
+                    Some((timeline, fallback_policy, stored_roster))
+                } else {
+                    None
+                }
+            };
             let mut count = 0u32;
             for ((row, evidence, _), write, gap_key) in &chosen {
+                if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
+                {
+                    let fallback_role =
+                        chat_wire::active_roster_role(stored_roster.as_ref(), &row.sender_did);
+                    if matches!(
+                        timeline.evaluate_archived_post_at_seq(
+                            &row.sender_did,
+                            row.seq,
+                            fallback_policy,
+                            fallback_role,
+                        ),
+                        catbird_mls::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+                    ) {
+                        continue;
+                    }
+                }
                 if *write {
                     tx.insert_message(row)?;
                     count = count.saturating_add(1);
@@ -5479,12 +5585,45 @@ impl WasmMlsClient {
         };
         // Page `labyrinth_queue` per conversation (`LIMIT 100` in `seq ASC` order) instead of
         // loading `usize::MAX` rows into WASM memory at once (`acf_a07ca74f`, `acf_bb2c3500`).
-        let queued_convos = match conversation_id {
+        let raw_queued_convos = match conversation_id {
             Some(cid) => vec![cid.to_owned()],
             None => db.backend().list_labyrinth_queue_conversations()?,
         };
-        if queued_convos.is_empty() {
+        if raw_queued_convos.is_empty() {
             return first_error.map_or(Ok(0), Err);
+        }
+        // Wave 3 Partridge v2: route `channel` conversations exclusively through
+        // `flush_channel_archive_v2_impl` (per-era owner shards + Archive Indexer, ZERO MEKs!).
+        let mut channel_flushed_total = 0u32;
+        let mut queued_convos = Vec::with_capacity(raw_queued_convos.len());
+        for cid in raw_queued_convos {
+            let is_channel = db
+                .backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(&cid))?
+                .is_some_and(|k| k == "channel");
+            if is_channel {
+                match self.flush_channel_archive_v2_impl(&cid).await {
+                    Ok(report) => {
+                        channel_flushed_total =
+                            channel_flushed_total.saturating_add(report.items_archived);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            } else {
+                queued_convos.push(cid);
+            }
+        }
+        if queued_convos.is_empty() {
+            if let Some(err) = first_error {
+                if channel_flushed_total == 0 {
+                    return Err(err);
+                }
+            }
+            return Ok(channel_flushed_total);
         }
         let (keys, _) = self.load_enrolled_signer_and_auth_gen()?;
         let public: [u8; 32] = keys
@@ -6170,6 +6309,7 @@ impl WasmMlsClient {
             reported_unrecognized_own_devices: Rc::clone(&self.reported_unrecognized_own_devices),
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
+            session_member_did: Rc::clone(&self.session_member_did),
         }
     }
 }

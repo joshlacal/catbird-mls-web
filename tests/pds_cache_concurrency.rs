@@ -170,10 +170,10 @@ impl MockPdsWorld {
 
     fn handle(&self, url_str: &str) -> String {
         use atproto_spaces::kem::encode_p256_did_key;
-        use atproto_spaces::tokens::SpaceSigningKey;
         use catbird_mls::labyrinth::repo_proof::{
             build_repo_proof_car_v1, encode_atproto_json_record_dagcbor,
         };
+        use labyrinth::store::space::petrel_spaces::SigningKeyPair;
 
         let url = url::Url::parse(url_str).unwrap();
         if url.host_str() == Some("plc.directory") {
@@ -236,10 +236,10 @@ impl MockPdsWorld {
                         .to_string();
                 };
                 let (_, dagcbor) = encode_atproto_json_record_dagcbor(&rec.value).unwrap();
-                let sk = SpaceSigningKey::from_p256_secret(
-                    &pds_repo_key(&did, self.key_gen(&did)),
-                    "#atproto",
-                );
+                let sk = SigningKeyPair::from_p256_bytes(
+                    &pds_repo_key(&did, self.key_gen(&did)).to_bytes(),
+                )
+                .unwrap();
                 let rev_seq = rec
                     .rev_override
                     .unwrap_or_else(|| self.did_repo_rev.get(&did).copied().unwrap_or(1));

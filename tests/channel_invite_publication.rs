@@ -75,6 +75,17 @@ export function installPublicationFixture(group, space, rkey, record, owner) {
             const body = await request.json();
             if (body.group !== group || body.space !== space || !request.headers.has("dpop")) return invalid();
             state.grants++;
+            if (state.edit === "delegate") {
+                state.value.joinAccess = {
+                    $type: "blue.catbird.chat.channel#delegationAccess", approvalRequired: true
+                };
+            } else if (state.edit === "duplicate") {
+                state.duplicate = true;
+            } else if (state.grants === 2) {
+                // Simulate an edit by another client while this request is in flight.
+                state.value.order = 28;
+                state.value.newerClientField = {label: "keep this", flags: [true, false]};
+            }
             return reply({did: group, accessJwt: "fixture.group.write", pds: url.origin,
                 collections: [{collection}], expiresAt: "2030-01-01T00:00:00Z"});
         }
@@ -128,6 +139,18 @@ export function installRotationService(receipt, digest, repoOp, didDoc, sequence
                 return reply({revision:body.revision, enabled:true});
             case "blue.catbird.chat.replenishKeyPackages":
                 return reply({acceptedCount:body.keyPackages.length});
+            case "blue.catbird.chat.revokeInviteLink": {
+                const sequencerReceipt = JSON.parse(receipt(JSON.stringify({
+                    body,seq,control:true,sequencerDid:sequencer
+                })));
+                const entry = {$type:"blue.catbird.chat.defs#inviteLinkRevokedEntry",
+                    entryId:body.transitionId, conversationId:body.conversationId, seq,
+                    signedRequest:req.signedRequest,
+                    receivedAt:new Date(sequencerReceipt.issuedAtMs).toISOString(),
+                    sequencerReceipt};
+                state.revoked = body.inviteLinkId;
+                return reply({entry,coordinates:body.next});
+            }
             case "blue.catbird.chat.createInviteLink": {
                 state.creations++;
                 if (body.replaceInviteLinkId !== state.value.joinAccess.inviteLinkId ||
@@ -168,6 +191,7 @@ export function installRotationService(receipt, digest, repoOp, didDoc, sequence
     };
 }
 export function publicationRole(role) { publication.role = role; }
+export function editDuringGrant(edit) { publication.edit = edit; }
 export function publicationFixtureState() {
     return JSON.stringify(publication);
 }
@@ -183,7 +207,16 @@ extern "C" {
         seq: u32,
     );
     fn publicationRole(role: &str);
+    fn editDuringGrant(edit: &str);
     fn publicationFixtureState() -> String;
+}
+
+fn mutation_digest() -> Closure<dyn Fn(String) -> String> {
+    Closure::<dyn Fn(String) -> String>::new(|body: String| {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let body = serde_json::from_str(&body).unwrap();
+        STANDARD.encode(common::receipt::control_mutation_digest(&body))
+    })
 }
 
 fn pending() -> Option<String> {
@@ -356,13 +389,128 @@ async fn retry_channel_publication_after_reopen_without_another_rotation() {
     }
     assert!(pending().is_none());
     let result = state();
-    assert_eq!(result["reads"], 2);
+    assert_eq!(result["reads"], 4);
     assert_eq!(result["grants"], 2);
     assert_eq!(result["attempts"], json!([NEW, NEW]));
     assert_eq!(result["value"]["topic"], "Changed before retry");
+    assert_eq!(result["value"]["order"], 28);
+    assert_eq!(
+        result["value"]["newerClientField"],
+        json!({"label":"keep this","flags":[true,false]})
+    );
     assert_eq!(result["value"]["joinAccess"]["inviteLinkId"], NEW);
     assert_eq!(result["value"]["joinAccess"]["mode"], "approvalRequired");
     assert!(result["value"]["joinAccess"]["inviteSecret"] == URL_SAFE_NO_PAD.encode([7; 32]));
+}
+
+#[wasm_bindgen_test]
+async fn revoking_an_unpublished_replacement_retires_the_retry_across_reopen() {
+    use wasm_bindgen::JsCast as _;
+    let _guard = RestoreFetch::capture();
+    let admin = common::client::did("revoke");
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    install_channel(&space, &admin);
+    let receipt = receipt_for_closure();
+    let digest = mutation_digest();
+    let repo = pds_repo_op_closure();
+    installRotationService(
+        receipt.as_ref().unchecked_ref(),
+        digest.as_ref().unchecked_ref(),
+        repo.as_ref().unchecked_ref(),
+        &jwk_did_doc_for(DS, 1..=1).to_string(),
+        DS,
+        4,
+    );
+    let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
+    SqliteConn::initialize_opfs().await.unwrap();
+    enroll_at_home(&admin, DEVICE, DS).await;
+    seed_channel(&space, &admin, PublicationState::WaitingForSpace);
+    let mut client = open_client_at_home(&admin, DEVICE, DS).await;
+    client
+        .cache_workspace_host_hint(
+            GROUP.into(),
+            "https://groups.example.com".into(),
+            "did:web:groups.example.com".into(),
+        )
+        .unwrap();
+    client
+        .auto_rotate_channel_invite_links_if_needed(CID.into())
+        .await
+        .expect_err("injected first write failure");
+    assert_eq!(state()["attempts"], json!([NEW]));
+    client
+        .revoke_invite_link(CID.into(), NEW.into())
+        .await
+        .unwrap();
+    client.close();
+    assert_eq!(state()["revoked"], NEW);
+    assert!(account_db(&admin)
+        .backend()
+        .get_account_meta(&local_invite_link_secret_key(NEW))
+        .unwrap()
+        .is_none());
+    let mut reopened = open_client_at_home(&admin, DEVICE, DS).await;
+    let links = reopened
+        .auto_rotate_channel_invite_links_if_needed(CID.into())
+        .await
+        .unwrap();
+    assert_eq!(js_sys::Array::from(&links).length(), 0);
+    assert_eq!(state()["creations"], 0);
+    assert_eq!(state()["attempts"], json!([NEW]));
+    assert_eq!(state()["grants"], 1);
+    reopened.close();
+    assert!(account_db(&admin)
+        .backend()
+        .get_account_meta(&channel_invite_auto_rotate_key(CID))
+        .unwrap()
+        .is_none());
+}
+
+#[wasm_bindgen_test]
+async fn recheck_space_after_grant_preserves_delegation_and_defers_ambiguous_writes() {
+    let _guard = RestoreFetch::capture();
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    let state = || serde_json::from_str::<Value>(&publicationFixtureState()).unwrap();
+    SqliteConn::initialize_opfs().await.unwrap();
+    seed_channel(&space, OWNER, PublicationState::WaitingForSpace);
+    let journal = pending().unwrap();
+    install_channel(&space, OWNER);
+    editDuringGrant("duplicate");
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    client
+        .cache_workspace_host_hint(
+            GROUP.into(),
+            "https://groups.example.com".into(),
+            "did:web:groups.example.com".into(),
+        )
+        .unwrap();
+    assert!(client
+        .auto_rotate_channel_invite_links_if_needed(CID.into())
+        .await
+        .is_err());
+    assert_eq!(state()["reads"], 2);
+    assert_eq!(state()["attempts"], json!([]));
+    client.close();
+    assert_eq!(pending().as_deref(), Some(journal.as_str()));
+
+    // On the next attempt a different administrator switches the channel to
+    // delegated access. Preserve their decision and retire the old journal.
+    install_channel(&space, OWNER);
+    editDuringGrant("delegate");
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    let links = client
+        .auto_rotate_channel_invite_links_if_needed(CID.into())
+        .await
+        .unwrap();
+    assert_eq!(js_sys::Array::from(&links).length(), 0);
+    assert_eq!(state()["reads"], 2);
+    assert_eq!(state()["attempts"], json!([]));
+    assert_eq!(
+        state()["value"]["joinAccess"],
+        json!({"$type":"blue.catbird.chat.channel#delegationAccess","approvalRequired":true})
+    );
+    client.close();
+    assert!(pending().is_none());
 }
 
 #[wasm_bindgen_test]
@@ -456,11 +604,7 @@ async fn threshold_rotation_survives_failed_publication_and_a_second_client_requ
     let _guard = RestoreFetch::capture();
     install_channel(&space, &admin);
     let receipt = receipt_for_closure();
-    let digest = Closure::<dyn Fn(String) -> String>::new(|body: String| {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let body = serde_json::from_str(&body).unwrap();
-        STANDARD.encode(common::receipt::control_mutation_digest(&body))
-    });
+    let digest = mutation_digest();
     let repo = pds_repo_op_closure();
     installRotationService(
         receipt.as_ref().unchecked_ref(),

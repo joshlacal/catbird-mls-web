@@ -21,6 +21,8 @@ struct ChannelTarget {
     host_did: String,
     binding: WorkspaceBinding,
     record: ChannelRecord,
+    // Keep the original fields for clients that understand newer channel data.
+    raw_record: Vec<u8>,
 }
 
 fn published_link(record: &ChannelRecord) -> Option<&str> {
@@ -110,17 +112,32 @@ impl WasmMlsClient {
                 (host.host_origin, host.host_did)
             }
         };
-        let (rkey, record) = self
-            .ws_read_channels_in_space(
+        let mut matches = self
+            .ws_list_space_records(
                 &host_origin,
                 &host_did,
                 &binding.group_did,
                 &binding.channel_space_uri,
+                Some(CHANNEL_COLLECTION),
             )
             .await?
             .into_iter()
-            .find(|(key, _)| *key == binding.channel_rkey)
+            .filter(|entry| {
+                entry_authored_by_group(entry, &binding.group_did)
+                    && extract_rkey_from_at_uri(&entry.uri) == Some(binding.channel_rkey.as_str())
+            });
+        let entry = matches
+            .next()
             .ok_or_else(|| MLSError::InvalidState("channel Space record is missing".into()))?;
+        if matches.next().is_some() {
+            return Err(MLSError::InvalidState(
+                "ambiguous channel Space record".into(),
+            ));
+        }
+        let raw_record = petrel_core::to_json(&entry.value)
+            .map_err(|e| MLSError::Internal(format!("encode channel JSON: {e}")))?;
+        let record: ChannelRecord = serde_json::from_slice(&raw_record)
+            .map_err(|e| MLSError::InvalidState(format!("decode channel record: {e}")))?;
         let status = verify_two_way_workspace_binding(
             cid,
             &seq,
@@ -129,7 +146,7 @@ impl WasmMlsClient {
             WorkspaceSpaceRecordObservation::Found {
                 group_did: &binding.group_did,
                 channel_space_uri: &binding.channel_space_uri,
-                channel_rkey: &rkey,
+                channel_rkey: &binding.channel_rkey,
                 record_conversation_id: &record.conversation_id,
                 record_sequencer_did: &record.sequencer_did,
             },
@@ -144,6 +161,7 @@ impl WasmMlsClient {
             host_did,
             binding,
             record,
+            raw_record,
         })
     }
 
@@ -248,33 +266,56 @@ impl WasmMlsClient {
         target: &mut ChannelTarget,
         pair: &Publication,
     ) -> Result<bool, MLSError> {
+        // Avoid requesting a grant for a revoked or superseded replacement.
+        // The record is read again after the network calls below.
+        if !self.apply_channel_replacement(&mut target.record, pair)? {
+            self.clear_publication(&target.record.conversation_id, pair)?;
+            return Ok(false);
+        }
+        self.require_current_channel_manager(target).await?;
+        let grant = self
+            .ws_get_group_auth(
+                &target.host_origin,
+                &target.host_did,
+                &target.binding.group_did,
+                &target.binding.channel_space_uri,
+            )
+            .await?;
+        // Creating the link and obtaining a grant both yield to other editors.
+        // Refresh after both, then change only the access field. Space putRecord
+        // has no conditional-write parameter, so this cannot exclude a later edit.
+        let latest = self
+            .channel_publication_target(&target.record.conversation_id)
+            .await?;
+        if latest.host_origin != target.host_origin
+            || latest.host_did != target.host_did
+            || latest.binding != target.binding
+            || self
+                .pending_publication(&latest.record.conversation_id)?
+                .as_ref()
+                != Some(pair)
+        {
+            return Err(MLSError::InvalidState(
+                "channel invitation publication changed while awaiting grant".into(),
+            ));
+        }
+        *target = latest;
+        // The local roster can change while awaiting either host response.
+        self.require_active_group_for_invite_admin(&target.record.conversation_id)?;
         let changed = self.apply_channel_replacement(&mut target.record, pair)?;
-        let ChannelTarget {
-            host_origin,
-            host_did,
-            binding,
-            record,
-        } = &*target;
         if changed {
-            self.require_current_channel_manager(target).await?;
-            let grant = self
-                .ws_get_group_auth(
-                    host_origin,
-                    host_did,
-                    &binding.group_did,
-                    &binding.channel_space_uri,
-                )
-                .await?;
+            let mut value: Value = serde_json::from_slice(&target.raw_record)?;
+            value["joinAccess"] = serde_json::to_value(&target.record.join_access)?;
             self.ws_put_space_record_as_group(
                 &grant,
-                &binding.channel_space_uri,
+                &target.binding.channel_space_uri,
                 CHANNEL_COLLECTION,
-                &binding.channel_rkey,
-                &json!(record),
+                &target.binding.channel_rkey,
+                &value,
             )
             .await?;
         }
-        self.clear_publication(&record.conversation_id, pair)?;
+        self.clear_publication(&target.record.conversation_id, pair)?;
         Ok(changed)
     }
 

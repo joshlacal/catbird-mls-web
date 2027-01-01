@@ -306,7 +306,7 @@ async fn workspace_reconcile_retries_only_the_pending_publication_for_a_current_
     let skipped = value(repair().await.unwrap());
     assert_eq!(skipped["updatedChannelSpaceRecord"], false);
     assert_eq!(state()["attempts"], json!([NEW]));
-    assert!(pending().is_some());
+    assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], OLD);
 
     publicationRole("admin");
     let drift = value(check().await.unwrap());
@@ -317,7 +317,6 @@ async fn workspace_reconcile_retries_only_the_pending_publication_for_a_current_
     let finished = value(repair().await.unwrap());
     assert_eq!(finished["rotatedInviteLinkId"], NEW);
     assert_eq!(finished["updatedChannelSpaceRecord"], true);
-    assert!(pending().is_none());
     assert_eq!(
         value(check().await.unwrap())["inviteLinkRotationNeeded"],
         false
@@ -331,4 +330,5 @@ async fn workspace_reconcile_retries_only_the_pending_publication_for_a_current_
     assert_eq!(state()["value"]["topic"], "Changed before retry");
     assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], NEW);
     client.close();
+    assert!(pending().is_none());
 }

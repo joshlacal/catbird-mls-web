@@ -888,17 +888,20 @@ pub(crate) fn enqueue(
     Ok(true)
 }
 
-/// Enqueue an inbound peer witness copy while respecting the total `labyrinth_queue` ceiling
+/// Apply the authenticated policy in the same transaction as cursor advancement.
+/// Witness selection controls only the extra archive copy, never observation.
+/// Respect the total `labyrinth_queue` ceiling
 /// (`acf_a07ca74f`). When the witness ceiling is reached, records `unflushed_witness_floor_seq`
 /// so `I14` acknowledgement clamping never authorizes server pruning past the unarchived frame,
 /// without failing inbound `sync_conversation_entries`.
-pub(crate) fn enqueue_inbound_witness(
+pub(crate) fn observe_inbound_frame(
     tx: &crate::sqlite_conn::SqliteConn,
     payload: &QueuedLabyrinthArchivePayload,
+    should_witness: bool,
 ) -> Result<bool, MLSError> {
     let frame = ParsedArchiveFrame::parse(&payload.labyrinth_frame_json);
     observe_frame_parsed(tx, payload, &frame)?;
-    if !should_enqueue_parsed(tx, payload, &frame)? {
+    if !should_witness || !should_enqueue_parsed(tx, payload, &frame)? {
         return Ok(false);
     }
     let payload_bytes = serde_json::to_vec(payload)?;
@@ -936,4 +939,67 @@ pub(crate) fn enqueue_inbound_witness(
         created_at_ms: payload.created_at_ms,
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite_conn::SqliteConn;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn accepted_frame(frame: Value) -> QueuedLabyrinthArchivePayload {
+        QueuedLabyrinthArchivePayload {
+            version: 1,
+            message_id: "msg".into(),
+            conversation_id: "channel".into(),
+            group_id_hex: "00".into(),
+            epoch: 1,
+            expected_member_dids: vec![],
+            seq: 8,
+            sender_did: "did:plc:peer".into(),
+            sender_device_id: "device".into(),
+            sequencer_did: "did:web:chat.example".into(),
+            space_uri: None,
+            plaintext_json: frame.to_string(),
+            labyrinth_frame_json: frame.to_string(),
+            mls_ciphertext_b64: String::new(),
+            frame_nonce_b64: None,
+            sequencer_receipt_json: None,
+            original_sender_attestation_json: None,
+            created_at_ms: 12,
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn non_witness_honors_opt_out_without_queuing_a_copy() {
+        for frame in [
+            json!({"version":1,"messageType":"system","backupPolicy":1,"noBackup":true,"historyBackupChange":false}),
+            json!({"version":1,"messageType":"text","text":"private","noBackup":true}),
+        ] {
+            let tx = SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
+            let payload = accepted_frame(frame);
+            let cid = &payload.conversation_id;
+            assert!(current_enabled(&tx, cid).unwrap());
+            assert!(!observe_inbound_frame(&tx, &payload, false).unwrap());
+            assert!(enabled_at_seq(&tx, cid, payload.seq - 1).unwrap());
+            assert!(!enabled_at_seq(&tx, cid, payload.seq).unwrap());
+            let outgoing = stamp_outgoing(&tx, cid, r#"{"text":"later"}"#).unwrap();
+            assert!(is_frame_no_backup(&outgoing));
+            assert_eq!(tx.labyrinth_queue_usage().unwrap(), (0, 0));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn witness_selection_only_controls_eligible_copies() {
+        for selected in [false, true] {
+            let tx = SqliteConn::open_in_memory(&"00".repeat(32)).unwrap();
+            let payload = accepted_frame(json!({"messageType":"text","text":"ordinary"}));
+            assert_eq!(
+                observe_inbound_frame(&tx, &payload, selected).unwrap(),
+                selected
+            );
+            assert!(current_enabled(&tx, &payload.conversation_id).unwrap());
+            assert_eq!(tx.labyrinth_queue_usage().unwrap().0, usize::from(selected));
+        }
+    }
 }

@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod invite_rotation;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use petrel_core::{Did, Handle, SpaceRef};
@@ -3432,7 +3434,7 @@ mod tests {
     const GROUP: &str = "did:plc:group123456789012345678";
     const CHANNEL: &str = "11111111-2222-4333-8444-555555555555";
 
-    fn test_client() -> WasmMlsClient {
+    pub(super) fn test_client() -> WasmMlsClient {
         WasmMlsClient::open_in_memory_for_test(
             "did:plc:alice123456789012345678".into(),
             "00000000-0000-4000-8000-000000000001".into(),

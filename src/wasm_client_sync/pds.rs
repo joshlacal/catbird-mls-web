@@ -46,6 +46,19 @@ enum DeclarationReadError {
     Invalid(MLSError),
 }
 
+/// A busy or failing PDS proves nothing about a device, so its answer is retried later instead of
+/// counting as a failed proof.
+fn refuse_transient_pds_status(status: u16, op: &str) -> Result<(), MLSError> {
+    if matches!(status, 408 | 429) || status >= 500 {
+        return Err(MLSError::Transport {
+            message: format!("{op} returned transient HTTP {status}"),
+            retryable: true,
+            status: Some(status),
+        });
+    }
+    Ok(())
+}
+
 fn did_doc_cache_key(did: &str) -> String {
     format!("did_doc:{did}")
 }
@@ -386,7 +399,7 @@ impl WasmMlsClient {
         collection: &str,
         rkey: &str,
         record_entry: &Value,
-        atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        atproto_key: &petrel_crypto::PublicKey,
     ) -> Result<String, MLSError> {
         let expected_uri = format!("at://{did}/{collection}/{rkey}");
         let expected_cid = record_entry["cid"]
@@ -488,6 +501,10 @@ impl WasmMlsClient {
                 "sync.getRecord(at://{did}/{collection}/{rkey}) failed: {other}"
             )),
         })?;
+        refuse_transient_pds_status(
+            out.status,
+            &format!("sync.getRecord(at://{did}/{collection}/{rkey})"),
+        )?;
         if !(200..300).contains(&out.status) {
             return Err(MLSError::Cryptography(format!(
                 "sync.getRecord(at://{did}/{collection}/{rkey}) failed with HTTP {}",
@@ -641,6 +658,10 @@ impl WasmMlsClient {
                 if page_idx == 0 && allow_404_empty && status == 404 {
                     return Ok(Some(Vec::new()));
                 }
+                refuse_transient_pds_status(
+                    status,
+                    &format!("I4: PDS listRecords({did}, {collection})"),
+                )?;
                 return Err(MLSError::insufficient_permissions(format!(
                     "I4: PDS listRecords({did}, {collection}) returned HTTP {status}"
                 )));
@@ -740,7 +761,10 @@ impl WasmMlsClient {
                 ))
             })?
             .to_owned();
-        let atproto_key = parsed_doc.atproto_key;
+        let atproto_key = parsed_doc
+            .atproto_key
+            .as_ref()
+            .and_then(crate::wasm_util::repo_signing_key);
         #[cfg(not(test))]
         if atproto_key.is_none() {
             return Err(MLSError::Cryptography(format!(
@@ -916,7 +940,10 @@ impl WasmMlsClient {
                 ))
             })?
             .to_owned();
-        let atproto_key = parsed_doc.atproto_key;
+        let atproto_key = parsed_doc
+            .atproto_key
+            .as_ref()
+            .and_then(crate::wasm_util::repo_signing_key);
         #[cfg(not(test))]
         if atproto_key.is_none() {
             return Err(MLSError::Cryptography(format!(
@@ -1437,11 +1464,15 @@ impl WasmMlsClient {
                 )))
             })?
             .to_owned();
-        let atproto_key = doc.atproto_key.ok_or_else(|| {
-            DeclarationReadError::Invalid(MLSError::Cryptography(format!(
-                "no #atproto repository signing key in the DID document of `{did}`"
-            )))
-        })?;
+        let atproto_key = doc
+            .atproto_key
+            .as_ref()
+            .and_then(crate::wasm_util::repo_signing_key)
+            .ok_or_else(|| {
+                DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                    "no #atproto repository signing key in the DID document of `{did}`"
+                )))
+            })?;
         let url = format!(
             "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={DECLARATION_COLLECTION}&rkey={DECLARATION_RKEY}",
             pds.trim_end_matches('/'),
@@ -1512,11 +1543,15 @@ impl WasmMlsClient {
                             "malformed DID document for `{did}`: {e}"
                         )))
                     })?;
-                    let refreshed_key = refreshed_doc.atproto_key.ok_or_else(|| {
-                        DeclarationReadError::Invalid(MLSError::Cryptography(format!(
-                            "no #atproto repository signing key in the DID document of `{did}`"
-                        )))
-                    })?;
+                    let refreshed_key = refreshed_doc
+                        .atproto_key
+                        .as_ref()
+                        .and_then(crate::wasm_util::repo_signing_key)
+                        .ok_or_else(|| {
+                            DeclarationReadError::Invalid(MLSError::Cryptography(format!(
+                                "no #atproto repository signing key in the DID document of `{did}`"
+                            )))
+                        })?;
                     catbird_mls::labyrinth::repo_proof::verify_car_record_proof_with_rev(
                         &body,
                         did,

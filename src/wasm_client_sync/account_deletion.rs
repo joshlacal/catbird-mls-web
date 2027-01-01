@@ -129,7 +129,7 @@ impl WasmMlsClient {
     ) -> Option<Vec<u8>> {
         let doc = atproto_spaces::did_resolver::DidDocument::parse_json(did, document).ok()?;
         let endpoint = doc.pds_endpoint().ok()?;
-        let key = doc.atproto_key.as_ref()?;
+        let key = crate::wasm_util::repo_signing_key(doc.atproto_key.as_ref()?)?;
         let current = self
             .fetch_pds_record_car_wasm(
                 endpoint,
@@ -141,7 +141,7 @@ impl WasmMlsClient {
             .await
             .ok()?;
         let rev = catbird_mls::labyrinth::repo_proof::verify_reanchored_record(
-            historical, &current, did, collection, device, key,
+            historical, &current, did, collection, device, &key,
         )
         .ok()?;
         self.observe_pds_repo_rev_floor_wasm(did, &rev, collection)

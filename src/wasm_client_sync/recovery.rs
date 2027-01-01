@@ -35,30 +35,14 @@ pub(super) fn build_join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-/// Stage the MLS Welcome message `welcome` against `provider`, with the bytes of its GroupInfo's
-/// recovery state attestation ([`chat_wire::ROSTER_ATTESTATION_EXTENSION_TYPE`]) if present.
-/// Staging verifies the GroupInfo signature over them under the Welcome sender's leaf
-/// (`StagedWelcome::welcome_sender`).
+/// Convenience wrapper for inline-tree Welcomes.
+#[cfg(test)]
 pub(super) fn stage_welcome<P: OpenMlsProvider>(
     provider: &P,
     welcome: &[u8],
     operation_secs: u64,
 ) -> Result<(StagedWelcome, Option<Vec<u8>>), MLSError> {
-    let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact(welcome)
-        .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?
-        .extract()
-    else {
-        return Err(MLSError::Cryptography("not a Welcome".into()));
-    };
-    catbird_mls::sim_hooks::build_staged_welcome_with_extension_at(
-        provider,
-        &build_join_config(),
-        welcome,
-        None,
-        operation_secs,
-        Some(chat_wire::ROSTER_ATTESTATION_EXTENSION_TYPE),
-    )
-    .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))
+    stage_welcome_with_tree(provider, welcome, None, operation_secs)
 }
 
 pub(super) fn require_browser_welcome_receipt_inputs(
@@ -90,12 +74,12 @@ struct RecoveryWelcomeInput<'a> {
 }
 
 /// Inputs for verifying an optional `admissionProof` on a leaf recovery add request.
-struct AdmissionProofCheck<'a> {
-    authorization: &'a Value,
-    requester_did: &'a str,
-    requester_device_id: &'a str,
-    requester_key: &'a [u8],
-    group_leaves_with_keys: &'a [(String, String, [u8; 32])],
+pub(crate) struct AdmissionProofCheck<'a> {
+    pub(crate) authorization: &'a Value,
+    pub(crate) requester_did: &'a str,
+    pub(crate) requester_device_id: &'a str,
+    pub(crate) requester_key: &'a [u8],
+    pub(crate) group_leaves_with_keys: &'a [(String, String, [u8; 32])],
 }
 
 impl WasmMlsClient {
@@ -128,6 +112,11 @@ impl WasmMlsClient {
             return Ok(());
         }
         let db = self.require_db_mls()?;
+        let holds_leaf = state["leaves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let key = chat_wire::own_leaf_recovery_key(cid);
         let now = now_ms();
         let record = db
@@ -135,16 +124,23 @@ impl WasmMlsClient {
             .get_account_meta(&key)?
             .map(|raw| serde_json::from_str::<Value>(&raw))
             .transpose()?;
-        if record
-            .is_some_and(|record| chat_wire::own_leaf_recovery_open(&record, &current, cid, now))
-        {
+        let is_channel = state
+            .get("conversationKind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == "channel")
+            || db
+                .backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                .as_deref()
+                == Some("channel");
+        if record.is_some_and(|record| {
+            !chat_wire::own_leaf_recovery_superseded_by_own_leaf(&record, holds_leaf)
+                && chat_wire::own_leaf_recovery_open_for_kind(
+                    &record, &current, cid, now, is_channel,
+                )
+        }) {
             return Ok(());
         }
-        let holds_leaf = state["leaves"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let recovery_kind = if holds_leaf { "replace" } else { "add" };
         let own_admission_proof: Option<Value> = if recovery_kind == "add" {
             db.backend()
@@ -184,14 +180,89 @@ impl WasmMlsClient {
                 &current,
             )?,
             Err(error) => match refusal_code(&error).as_deref() {
-                Some("LeafRecoveryAlreadyOpen") => {
-                    json!({ "boundCoordinate": current, "expiresAtMs": now + 300_000 })
-                }
+                Some("LeafRecoveryAlreadyOpen") => json!({
+                    "boundCoordinate": current,
+                    "recoveryKind": recovery_kind,
+                    "expiresAtMs": now + 300_000,
+                }),
                 Some("StaleCoordinates") => return Ok(()),
                 _ => return Err(error),
             },
         };
         db.write_tx(|tx| tx.put_account_meta(&key, &record.to_string(), now))
+    }
+
+    /// The roster a Welcome sequenced at `transition_seq` attested as `expected_hash`, when the
+    /// current one has moved on since. Candidates come from the current roster, the Welcome's own
+    /// members and the entries after it; only one that hashes to `expected_hash` is returned.
+    async fn attested_roster_before_later_changes(
+        &self,
+        session: &SyncSessionContext<'_>,
+        cid: &str,
+        transition_seq: i64,
+        current: &Value,
+        welcome_dids: &BTreeSet<String>,
+        expected_hash: &[u8],
+    ) -> Option<Value> {
+        use crate::wasm_channel_scaling::{
+            roster_before_entries, roster_matches_hash, roster_with_attested_roles,
+            roster_with_exact_members,
+        };
+        let members_only = roster_with_exact_members(current, welcome_dids);
+        if roster_matches_hash(&members_only, expected_hash) {
+            return Some(members_only);
+        }
+        let later = self
+            .ds_signed_get(
+                session.session_token,
+                session.canonical_dev_id,
+                "blue.catbird.chat.getEntries",
+                &[
+                    ("actorDeviceId", session.canonical_dev_id),
+                    ("afterSeq", &transition_seq.to_string()),
+                    ("conversationId", cid),
+                    ("limit", "100"),
+                ],
+                session.signer,
+            )
+            .await
+            .ok()?;
+        let entries = later["entries"].as_array().map_or(&[][..], Vec::as_slice);
+        let (earlier, unknown_roles) = roster_before_entries(current, entries, welcome_dids);
+        roster_with_attested_roles(earlier, &unknown_roles, expected_hash)
+    }
+
+    /// Ask for a new Welcome, when the pending one can no longer be checked against the roster.
+    async fn request_welcome_repair(
+        &self,
+        session: &SyncSessionContext<'_>,
+        cid: &str,
+    ) -> Result<(), MLSError> {
+        tracing::warn!(
+            conversation_id = cid,
+            "the roster moved on before this Welcome was joined; asking for a new leaf"
+        );
+        let response = self
+            .ds_signed_get(
+                session.session_token,
+                session.canonical_dev_id,
+                "blue.catbird.chat.getConversationState",
+                &[
+                    ("actorDeviceId", session.canonical_dev_id),
+                    ("conversationId", cid),
+                ],
+                session.signer,
+            )
+            .await?;
+        self.ensure_own_leaf_recovery(
+            session.session_token,
+            session.canonical_dev_id,
+            session.signer,
+            session.auth_gen,
+            cid,
+            response.get("state").unwrap_or(&response),
+        )
+        .await
     }
 
     /// This device's pending Welcomes ([`Self::join_pending_welcome`]); `welcomed` collects the
@@ -473,6 +544,7 @@ impl WasmMlsClient {
     /// sender is exactly the fulfiller's leaf ([`chat_wire::attested_roster`]). Its history policy
     /// is accepted only after the signed fulfillment, next coordinate and sequencer receipt
     /// verify; an absent or malformed policy fails closed OFF. Returns `next`, for acknowledgement.
+    #[allow(clippy::too_many_arguments)]
     async fn join_recovery_welcome(
         &self,
         session: &SyncSessionContext<'_>,
@@ -514,30 +586,191 @@ impl WasmMlsClient {
             .get(0)
             .filter(|entry| {
                 entry["seq"] == transition_seq
-                    && chat_wire::signed_entry_kind(entry)
-                        .is_ok_and(|kind| kind == SignedMutationKind::LeafRecoveryFulfillment)
+                    && chat_wire::signed_entry_kind(entry).is_ok_and(|kind| {
+                        matches!(
+                            kind,
+                            SignedMutationKind::LeafRecoveryFulfillment
+                                | SignedMutationKind::BatchMembershipFulfillment
+                        )
+                    })
             })
-            .ok_or_else(|| refused("no leafRecoveryFulfillmentEntry at its transitionSeq"))?;
+            .ok_or_else(|| {
+                refused(
+                    "no leafRecoveryFulfillmentEntry or batchMembershipFulfillmentEntry at its transitionSeq",
+                )
+            })?;
+        let fulfillment_kind = chat_wire::signed_entry_kind(entry)?;
         let signed = &entry["signedRequest"];
         let fulfiller_did = signed["body"]["actorDid"].as_str().unwrap_or_default();
         let fulfiller_device = signed["body"]["actorDeviceId"].as_str().unwrap_or_default();
         let fulfiller_leaf = format!("{fulfiller_did}#{fulfiller_device}").into_bytes();
+        let w_env = view
+            .get("welcome")
+            .filter(|v| v.is_object())
+            .unwrap_or(view);
+        let metadata_author_did = signed
+            .pointer("/body/metadataSnapshot/authorProof/authorDid")
+            .and_then(Value::as_str);
+        let metadata_author_device = signed
+            .pointer("/body/metadataSnapshot/authorProof/authorDeviceId")
+            .and_then(Value::as_str);
+
+        let db = self.require_db_mls()?;
+        let is_channel = fulfillment_kind == SignedMutationKind::BatchMembershipFulfillment
+            || view.get("conversationKind").and_then(Value::as_str) == Some("channel")
+            || w_env.get("conversationKind").and_then(Value::as_str) == Some("channel")
+            || db
+                .backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                .as_deref()
+                == Some("channel")
+            || db
+                .backend()
+                .get_account_meta(&format!("expected_channel_binding:{cid}"))?
+                .is_some();
+
+        // Out-of-band `RatchetTree` check (`Spec §6.2 #1`): inspect GroupInfo inside a read-only
+        // overlay (zero OPFS mutation). When extension `2` is omitted (all `channel` Welcomes and
+        // trees >128 KiB), fetch binary TLS tree via `blue.catbird.chat.getRatchetTree`; OpenMLS
+        // checks `tree_hash(fetched) == GroupContext.tree_hash` fail-closed before installing (`O8`).
+        let oob_tree_info = {
+            let overlay = KvWriteOverlay::new(db.backend());
+            let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+            if let Some(old_row) = retired {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+            }
+            let MlsMessageBodyIn::Welcome(welcome_peek) =
+                MlsMessageIn::tls_deserialize_exact(welcome_bytes)
+                    .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?
+                    .extract()
+            else {
+                return Err(MLSError::Cryptography("not a Welcome".into()));
+            };
+            catbird_mls::sim_hooks::peek_welcome_oob_ratchet_tree_info(
+                &provider,
+                &build_join_config(),
+                welcome_peek,
+            )
+            .map_err(|e| MLSError::Cryptography(format!("peek Welcome OOB tree info: {e:?}")))?
+        };
+        let oob_ratchet_tree = if !oob_tree_info.has_inline_ratchet_tree {
+            let gen_hint = signed
+                .pointer("/body/next/generation")
+                .or_else(|| w_env.pointer("/coordinates/generation"))
+                .or_else(|| view.pointer("/coordinates/generation"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Some(
+                self.fetch_out_of_band_ratchet_tree(
+                    session_token,
+                    cid,
+                    gen_hint,
+                    oob_tree_info.epoch,
+                    &oob_tree_info.tree_hash,
+                    canonical_dev_id,
+                    signer,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         let mut candidate_dids: BTreeMap<String, ()> = BTreeMap::new();
-        chat_wire::collect_dids_from_json(view, &mut candidate_dids);
-        chat_wire::collect_dids_from_json(entry, &mut candidate_dids);
-        candidate_dids.insert(self.account_did.clone(), ());
-        let db = self.require_db_mls()?;
+        if is_channel {
+            // Scheduled `D-1` (`Spec §6.4 #4`): on `channel`, synchronously verify ONLY own DID,
+            // fulfiller DID, and `metadataAuthorProof` admin DID — never trigger a 1,000-PDS storm.
+            candidate_dids.insert(self.account_did.clone(), ());
+            if !fulfiller_did.is_empty() {
+                candidate_dids.insert(fulfiller_did.to_owned(), ());
+            }
+            if let Some(adid) = metadata_author_did {
+                candidate_dids.insert(adid.to_owned(), ());
+            }
+        } else {
+            chat_wire::collect_dids_from_json(view, &mut candidate_dids);
+            chat_wire::collect_dids_from_json(entry, &mut candidate_dids);
+            candidate_dids.insert(self.account_did.clone(), ());
+        }
         // Staged over `KvWriteOverlay`: OpenMLS's one-time KeyPackageBundle deletion never
         // reaches `openmls_kv` before the fulfillment verifies.
-        let (fulfiller_key, attestation, leaf_dids) = stage_recovery_welcome_in_overlay(
-            db.backend(),
-            welcome_bytes,
-            operation_secs,
-            retired,
-            &fulfiller_leaf,
-            &mut candidate_dids,
-        )?;
+        let (
+            fulfiller_key,
+            attestation,
+            ff03_transfer_bytes,
+            leaf_dids,
+            leaf_count_in_tree,
+            recipient_ref_bytes,
+        ) = {
+            let overlay = KvWriteOverlay::new(db.backend());
+            let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+            if let Some(old_row) = retired {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+            }
+            let MlsMessageBodyIn::Welcome(ref_welcome) =
+                MlsMessageIn::tls_deserialize_exact(welcome_bytes)
+                    .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?
+                    .extract()
+            else {
+                return Err(MLSError::Cryptography("not a Welcome".into()));
+            };
+            let [welcome_recipient] = ref_welcome.secrets() else {
+                return Err(MLSError::Cryptography(
+                    "recovery Welcome must address one device".into(),
+                ));
+            };
+            let recipient_ref_bytes = welcome_recipient.new_member().as_slice().to_vec();
+            let (staged, attestation, ff03_ext) = stage_welcome_with_tree_and_ff03(
+                &provider,
+                welcome_bytes,
+                oob_ratchet_tree.clone(),
+                operation_secs,
+            )?;
+            let mut fulfiller_key = None;
+            let mut leaf_dids = Vec::new();
+            let mut leaf_count_in_tree = 0u32;
+            for member in staged.members() {
+                leaf_count_in_tree = leaf_count_in_tree.saturating_add(1);
+                let identity = member.credential.serialized_content();
+                if let Ok((did, _)) = chat_wire::parse_scoped_credential_did_device(identity) {
+                    if !is_channel {
+                        candidate_dids.insert(did.clone(), ());
+                    }
+                    leaf_dids.push(did);
+                }
+                if identity == fulfiller_leaf.as_slice() {
+                    fulfiller_key = Some(member.signature_key);
+                }
+            }
+            let fulfiller_key =
+                fulfiller_key.ok_or_else(|| refused("the fulfiller is no member of its group"))?;
+            let from_fulfiller = staged.welcome_sender().is_ok_and(|sender| {
+                sender.credential().serialized_content() == fulfiller_leaf.as_slice()
+                    && sender.signature_key().as_slice() == fulfiller_key.as_slice()
+            });
+            (
+                fulfiller_key,
+                attestation.filter(|_| from_fulfiller),
+                ff03_ext.filter(|_| from_fulfiller),
+                leaf_dids,
+                leaf_count_in_tree,
+                recipient_ref_bytes,
+            )
+        };
         let peer_map = self
             .verify_peer_device_keys_batch(session_token, candidate_dids.keys().cloned())
             .await?;
@@ -550,16 +783,50 @@ impl WasmMlsClient {
         }
         let (body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
             signed,
-            SignedMutationKind::LeafRecoveryFulfillment,
+            fulfillment_kind,
             &fulfiller_key,
         )?;
-        let next = chat_wire::fulfillment_welcome_next(
-            &body,
-            cid,
-            welcome_bytes,
-            &self.account_did,
-            canonical_dev_id,
-        )?;
+        let next = match fulfillment_kind {
+            SignedMutationKind::LeafRecoveryFulfillment => chat_wire::fulfillment_welcome_next(
+                &body,
+                cid,
+                welcome_bytes,
+                &self.account_did,
+                canonical_dev_id,
+            )?,
+            SignedMutationKind::BatchMembershipFulfillment => {
+                let (next, _, _) =
+                    catbird_mls::client::channel_scaling::verify_rebuilt_batch_welcome_components(
+                        welcome_bytes,
+                        &body,
+                        cid,
+                        &self.account_did,
+                        canonical_dev_id,
+                        Some(w_env),
+                    )?;
+                next
+            }
+            _ => return Err(refused("unsupported Welcome fulfillment kind")),
+        };
+        if let Some(own_raw) = db
+            .backend()
+            .get_account_meta(&chat_wire::own_leaf_recovery_key(cid))?
+        {
+            if let Ok(own) = serde_json::from_str::<Value>(&own_raw) {
+                let prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], None)?;
+                if chat_wire::own_recovery_welcome_conflicts_for_kind(
+                    &own,
+                    &body,
+                    &prior,
+                    &recipient_ref_bytes,
+                    is_channel,
+                ) {
+                    return Err(MLSError::Cryptography(
+                        "recovery Welcome differs from this device's request".into(),
+                    ));
+                }
+            }
+        }
         let generation = next["generation"].as_i64().unwrap_or_default();
         if retired.is_some_and(|row| generation < row.generation) {
             return Err(refused("joins a generation before the retired one"));
@@ -577,22 +844,96 @@ impl WasmMlsClient {
                 .ok()
                 .flatten()
         });
-        let roster = attestation
-            .as_deref()
-            .ok_or_else(|| refused("no roster attestation from the verified fulfiller"))
-            .and_then(|attestation| {
-                chat_wire::attested_roster(
-                    attestation,
+        let mut joined_member_count: Option<u32> = None;
+        let mut joined_leaf_count: Option<u32> = Some(leaf_count_in_tree);
+        let roster = match attestation.as_deref() {
+            Some(att) => match chat_wire::attested_roster_hash(att, cid, generation) {
+                Ok(Some(expected_hash)) => {
+                    use subtle::ConstantTimeEq as _;
+                    let complete = self
+                        .fetch_complete_conversation_roster_with_signer(
+                            session_token,
+                            cid,
+                            canonical_dev_id,
+                            signer,
+                        )
+                        .await?;
+                    let current_roster =
+                        catbird_mls::client::channel_scaling::roster_value_from_paginated_participants(
+                            &complete.participants,
+                        )?;
+                    let verified_roster = if complete
+                        .roster_hash
+                        .as_slice()
+                        .ct_eq(&expected_hash)
+                        .unwrap_u8()
+                        == 1
+                    {
+                        current_roster
+                    } else {
+                        let welcome_dids: BTreeSet<String> =
+                            std::iter::once(self.account_did.clone())
+                                .chain(leaf_dids.iter().cloned())
+                                .collect();
+                        let resolved = self
+                            .attested_roster_before_later_changes(
+                                session,
+                                cid,
+                                transition_seq,
+                                &current_roster,
+                                &welcome_dids,
+                                &expected_hash,
+                            )
+                            .await;
+                        match resolved {
+                            Some(roster) => roster,
+                            None => {
+                                let moved_on = complete.roster_version
+                                    > next["stateVersion"].as_i64().unwrap_or(0);
+                                if moved_on {
+                                    self.request_welcome_repair(session, cid).await?;
+                                }
+                                return Err(MLSError::Cryptography(
+                                    "O8: paginated getConversationRoster rosterHash differs from 0xFF01 attestation"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    };
+                    if !std::iter::once(self.account_did.as_str())
+                        .chain(leaf_dids.iter().map(String::as_str))
+                        .all(|did| chat_wire::roster_active(Some(&verified_roster), did))
+                    {
+                        return Err(MLSError::Cryptography(
+                            "O8: paginated roster is not consistent with joined MLS group leaves"
+                                .into(),
+                        ));
+                    }
+                    joined_member_count = Some(complete.member_count);
+                    joined_leaf_count = Some(complete.leaf_count.max(leaf_count_in_tree));
+                    Some(verified_roster)
+                }
+                Ok(None) => chat_wire::attested_roster(
+                    att,
                     cid,
                     generation,
                     &self.account_did,
                     &leaf_dids,
                 )
-            })
-            .inspect_err(|error| {
-                tracing::warn!(conversation_id = cid, %error, "joining without a verified roster")
-            })
-            .ok();
+                .inspect_err(|error| {
+                    tracing::warn!(conversation_id = cid, %error, "joining without a verified roster")
+                })
+                .ok(),
+                Err(error) => {
+                    tracing::warn!(conversation_id = cid, %error, "joining without a verified roster");
+                    None
+                }
+            },
+            None => {
+                tracing::warn!(conversation_id = cid, "joining without a verified roster");
+                None
+            }
+        };
         // A retired row keeps its pinned sequencer: the `I13` trust anchor no view replaces.
         let sequencer_did = retired
             .map(|row| row.sequencer_did.as_str())
@@ -607,23 +948,317 @@ impl WasmMlsClient {
             &request_digest,
         )
         .await?;
-        let commit_params = RecoveryWelcomeCommitParams {
-            cid,
-            welcome_bytes,
-            operation_secs,
-            retired,
-            peer_map: &peer_map,
-            next: &next,
-            body: &body,
-            transition_seq,
-            history_backup,
-            generation,
-            sequencer_did,
-            roster: roster.as_ref(),
-            attested_invite_links: attested_invite_links.as_deref(),
-            ts,
-        };
-        db.write_tx(|tx| commit_recovery_welcome_in_tx(tx, &commit_params))?;
+        db.write_tx(|tx| {
+            // Workstream C `C-Q1` (`openmls#2316`): stage final Welcome adoption strictly inside a
+            // copy-on-write `KvWriteOverlay`, committing the `KvWriteBatch` to OPFS SQLite ONLY
+            // after staging, `into_group`, `I4` / scheduled `D-1`, coordinate, metadata, and
+            // two-way workspace-binding checks succeed.
+            let overlay = KvWriteOverlay::new(tx);
+            let (
+                group_id,
+                group_epoch,
+                title,
+                decrypted_binding,
+                metadata_row_opt,
+                channel_d1_state,
+            ) = {
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
+                if let Some(old_row) = retired {
+                    if let Some(mut old_group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                            .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                    {
+                        old_group.delete(provider.storage()).map_err(|e| {
+                            MLSError::Internal(format!("delete retired group: {e:?}"))
+                        })?;
+                    }
+                }
+                let (staged, _) = stage_welcome_with_tree(
+                    &provider,
+                    welcome_bytes,
+                    oob_ratchet_tree.clone(),
+                    operation_secs,
+                )?;
+                let sender = staged
+                    .welcome_sender()
+                    .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
+                chat_wire::verify_leaf_pds_map_i4(
+                    sender.credential().serialized_content(),
+                    sender.signature_key().as_slice(),
+                    &peer_map,
+                )?;
+                let mut group = staged
+                    .into_group(&provider)
+                    .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
+                let mut channel_d1_state = is_channel.then(
+                    catbird_mls::client::channel_scaling::ChannelD1VerificationState::default,
+                );
+                for m in group.members() {
+                    let cred_pair = chat_wire::parse_scoped_credential_did_device(
+                        m.credential.serialized_content(),
+                    )
+                    .ok();
+                    let sync_required = !is_channel
+                        || cred_pair.as_ref().is_some_and(|(leaf_did, leaf_dev)| {
+                            *leaf_did == self.account_did
+                                || (*leaf_did == fulfiller_did && *leaf_dev == fulfiller_device)
+                                || (Some(leaf_did.as_str()) == metadata_author_did
+                                    && metadata_author_device.is_none_or(|d| d == leaf_dev))
+                        });
+                    if sync_required {
+                        chat_wire::verify_leaf_pds_map_i4(
+                            m.credential.serialized_content(),
+                            m.signature_key.as_slice(),
+                            &peer_map,
+                        )?;
+                        if let (Some(ref mut d1), Some((leaf_did, leaf_dev))) =
+                            (&mut channel_d1_state, &cred_pair)
+                        {
+                            d1.upsert_leaf(
+                                leaf_did,
+                                leaf_dev,
+                                m.signature_key.as_slice(),
+                                catbird_mls::client::channel_scaling::ChannelD1LeafStatus::Verified,
+                                ts,
+                            );
+                        }
+                    } else if let (Some(ref mut d1), Some((leaf_did, leaf_dev))) =
+                        (&mut channel_d1_state, &cred_pair)
+                    {
+                        d1.upsert_leaf(
+                            leaf_did,
+                            leaf_dev,
+                            m.signature_key.as_slice(),
+                            catbird_mls::client::channel_scaling::ChannelD1LeafStatus::Pending,
+                            ts,
+                        );
+                    }
+                }
+                chat_wire::require_coordinate_names_group(&next, &group, &provider)?;
+                let snapshot = &body["metadataSnapshot"];
+                let mut title = None;
+                let mut decrypted_binding: Option<catbird_mls::metadata::WorkspaceBinding> = None;
+                let mut decrypted_role_at_origin: Option<String> = None;
+                let mut metadata_decrypted = false;
+                let mut metadata_row_opt = None;
+                if let Some((m_epoch, m_ver, meta)) =
+                    chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snapshot)
+                {
+                    metadata_decrypted = true;
+                    let role_at_origin = chat_wire::metadata_snapshot_role_at_origin(snapshot);
+                    decrypted_role_at_origin = role_at_origin.map(str::to_owned);
+                    if let Some(ref binding) = meta.workspace_binding {
+                        catbird_mls::metadata::validate_workspace_binding(binding)?;
+                        if role_at_origin != Some("admin") {
+                            return Err(MLSError::NotAuthorized {
+                                reason: format!(
+                                    "UnverifiedWorkspaceBinding: Welcome metadata workspaceBinding authored by non-admin role `{}`",
+                                    role_at_origin.unwrap_or("<missing>")
+                                ),
+                            });
+                        }
+                    }
+                    decrypted_binding = meta.workspace_binding.clone();
+                    let row = chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, ts)?;
+                    title = row.title.clone();
+                    metadata_row_opt = Some(row);
+                }
+                let expected_key = format!("expected_channel_binding:{cid}");
+                if let Some(expected_raw) = tx.get_account_meta(&expected_key)? {
+                    if !metadata_decrypted {
+                        return Err(MLSError::NotAuthorized {
+                            reason: "UnverifiedWorkspaceBinding: Welcome omitted or failed to decrypt group metadata required to verify workspaceBinding".into(),
+                        });
+                    }
+                    let expected_val: Value = serde_json::from_str(&expected_raw)?;
+                    let exp_group_did = expected_val["groupDid"].as_str().unwrap_or_default();
+                    let exp_space_uri =
+                        expected_val["channelSpaceUri"].as_str().unwrap_or_default();
+                    let exp_rkey = expected_val["channelRkey"].as_str().unwrap_or_default();
+                    let exp_seq_did = expected_val["sequencerDid"].as_str().unwrap_or_default();
+                    let status = catbird_mls::metadata::verify_two_way_workspace_binding(
+                        cid,
+                        sequencer_did,
+                        decrypted_binding.as_ref(),
+                        decrypted_role_at_origin.as_deref(),
+                        catbird_mls::metadata::WorkspaceSpaceRecordObservation::Found {
+                            group_did: exp_group_did,
+                            channel_space_uri: exp_space_uri,
+                            channel_rkey: exp_rkey,
+                            record_conversation_id: cid,
+                            record_sequencer_did: exp_seq_did,
+                        },
+                    );
+                    if let catbird_mls::metadata::WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                        reason,
+                    } = status
+                    {
+                        return Err(MLSError::NotAuthorized {
+                            reason: format!("UnverifiedWorkspaceBinding: {reason}"),
+                        });
+                    }
+                }
+                (
+                    group.group_id().as_slice().to_vec(),
+                    group.epoch().as_u64() as i64,
+                    title,
+                    decrypted_binding,
+                    metadata_row_opt,
+                    channel_d1_state,
+                )
+            };
+            // All Welcome staging, I4/D-1, coordinate, and two-way binding checks passed:
+            // atomically commit the OpenMLS KV overlay now.
+            overlay.into_batch().apply(tx)?;
+            wasm_archive_policy::accept_recovery_attestation(
+                tx,
+                cid,
+                transition_seq,
+                history_backup,
+                ts,
+            )?;
+            if let Some(row) = metadata_row_opt {
+                tx.upsert_group_metadata(&row)?;
+                tx.put_account_meta(
+                    &format!("metadata_snapshot_json:{cid}"),
+                    &body["metadataSnapshot"].to_string(),
+                    ts,
+                )?;
+            }
+            let expected_key = format!("expected_channel_binding:{cid}");
+            if tx.get_account_meta(&expected_key)?.is_some() {
+                tx.delete_account_meta(&expected_key)?;
+            }
+            if let Some(ref d1) = channel_d1_state {
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_d1_state_key(cid),
+                    &serde_json::to_string(d1)?,
+                    ts,
+                )?;
+            }
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: cid.to_string(),
+                group_id: group_id.clone(),
+                generation,
+                epoch: group_epoch,
+                last_seq: transition_seq,
+                sequencer_did: sequencer_did.to_string(),
+                space_uri: Some(crate::wasm_client::conversation_space_uri(
+                    sequencer_did,
+                    cid,
+                    generation,
+                )),
+                title,
+                unread_count: retired.map_or(0, |row| row.unread_count),
+                updated_at_ms: ts,
+            })?;
+            match &roster {
+                Some(roster) => store_roster(tx, cid, roster, ts)?,
+                None => clear_roster_baseline(tx, cid)?,
+            }
+            let is_channel_convo = is_channel
+                || decrypted_binding.is_some()
+                || tx
+                    .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                    .is_some_and(|k| k == "channel");
+            if is_channel_convo {
+                tx.put_account_meta(
+                    &crate::security_policy::conversation_kind_key(cid),
+                    "channel",
+                    ts,
+                )?;
+                let ff01_era = attestation.as_deref().and_then(|att| {
+                    chat_wire::attested_channel_era(att, cid, generation)
+                        .ok()
+                        .flatten()
+                });
+                let has_sibling_add_or_replace = body
+                    .pointer("/manifest/leafChanges")
+                    .and_then(Value::as_array)
+                    .is_some_and(|changes| {
+                        changes.iter().any(|ch| {
+                            ch.get("$type").and_then(Value::as_str)
+                                == Some("blue.catbird.chat.defs#removeLeaf")
+                        })
+                    });
+                let has_join_add = !has_sibling_add_or_replace
+                    && (ff03_transfer_bytes.is_some()
+                        || fulfillment_kind == SignedMutationKind::BatchMembershipFulfillment
+                        || body.get("recoveryRequestId").is_some());
+                let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
+                if let Ok(Some(joined_group)) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+                {
+                    crate::wasm_channel_archive::ingest_channel_welcome_archive_state_tx(
+                        tx,
+                        &joined_group,
+                        &provider,
+                        cid,
+                        generation.max(0) as u64,
+                        transition_seq,
+                        decrypted_binding.as_ref().map(
+                            catbird_mls::client::channel_archive::ChannelHistoryVisibilityDto::from_binding,
+                        ),
+                        has_join_add,
+                        has_sibling_add_or_replace,
+                        ff01_era.as_ref(),
+                        ff03_transfer_bytes.as_deref(),
+                        &self.account_did,
+                        ts,
+                    )?;
+                }
+                if let Some(ref roster) = roster {
+                    record_roster_roles_in_timeline(tx, cid, transition_seq, roster, ts)?;
+                }
+                if let Some(mc) = joined_member_count {
+                    tx.put_account_meta(
+                        &catbird_mls::client::channel_scaling::channel_member_count_key(cid),
+                        &mc.to_string(),
+                        ts,
+                    )?;
+                }
+                if let Some(lc) = joined_leaf_count {
+                    tx.put_account_meta(
+                        &catbird_mls::client::channel_scaling::channel_leaf_count_key(cid),
+                        &lc.to_string(),
+                        ts,
+                    )?;
+                }
+                // Schedule 24h jittered join self-update (`Spec §6.3 #4`).
+                let join_delay = catbird_mls::client::channel_scaling::compute_join_self_update_delay_ms(
+                    cid,
+                    generation,
+                    canonical_dev_id,
+                );
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_join_self_update_due_key(
+                        cid, generation,
+                    ),
+                    &ts.saturating_add(join_delay).to_string(),
+                    ts,
+                )?;
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_last_path_update_ms_key(cid),
+                    &ts.to_string(),
+                    ts,
+                )?;
+                tx.put_account_meta(
+                    &catbird_mls::client::channel_scaling::channel_own_sent_since_update_key(cid),
+                    "0",
+                    ts,
+                )?;
+            }
+            if let Some(ref binding) = decrypted_binding {
+                record_post_policy_in_timeline(tx, cid, transition_seq, binding.post_policy, ts)?;
+            }
+            let invite_link_baseline = VerifiedInviteLinkTable::from_baseline(
+                attested_invite_links.clone().unwrap_or_default(),
+            )?;
+            store_invite_links(tx, cid, &invite_link_baseline, ts)?;
+            // The fulfillment answered this device's own request.
+            tx.delete_account_meta(&chat_wire::own_leaf_recovery_key(cid))?;
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next.to_string(), ts)
+        })?;
         if let Some(old_row) = retired {
             self.evict_epoch_roster_cache(&old_row.group_id);
         }
@@ -712,8 +1347,29 @@ impl WasmMlsClient {
             session_token,
             canonical_dev_id,
             signer,
-            ..
+            auth_gen,
         } = *session;
+        // Channel scaling path (`Spec §6.3 #1–#3`): batch up to 64 recoveries/leaves per Commit,
+        // strictly separating `joinAdd` from `add`/`replace`/`leave`, with deterministic jitter.
+        if target_request_id.is_none()
+            && self
+                .require_db_mls()?
+                .backend()
+                .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+                .as_deref()
+                == Some("channel")
+        {
+            return self
+                .fulfill_channel_membership_batches_with_state(
+                    session_token,
+                    canonical_dev_id,
+                    signer,
+                    auth_gen,
+                    cid,
+                    preloaded_state,
+                )
+                .await;
+        }
         // Generation-scoped `joinAdd` fulfillments can burst (e.g. a group link shared in a
         // thread). Fulfill them sequentially so each Welcome carries the updated MLS tree,
         // bounded to 20 per sync pass so no single group starves others (`Spec §5.5`).
@@ -793,11 +1449,15 @@ impl WasmMlsClient {
                 ))
             })?
             .to_owned();
-        let atproto_key = parsed_doc.atproto_key.ok_or_else(|| {
-            MLSError::Cryptography(format!(
-                "S2b missing #atproto key in DID document for `{target_did}`"
-            ))
-        })?;
+        let atproto_key = parsed_doc
+            .atproto_key
+            .as_ref()
+            .and_then(crate::wasm_util::repo_signing_key)
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!(
+                    "S2b missing #atproto key in DID document for `{target_did}`"
+                ))
+            })?;
 
         let tip_rkey = format!("{tip_epoch:012}");
         let tip_header = if let Some(inline) = inline_tip_car {
@@ -909,7 +1569,7 @@ impl WasmMlsClient {
         Ok((chain, floor_seq))
     }
 
-    async fn verify_leaf_recovery_admission_proof_wasm(
+    pub(crate) async fn verify_leaf_recovery_admission_proof_wasm(
         &self,
         session: &SyncSessionContext<'_>,
         check: &AdmissionProofCheck<'_>,
@@ -1290,11 +1950,31 @@ impl WasmMlsClient {
                 return Ok(None);
             }
         }
+        if !self.channel_admits_recovery(ctx.cid, did).await {
+            return Ok(None);
+        }
         // `I4` (`ADR-009`): verify current PDS device key before authorizing Welcome.
         let _ = self
             .pds_device_key(session.session_token, peer_map, did, device)
             .await?;
         Ok(Some(chat_wire::join_add_authorization(join_auth)))
+    }
+
+    /// Mandatory §5.5 OD-1A Check (a) before any fulfillment that adds a leaf: on a workspace
+    /// channel, `did` must be a current member its Space policy lets read it. Anything that keeps
+    /// this from being checked refuses the add.
+    async fn channel_admits_recovery(&self, cid: &str, did: &str) -> bool {
+        self.workspace_admits_add(cid, did)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    conversation_id = cid,
+                    requester_did = did,
+                    %err,
+                    "leaf recovery: cannot check channel admission; refusing the add"
+                );
+                false
+            })
     }
 
     async fn verify_signed_leaf_recovery_request(
@@ -1478,6 +2158,11 @@ impl WasmMlsClient {
             );
             return Ok(None);
         }
+        if authorization["recoveryKind"] == "add"
+            && !self.channel_admits_recovery(ctx.cid, did).await
+        {
+            return Ok(None);
+        }
         Ok(Some(authorization))
     }
 
@@ -1527,13 +2212,33 @@ impl WasmMlsClient {
         let replace = authorization["recoveryKind"] == "replace";
         let history_backup = wasm_archive_policy::current_enabled(db.backend(), cid)?;
         let active_invite_links = stored_invite_links(db.backend(), cid)?.active_sorted();
-        let attestation = chat_wire::recovery_attestation_extension_with_invite_links(
-            cid,
-            prior_gen,
-            roster.as_ref(),
-            history_backup,
-            Some(&active_invite_links),
-        )?;
+        let is_channel = db
+            .backend()
+            .get_account_meta(&crate::security_policy::conversation_kind_key(cid))?
+            .as_deref()
+            == Some("channel");
+        let group_info_extensions = if is_channel {
+            let is_join_add = authorization["recoveryKind"] == "joinAdd";
+            crate::wasm_channel_scaling::channel_welcome_extensions(
+                db.backend(),
+                &crate::wasm_channel_scaling::ChannelWelcomeContext {
+                    cid,
+                    generation: prior_gen,
+                    next_epoch: prior_epoch.saturating_add(1),
+                    roster: roster.as_ref(),
+                    has_join_add: is_join_add,
+                    has_sibling_add_or_replace: !is_join_add,
+                },
+            )?
+        } else {
+            vec![chat_wire::recovery_attestation_extension_with_invite_links(
+                cid,
+                prior_gen,
+                roster.as_ref(),
+                history_backup,
+                Some(&active_invite_links),
+            )?]
+        };
         let transition_uuid = uuid::Uuid::new_v4();
         let transition_id = transition_uuid.to_string();
         let welcome_id = uuid::Uuid::new_v4().to_string();
@@ -1620,9 +2325,11 @@ impl WasmMlsClient {
                     .propose_adds([validated_kp])
                     .force_self_update(true)
                     .load_psks(provider.storage())
-                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
+                    .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
+                    // Only channels deliver the ratchet tree out of band.
+                    .use_ratchet_tree_extension(!is_channel);
                 builder = builder
-                    .create_group_info_with_extensions([attestation])
+                    .create_group_info_with_extensions(group_info_extensions)
                     .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
                 let bundle = builder
                     .build(provider.rand(), provider.crypto(), signer, |_| true)
@@ -1713,167 +2420,6 @@ impl WasmMlsClient {
             Err(e) => Err(e),
         }
     }
-}
-
-struct RecoveryWelcomeCommitParams<'a> {
-    cid: &'a str,
-    welcome_bytes: &'a [u8],
-    operation_secs: u64,
-    retired: Option<&'a ConversationRow>,
-    peer_map: &'a BTreeMap<String, Vec<(String, Vec<u8>)>>,
-    next: &'a Value,
-    body: &'a Value,
-    transition_seq: i64,
-    history_backup: bool,
-    generation: i64,
-    sequencer_did: &'a str,
-    roster: Option<&'a Value>,
-    attested_invite_links: Option<&'a [VerifiedActiveInviteLink]>,
-    ts: i64,
-}
-
-fn stage_recovery_welcome_in_overlay(
-    backend: &impl WasmSqlBackend,
-    welcome_bytes: &[u8],
-    operation_secs: u64,
-    retired: Option<&ConversationRow>,
-    fulfiller_leaf: &[u8],
-    candidate_dids: &mut BTreeMap<String, ()>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>, Vec<String>), MLSError> {
-    let refused = |what: &str| MLSError::Cryptography(format!("recovery Welcome: {what}"));
-    let overlay = KvWriteOverlay::new(backend);
-    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&overlay))?;
-    // Same-generation rejoin after a kick leaves the previous inactive `MlsGroup` under
-    // the same `group_id`; OpenMLS refuses to stage a Welcome when a group with the same
-    // ID already exists (`GroupAlreadyExists`), so erase it in the read-only overlay
-    // before staging. OPFS is untouched until `write_tx`.
-    if let Some(old_row) = retired {
-        if let Some(mut old_group) =
-            MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
-                .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
-        {
-            old_group
-                .delete(provider.storage())
-                .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
-        }
-    }
-    let (staged, attestation) = stage_welcome(&provider, welcome_bytes, operation_secs)?;
-    let mut fulfiller_key = None;
-    let mut leaf_dids = Vec::new();
-    for member in staged.members() {
-        let identity = member.credential.serialized_content();
-        if let Ok((did, _)) = chat_wire::parse_scoped_credential_did_device(identity) {
-            candidate_dids.insert(did.clone(), ());
-            leaf_dids.push(did);
-        }
-        if identity == fulfiller_leaf {
-            fulfiller_key = Some(member.signature_key);
-        }
-    }
-    let fulfiller_key =
-        fulfiller_key.ok_or_else(|| refused("the fulfiller is no member of its group"))?;
-    let from_fulfiller = staged.welcome_sender().is_ok_and(|sender| {
-        sender.credential().serialized_content() == fulfiller_leaf
-            && sender.signature_key().as_slice() == fulfiller_key.as_slice()
-    });
-    Ok((
-        fulfiller_key,
-        attestation.filter(|_| from_fulfiller),
-        leaf_dids,
-    ))
-}
-
-fn commit_recovery_welcome_in_tx(
-    tx: &impl WasmSqlBackend,
-    params: &RecoveryWelcomeCommitParams<'_>,
-) -> Result<(), MLSError> {
-    let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(tx))?;
-    // Erase any inactive pre-kick `MlsGroup` atomically inside `write_tx` before OpenMLS
-    // stages the rejoin Welcome (`GroupAlreadyExists`), so failure rolls back cleanly and
-    // no stale pre-kick state leaks across the rejoin boundary.
-    if let Some(old_row) = params.retired {
-        if let Some(mut old_group) =
-            MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
-                .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
-        {
-            old_group
-                .delete(provider.storage())
-                .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
-        }
-    }
-    let (staged, _) = stage_welcome(&provider, params.welcome_bytes, params.operation_secs)?;
-    let sender = staged
-        .welcome_sender()
-        .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
-    chat_wire::verify_leaf_pds_map_i4(
-        sender.credential().serialized_content(),
-        sender.signature_key().as_slice(),
-        params.peer_map,
-    )?;
-    let mut group = staged
-        .into_group(&provider)
-        .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
-    for m in group.members() {
-        chat_wire::verify_leaf_pds_map_i4(
-            m.credential.serialized_content(),
-            m.signature_key.as_slice(),
-            params.peer_map,
-        )?;
-    }
-    chat_wire::require_coordinate_names_group(params.next, &group, &provider)?;
-    let snapshot = &params.body["metadataSnapshot"];
-    let mut title = None;
-    wasm_archive_policy::accept_recovery_attestation(
-        tx,
-        params.cid,
-        params.transition_seq,
-        params.history_backup,
-        params.ts,
-    )?;
-    if let Some((m_epoch, m_ver, meta)) =
-        chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snapshot)
-    {
-        let row =
-            chat_wire::group_metadata_row_from_v1(params.cid, m_ver, m_epoch, &meta, params.ts)?;
-        title = row.title.clone();
-        tx.upsert_group_metadata(&row)?;
-        tx.put_account_meta(
-            &format!("metadata_snapshot_json:{}", params.cid),
-            &snapshot.to_string(),
-            params.ts,
-        )?;
-    }
-    tx.upsert_conversation(&ConversationRow {
-        conversation_id: params.cid.to_string(),
-        group_id: group.group_id().as_slice().to_vec(),
-        generation: params.generation,
-        epoch: group.epoch().as_u64() as i64,
-        last_seq: params.transition_seq,
-        sequencer_did: params.sequencer_did.to_string(),
-        space_uri: Some(crate::wasm_client::conversation_space_uri(
-            params.sequencer_did,
-            params.cid,
-            params.generation,
-        )),
-        title,
-        unread_count: params.retired.map_or(0, |row| row.unread_count),
-        updated_at_ms: params.ts,
-    })?;
-    match params.roster {
-        Some(roster) => store_roster(tx, params.cid, roster, params.ts)?,
-        None => clear_roster_baseline(tx, params.cid)?,
-    }
-    let invite_link_baseline = VerifiedInviteLinkTable::from_baseline(
-        params.attested_invite_links.unwrap_or_default().to_vec(),
-    )?;
-    store_invite_links(tx, params.cid, &invite_link_baseline, params.ts)?;
-    // The fulfillment answered this device's own request.
-    tx.delete_account_meta(&chat_wire::own_leaf_recovery_key(params.cid))?;
-    tx.put_account_meta(
-        &format!("conversation_coords:{}", params.cid),
-        &params.next.to_string(),
-        params.ts,
-    )
 }
 
 struct LeafRecoverySelectionContext<'a> {

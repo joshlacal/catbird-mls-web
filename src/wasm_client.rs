@@ -1,5 +1,7 @@
 //! Browser WASM `#[wasm_bindgen]` wrapper around unified `catbird_mls::client` + `WasmAccountDb` (`Spec §6.3`, `G2`, `D3`, `D4`, `I6`, `I8`, `I15`, `I16`).
 
+mod live_frame;
+
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
@@ -1690,6 +1692,28 @@ impl WasmMlsClient {
             .await
             .map_err(mls_to_js_err)?;
         to_js_val(&out)
+    }
+
+    /// Receive one binary `subscribeEvents` message. Both frame formats enter the same
+    /// event consumer, including its inline entry checks and room catch-up rules.
+    #[wasm_bindgen(js_name = ingestLiveEventFrame)]
+    pub async fn ingest_live_event_frame(
+        &self,
+        frame: js_sys::Uint8Array,
+    ) -> Result<JsValue, JsValue> {
+        if frame.length() as usize > live_frame::MAX_FRAME_BYTES {
+            return Err(live_frame::invalid_frame().to_js_value());
+        }
+        let decoded = live_frame::decode(&frame.to_vec()).map_err(|err| err.to_js_value())?;
+        match decoded {
+            Some(json) => self.ingest_live_event(json).await,
+            None => to_js_val(&serde_json::json!({
+                "eventType": "",
+                "conversationId": null,
+                "applied": 0u32,
+                "usedInlineEntry": false,
+            })),
+        }
     }
 
     /// Mint an account-scoped `blue.catbird.chat.getSubscriptionTicket` ticket for `subscribeEvents`.

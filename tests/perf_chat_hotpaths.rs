@@ -3,6 +3,8 @@
 #![cfg(target_arch = "wasm32")]
 
 mod common;
+#[path = "perf_chat_hotpaths/live_frames.rs"]
+mod live_frames;
 
 use std::rc::Rc;
 

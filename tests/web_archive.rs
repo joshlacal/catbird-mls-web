@@ -138,6 +138,7 @@ export function installArchiveFixture(spaceHandler) {
         if (!ownPds) return denied();
         const input = JSON.parse(text);
         fx.writes.push(input);
+        if (input.space === fx.unavailable) return reply({error: 'Unavailable'}, 503);
         const isBatchWrite = input.writes.every((w) => w.collection === 'blue.catbird.partridge.batch');
         if (isBatchWrite && input.writes.length > 1 && fx.alreadyExistsOnBatch) {
           fx.alreadyExistsOnBatch = false;
@@ -190,6 +191,7 @@ export function failBatchApplyWritesAlreadyExists(singleIndex) {
   fx.singleBatchAttempt = 0;
 }
 export function callCount(nsid) { return fx.calls[nsid] || 0; }
+export function setUnavailableSpace(space) { fx.unavailable = space; }
 export function setFailHead(fail) { fx.failHead = Boolean(fail); }
 "#)]
 extern "C" {
@@ -199,6 +201,7 @@ extern "C" {
     fn faultDidDoc(did: &str, fault: &str);
     fn publishRepoProof(uri: &str, cid: &str, proof: &str);
     fn deleteRecord(uri: &str);
+    fn setUnavailableSpace(space: &str);
     fn setFailHead(fail: bool);
     fn recordJson(uri: &str) -> String;
     fn publishMailboxKeys(did: &str, record: &str, cid: &str, own_pds: bool);
@@ -1888,6 +1891,122 @@ async fn flush_resolves_seq_zero_from_flips_and_empty_flips_from_group_metadata(
 
     assert_eq!(queued_rows(&alice), 0);
     assert!(space_writes().is_empty());
+}
+
+/// A full first room used to consume the entire selection budget on every call,
+/// even if its Space was unavailable and none of its rows could be committed.
+async fn exercise_room_progress(first_count: usize, account: &str) {
+    let _fetch = install();
+    let (alice, bob) = (
+        did(&format!("{account}alice")),
+        did(&format!("{account}bob")),
+    );
+    let a = "00000000-0000-4000-8000-0000000c0231";
+    let b = "00000000-0000-4000-8000-0000000c0232";
+    let space =
+        |cid: &str| format!("at:space/{SEQUENCER}/blue.catbird.partridge.conversation/{cid}-0");
+    let (alice_signer, bob_signer) = enroll(&alice, &bob).await;
+    publish_epoch(&alice, &alice_signer, 1, true, true);
+    publish_epoch(&bob, &bob_signer, 2, false, true);
+    let limit = catbird_mls_web::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT;
+    for seq in 1..=first_count {
+        let mid = format!("00000000-0000-4000-8000-0000000d{seq:04x}");
+        queue_own_send_with_frame(
+            &alice,
+            &bob,
+            &alice_signer,
+            a,
+            &mid,
+            seq as u64,
+            TEXT,
+            chat_wire::canonical_labyrinth_frame_json(TEXT),
+        );
+    }
+    queue_own_send_with_frame(
+        &alice,
+        &bob,
+        &alice_signer,
+        b,
+        "00000000-0000-4000-8000-0000000e0001",
+        1,
+        TEXT,
+        chat_wire::canonical_labyrinth_frame_json(TEXT),
+    );
+    let client = open(&alice, ALICE_DEVICE).await;
+    let queued = |cid: &str| {
+        client
+            .test_backend()
+            .list_labyrinth_queue(Some(cid), limit + 1)
+            .unwrap()
+    };
+    let pending_before = queued(a);
+    assert_eq!(pending_before.len(), first_count);
+    setUnavailableSpace(&space(a));
+    assert!(client.flush_labyrinth_queue().await.is_err());
+    if first_count == limit {
+        assert_eq!(queued(b).len(), 1, "do not exceed the page budget");
+        let attempts = space_writes();
+        assert!(!attempts.is_empty());
+        assert!(attempts.iter().all(|r| r["space"] == space(a)));
+        // A targeted retry may only touch A. It cannot consume B's next turn.
+        assert!(client
+            .flush_labyrinth_queue_for_conversation(a)
+            .await
+            .is_err());
+        assert_eq!(queued(b).len(), 1);
+        assert!(client.flush_labyrinth_queue().await.is_err());
+    }
+    assert!(queued(b).is_empty(), "a healthy room must make progress");
+    let pending_after = queued(a);
+    assert_eq!(pending_after.len(), first_count);
+    assert!(pending_before
+        .iter()
+        .zip(&pending_after)
+        .all(|(x, y)| x.item_id == y.item_id
+            && x.seq == y.seq
+            && x.payload_bytes == y.payload_bytes));
+    let batches = |cid: &str| {
+        space_writes()
+            .iter()
+            .filter(|r| r["space"] == space(cid))
+            .flat_map(|r| r["writes"].as_array().unwrap())
+            .filter(|w| w["collection"] == "blue.catbird.partridge.batch")
+            .count()
+    };
+    assert_eq!(batches(b), 1);
+    assert_eq!(batches(a), 0);
+    assert_eq!(ackedSeq(a), 0);
+    setUnavailableSpace("");
+    assert_eq!(
+        client.flush_labyrinth_queue().await.unwrap() as usize,
+        first_count
+    );
+    assert_eq!(batches(a), first_count);
+    assert_eq!(batches(b), 1, "do not resend an uploaded room");
+    assert_eq!(client.flush_labyrinth_queue().await.unwrap(), 0);
+    assert!(client
+        .test_backend()
+        .list_labyrinth_queue(None, 1)
+        .unwrap()
+        .is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn flush_fairness_partial_page_still_attempts_both_rooms() {
+    exercise_room_progress(
+        catbird_mls_web::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT - 1,
+        "partial",
+    )
+    .await;
+}
+
+#[wasm_bindgen_test]
+async fn flush_fairness_full_failed_page_yields_to_the_next_room() {
+    exercise_room_progress(
+        catbird_mls_web::security_policy::LABYRINTH_FLUSH_PAGE_LIMIT,
+        "saturated",
+    )
+    .await;
 }
 
 #[wasm_bindgen_test]

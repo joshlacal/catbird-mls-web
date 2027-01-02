@@ -399,7 +399,9 @@ pub struct WasmMlsClient {
     pub(crate) pending_otc_offer_digits: RefCell<Option<Zeroizing<String>>>,
     pub(crate) room_sync: RoomSyncLocks,
     pub(crate) did_verify_locks: DidVerifyLocks,
-    pub(crate) archive_flush: Rc<futures_util::lock::Mutex<()>>,
+    /// Serializes uploads. The first room skipped by a full page gets the next
+    /// turn on this client. This hint never affects what is stored or acknowledged.
+    pub(crate) archive_flush: Rc<futures_util::lock::Mutex<Option<String>>>,
     /// Held while recovery methods change, so that a replacement code reaches whoever asked for
     /// it. Taken after `archive_flush` only with `try_lock`: its holders may flush.
     pub(crate) recovery_changes: Rc<futures_util::lock::Mutex<()>>,
@@ -2922,7 +2924,7 @@ mod tests {
             pending_otc_offer_digits: RefCell::new(None),
             room_sync: RoomSyncLocks::default(),
             did_verify_locks: DidVerifyLocks::default(),
-            archive_flush: Rc::new(futures_util::lock::Mutex::new(())),
+            archive_flush: Rc::default(),
             recovery_changes: Rc::new(futures_util::lock::Mutex::new(())),
             epoch_roster_cache: RefCell::new(HashMap::new()),
             peer_floor_cache: Rc::new(RefCell::new(HashMap::new())),

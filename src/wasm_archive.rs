@@ -5560,7 +5560,7 @@ impl WasmMlsClient {
         &self,
         conversation_id: Option<&str>,
     ) -> Result<u32, MLSError> {
-        let guard = self.archive_flush.lock().await;
+        let mut next_room = self.archive_flush.lock().await;
         let Some((session_token, device_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -5588,6 +5588,12 @@ impl WasmMlsClient {
         let raw_queued_convos = match conversation_id {
             Some(cid) => vec![cid.to_owned()],
             None => db.backend().list_labyrinth_queue_conversations()?,
+        };
+        // A scoped retry must not consume the next account-wide turn.
+        let resume = if conversation_id.is_none() {
+            next_room.take()
+        } else {
+            None
         };
         if raw_queued_convos.is_empty() {
             return first_error.map_or(Ok(0), Err);
@@ -5657,8 +5663,16 @@ impl WasmMlsClient {
         let mut groups: BTreeMap<_, Vec<(String, QueuedLabyrinthArchivePayload)>> = BTreeMap::new();
         let mut selected: Vec<(String, QueuedLabyrinthArchivePayload)> = Vec::new();
         let mut flushed_convos: BTreeSet<String> = BTreeSet::new();
+        // The query returns sorted IDs. If the next room has gone away, start
+        // at its successor and wrap once. Keep the full per-room policy scan.
+        if let Some(start) = resume {
+            let index = queued_convos.partition_point(|cid| cid < &start);
+            queued_convos.rotate_left(index);
+        }
         for cid in queued_convos {
             if selected.len() >= page_limit {
+                // Remember the first unvisited room even if this page fails to upload.
+                *next_room = Some(cid);
                 break;
             }
             loop {
@@ -5814,7 +5828,7 @@ impl WasmMlsClient {
             }
         }
         // Release `archive_flush` before acquiring per-room sync locks and sending deferred ACKs.
-        drop(guard);
+        drop(next_room);
         if !flushed_convos.is_empty() {
             let device = &device_id;
             stream::iter(flushed_convos)

@@ -13,7 +13,10 @@ use crate::sqlite_conn::{SqliteConn, WasmSqliteError};
 
 fn map_kv_err(err: OpenMlsKvError) -> WasmSqliteError {
     match err {
-        OpenMlsKvError::Sql(message) => WasmSqliteError::sqlite(1, message),
+        OpenMlsKvError::Sql(message) => {
+            let code = crate::wasm_error::extract_sqlite_error_code(&message).unwrap_or(1);
+            WasmSqliteError::sqlite(code, message)
+        }
         OpenMlsKvError::Serialization(msg) => WasmSqliteError::Serialization(msg),
         OpenMlsKvError::Keychain(err) => WasmSqliteError::Serialization(err.to_string()),
     }
@@ -59,11 +62,8 @@ impl WasmSqliteStorage {
 
     /// Atomically apply a verified staging [`KvWriteBatch`] to the underlying OPFS SQLite database.
     pub fn apply_staging_batch(&self, batch: &KvWriteBatch) -> Result<(), WasmSqliteError> {
-        self.conn.transaction(|| {
-            batch
-                .apply(&self.conn)
-                .map_err(|e| WasmSqliteError::sqlite(1, format!("apply staging kv batch: {e}")))
-        })
+        self.conn
+            .transaction(|| batch.apply(&self.conn).map_err(map_kv_err))
     }
 
     /// Stage an OpenMLS Welcome processing closure strictly against a copy-on-write

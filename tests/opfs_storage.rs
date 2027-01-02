@@ -1340,3 +1340,126 @@ fn sqlite_conn_exec_and_query_helpers_cover_bindings_blobs_and_errors() {
         Err(WasmSqliteError::Sqlite { code: 25, .. })
     ));
 }
+
+#[wasm_bindgen_test]
+async fn opfs_quota_exceeded_rolls_back_atomically_and_surfaces_typed_non_retryable_payload() {
+    use catbird_mls_web::sqlite_conn::{
+        arm_opfs_init_failure_for_test, arm_opfs_quota_exceeded_for_test,
+        clear_opfs_init_failure_for_test, clear_opfs_quota_exceeded_for_test,
+    };
+    use catbird_mls_web::{OpfsErrorKind, WasmErrorCategory, WasmErrorPayload, WasmRecoveryAction};
+
+    // 1. QuotaExceededError during OPFS initialization releases the owner lock and surfaces OpfsQuotaExceeded.
+    arm_opfs_init_failure_for_test("quota_exceeded");
+    let init_err = SqliteConn::initialize_opfs()
+        .await
+        .expect_err("injected quota failure during OPFS initialization");
+    clear_opfs_init_failure_for_test();
+    let init_payload = WasmErrorPayload::from(&init_err);
+    assert_eq!(init_payload.code, "OpfsQuotaExceeded");
+    assert_eq!(init_payload.category, WasmErrorCategory::Storage);
+    assert_eq!(
+        init_payload.recovery_action,
+        WasmRecoveryAction::CheckStorage
+    );
+    assert!(!init_payload.retryable);
+
+    // 2. Subsequent initialization succeeds cleanly because the Web Lock was released on quota failure.
+    SqliteConn::initialize_opfs().await.unwrap();
+    let path = format!("quota-exceeded-{}.db", uuid::Uuid::new_v4());
+    let key = "9a".repeat(32);
+    let conn = Rc::new(SqliteConn::open(&path, &key).unwrap());
+    let db = WasmAccountDb::new(Rc::clone(&conn));
+
+    // Seed baseline committed data that must survive a full-disk write failure unscathed.
+    db.write_tx(|tx| {
+        tx.put_account_meta("baseline_key", "intact_before_quota_exhaustion", 100)?;
+        Ok(())
+    })
+    .unwrap();
+    conn.put(b"openmls_seed", b"committed_key_material")
+        .unwrap();
+
+    // 3. Arm OPFS VFS quota exhaustion (`SQLITE_FULL`, matching sqlite-wasm-vfs on DOMException QuotaExceededError).
+    struct ClearQuotaFaultGuard;
+    impl Drop for ClearQuotaFaultGuard {
+        fn drop(&mut self) {
+            clear_opfs_quota_exceeded_for_test();
+        }
+    }
+    let _guard = ClearQuotaFaultGuard;
+    arm_opfs_quota_exceeded_for_test(0);
+
+    let full_sqlite_err = conn
+        .transaction(|| {
+            conn.put(b"openmls_seed", &vec![b'Z'; 16 * 1024])?;
+            conn.put(b"overflow_blob", &vec![b'Q'; 32 * 1024])
+        })
+        .expect_err("OPFS write under exhausted quota must fail cleanly");
+    assert!(
+        matches!(
+            &full_sqlite_err,
+            WasmSqliteError::Sqlite {
+                opfs_kind: Some(OpfsErrorKind::OpfsQuotaExceeded),
+                ..
+            }
+        ),
+        "expected OpfsQuotaExceeded kind, got {full_sqlite_err:?}"
+    );
+    let direct_payload = WasmErrorPayload::from(&full_sqlite_err);
+    assert_eq!(direct_payload.code, "OpfsQuotaExceeded");
+    assert_eq!(direct_payload.category, WasmErrorCategory::Storage);
+    assert_eq!(
+        direct_payload.recovery_action,
+        WasmRecoveryAction::CheckStorage
+    );
+    assert!(!direct_payload.retryable);
+
+    // 4. Verify WasmAccountDb::write_tx (`MLSError::Internal`) also surfaces OpfsQuotaExceeded across WASM boundary.
+    let mls_err: MLSError = db
+        .write_tx(|tx| {
+            tx.put_account_meta("baseline_key", &"overwrite".repeat(4096), 200)?;
+            Ok(())
+        })
+        .expect_err("WasmAccountDb write_tx under exhausted quota must fail");
+    let mls_payload = WasmErrorPayload::from(&mls_err);
+    assert_eq!(mls_payload.code, "OpfsQuotaExceeded");
+    assert_eq!(mls_payload.category, WasmErrorCategory::Storage);
+    assert_eq!(
+        mls_payload.recovery_action,
+        WasmRecoveryAction::CheckStorage
+    );
+    assert!(!mls_payload.retryable);
+
+    // 5. Clear quota fault and verify zero silent corruption (rollback preserved baseline rows; reopen succeeds).
+    clear_opfs_quota_exceeded_for_test();
+    assert_eq!(
+        db.backend()
+            .get_account_meta("baseline_key")
+            .unwrap()
+            .as_deref(),
+        Some("intact_before_quota_exhaustion")
+    );
+    assert_eq!(
+        conn.get(b"openmls_seed").unwrap().as_deref(),
+        Some(b"committed_key_material".as_slice())
+    );
+    assert_eq!(conn.get(b"overflow_blob").unwrap(), None);
+
+    drop(db);
+    drop(conn);
+    let reopened = SqliteConn::open(&path, &key).unwrap();
+    assert_eq!(
+        reopened
+            .get_account_meta("baseline_key")
+            .unwrap()
+            .as_deref(),
+        Some("intact_before_quota_exhaustion")
+    );
+    assert_eq!(
+        reopened.get(b"openmls_seed").unwrap().as_deref(),
+        Some(b"committed_key_material".as_slice())
+    );
+    drop(reopened);
+    SqliteConn::delete_opfs_database(&path).unwrap();
+}

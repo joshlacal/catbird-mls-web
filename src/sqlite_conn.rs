@@ -39,10 +39,37 @@ pub enum WasmSqliteError {
 
 impl WasmSqliteError {
     pub fn sqlite(code: i32, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let opfs_kind = crate::wasm_error::infer_opfs_kind_from_sqlite(code, &message);
+        Self::Sqlite {
+            code,
+            message,
+            opfs_kind,
+        }
+    }
+
+    pub fn opfs_quota_exceeded(code: i32, message: impl Into<String>) -> Self {
         Self::Sqlite {
             code,
             message: message.into(),
-            opfs_kind: None,
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::OpfsQuotaExceeded),
+        }
+    }
+
+    pub fn opfs_write_failed(code: i32, message: impl Into<String>) -> Self {
+        Self::Sqlite {
+            code,
+            message: message.into(),
+            opfs_kind: Some(crate::wasm_error::OpfsErrorKind::OpfsWriteFailed),
+        }
+    }
+
+    pub fn opfs_pool_init_or_quota(code: i32, message: impl Into<String>) -> Self {
+        let message = message.into();
+        if crate::wasm_error::is_quota_exceeded_diagnostic(&message) {
+            Self::opfs_quota_exceeded(SQLITE_FULL, message)
+        } else {
+            Self::opfs_pool_init_failed(code, message)
         }
     }
 
@@ -397,6 +424,7 @@ const OPFS_OWNER_LOCK_NAME: &str = "catbird-mls-web:opfs-sahpool-owner";
 const OPFS_INIT_FAULT_NONE: u8 = 0;
 const OPFS_INIT_FAULT_INSTALL: u8 = 1;
 const OPFS_INIT_FAULT_ENSURE_CAPACITY: u8 = 2;
+const OPFS_INIT_FAULT_QUOTA_EXCEEDED: u8 = 3;
 
 /// Use the signed archive time when available. Older queued records may lack a receipt.
 pub(crate) fn archive_frame_position(
@@ -597,6 +625,8 @@ mod opfs_sector512_vfs {
         // 1-byte fast-path guard so unarmed production I/O avoids copying `TornSectorFault`
         // or reading `Sector512File::open_flags`.
         static TORN_FAULT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static QUOTA_FAULT_REMAINING: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
         static TORN_SECTOR_FAULT: std::cell::Cell<TornSectorFault> =
             const { std::cell::Cell::new(TornSectorFault {
                 armed_remaining: 0,
@@ -649,6 +679,14 @@ mod opfs_sector512_vfs {
     pub fn clear_torn_sector_fault() {
         TORN_FAULT_ACTIVE.with(|cell| cell.set(false));
         TORN_SECTOR_FAULT.with(|cell| cell.set(TornSectorFault::default()));
+    }
+
+    pub fn arm_quota_exceeded_fault(remaining_writes: u32) {
+        QUOTA_FAULT_REMAINING.with(|cell| cell.set(Some(remaining_writes)));
+    }
+
+    pub fn clear_quota_exceeded_fault() {
+        QUOTA_FAULT_REMAINING.with(|cell| cell.set(None));
     }
 
     #[repr(C)]
@@ -739,6 +777,12 @@ mod opfs_sector512_vfs {
         let Some(write_fn) = (*inner).pMethods.as_ref().and_then(|m| m.xWrite) else {
             return SQLITE_IOERR_WRITE;
         };
+        if let Some(remaining) = QUOTA_FAULT_REMAINING.with(std::cell::Cell::get) {
+            if remaining == 0 {
+                return SQLITE_FULL;
+            }
+            QUOTA_FAULT_REMAINING.with(|cell| cell.set(Some(remaining - 1)));
+        }
         if TORN_FAULT_ACTIVE.with(std::cell::Cell::get) {
             let open_flags = (*p_file.cast::<Sector512File>()).open_flags;
             let mut fault = TORN_SECTOR_FAULT.with(std::cell::Cell::get);
@@ -770,6 +814,9 @@ mod opfs_sector512_vfs {
     }
 
     unsafe extern "C" fn io_truncate(p_file: *mut sqlite3_file, size: sqlite3_int64) -> c_int {
+        if QUOTA_FAULT_REMAINING.with(std::cell::Cell::get) == Some(0) {
+            return SQLITE_FULL;
+        }
         if TORN_FAULT_ACTIVE.with(std::cell::Cell::get)
             && TORN_SECTOR_FAULT.with(std::cell::Cell::get).fenced
         {
@@ -1084,14 +1131,27 @@ pub fn clear_opfs_torn_sector_fault_for_test() {
     opfs_sector512_vfs::clear_torn_sector_fault();
 }
 
+/// Test-only fault-injection hook simulating OPFS `QuotaExceededError` (`SQLITE_FULL`) after
+/// `remaining_writes` successful VFS writes on the encrypted OPFS VFS.
+#[doc(hidden)]
+pub fn arm_opfs_quota_exceeded_for_test(remaining_writes: u32) {
+    opfs_sector512_vfs::arm_quota_exceeded_fault(remaining_writes);
+}
+
+#[doc(hidden)]
+pub fn clear_opfs_quota_exceeded_for_test() {
+    opfs_sector512_vfs::clear_quota_exceeded_fault();
+}
+
 /// Test-only fault-injection hook for `SqliteConn::initialize_opfs`.
-/// Accepts `"install"` or `"ensure_capacity"` to inject a one-shot failure and
+/// Accepts `"install"`, `"ensure_capacity"`, or `"quota_exceeded"` to inject a one-shot failure and
 /// verify that the OPFS Web Lock and `OPFS_OWNER` flag are released on error.
 #[doc(hidden)]
 pub fn arm_opfs_init_failure_for_test(stage: &str) {
     let code = match stage {
         "install" => OPFS_INIT_FAULT_INSTALL,
         "ensure_capacity" => OPFS_INIT_FAULT_ENSURE_CAPACITY,
+        "quota_exceeded" => OPFS_INIT_FAULT_QUOTA_EXCEEDED,
         _ => panic!("unsupported OPFS init failure stage: {stage}"),
     };
     OPFS_INIT_FAULT.with(|fault| fault.set(code));
@@ -1135,20 +1195,27 @@ impl SqliteConn {
                     "OPFS initialization failed: injected sahpool::install failure",
                 ));
             }
+            if OPFS_INIT_FAULT.with(std::cell::Cell::get) == OPFS_INIT_FAULT_QUOTA_EXCEEDED {
+                OPFS_INIT_FAULT.with(|fault| fault.set(OPFS_INIT_FAULT_NONE));
+                return Err(WasmSqliteError::opfs_quota_exceeded(
+                    SQLITE_FULL,
+                    "OPFS initialization failed: QuotaExceededError: browser storage quota exhausted",
+                ));
+            }
             let pool = sqlite_wasm_vfs::sahpool::install::<WasmOsCallback>(
                 &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
                 false,
             )
             .await
             .map_err(|error| {
-                WasmSqliteError::opfs_pool_init_failed(
+                WasmSqliteError::opfs_pool_init_or_quota(
                     SQLITE_CANTOPEN,
                     format!("OPFS initialization failed: {error}"),
                 )
             })?;
             if OPFS_POOL_PAUSED.with(std::cell::Cell::get) {
                 pool.resume().await.map_err(|error| {
-                    WasmSqliteError::opfs_pool_init_failed(
+                    WasmSqliteError::opfs_pool_init_or_quota(
                         SQLITE_CANTOPEN,
                         format!("OPFS pool resume failed: {error}"),
                     )
@@ -1170,7 +1237,7 @@ impl SqliteConn {
             if let Err(error) = pool.ensure_capacity(128).await {
                 let _ = pool.pause();
                 OPFS_POOL_PAUSED.with(|paused| paused.set(true));
-                return Err(WasmSqliteError::opfs_pool_init_failed(
+                return Err(WasmSqliteError::opfs_pool_init_or_quota(
                     SQLITE_CANTOPEN,
                     format!("Protected OPFS capacity unavailable: {error}"),
                 ));
@@ -1281,14 +1348,28 @@ impl SqliteConn {
         };
 
         if ret != SQLITE_OK || db.is_null() {
+            let mut effective_code = ret;
+            let mut detail = String::from("Failed to open database");
             if !db.is_null() {
-                // SAFETY: SQLite may allocate an error handle on failed `sqlite3_open_v2`; closing
-                // non-null `db` immediately prevents leaking that handle.
+                // SAFETY: `db` is a non-null error handle allocated by `sqlite3_open_v2`; reading
+                // `sqlite3_extended_errcode` and `sqlite3_errmsg` before `sqlite3_close(db)` copies
+                // the diagnostic immediately and prevents leaking the handle.
                 unsafe {
+                    let ext = sqlite3_extended_errcode(db);
+                    if ext != 0 && (ext & 0xff) == (ret & 0xff) {
+                        effective_code = ext;
+                    }
+                    let ptr = sqlite3_errmsg(db);
+                    if !ptr.is_null() {
+                        let msg = std::ffi::CStr::from_ptr(ptr.cast()).to_string_lossy();
+                        if !msg.is_empty() {
+                            detail = format!("Failed to open database: {msg}");
+                        }
+                    }
                     sqlite3_close(db);
                 }
             }
-            return Err(WasmSqliteError::sqlite(ret, "Failed to open database"));
+            return Err(WasmSqliteError::sqlite(effective_code, detail));
         }
 
         OPEN_DATABASES.with(|paths| {
@@ -3245,21 +3326,29 @@ impl SqliteConn {
         .map_err(map_wasm_mls_err)
     }
 
-    /// Extract the last error message from the database handle.
+    /// Extract the last error message and extended result code from the database handle.
     pub fn last_error(&self, code: i32) -> WasmSqliteError {
         // SAFETY: `self.db` is a valid open `sqlite3*` handle in this single-threaded Worker;
-        // `sqlite3_errmsg` returns either null or a NUL-terminated string valid until the next
-        // SQLite API call on `self.db`, and we copy it into an owned `String` immediately.
-        let msg = unsafe {
+        // `sqlite3_extended_errcode` reads the handle's integer extended code, and `sqlite3_errmsg`
+        // returns either null or a NUL-terminated string valid until the next SQLite API call on
+        // `self.db`, which we copy into an owned `String` immediately.
+        let (effective_code, msg) = unsafe {
+            let ext = sqlite3_extended_errcode(self.db);
+            let resolved_code = if ext != 0 && (ext & 0xff) == (code & 0xff) {
+                ext
+            } else {
+                code
+            };
             let ptr = sqlite3_errmsg(self.db);
-            if ptr.is_null() {
+            let msg = if ptr.is_null() {
                 "unknown error".to_string()
             } else {
                 let c_str = std::ffi::CStr::from_ptr(ptr.cast());
                 c_str.to_string_lossy().into_owned()
-            }
+            };
+            (resolved_code, msg)
         };
-        WasmSqliteError::sqlite(code, msg)
+        WasmSqliteError::sqlite(effective_code, msg)
     }
 
     pub fn delete_message(

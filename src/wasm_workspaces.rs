@@ -9,6 +9,9 @@
 #![forbid(unsafe_code)]
 
 mod invite_rotation;
+mod send_hold;
+
+pub(crate) use send_hold::ChannelSendHolds;
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -34,8 +34,8 @@
     "build": "./build.sh, wasm-pack 0.14.0, rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27), wasm-opt version 133, release for wasm32-unknown-unknown on aarch64-apple-darwin",
     "files": {
       "catbird_mls_web.d.ts": "9b9e9a5ac4e47ae19e6c472a1a7a249d471a51e92ff8567d288990c48401778f",
-      "catbird_mls_web.js": "f72fc01a7e437dc0fe1081e337e24fbee4d9eac69d755414959d71527d5eeec9",
-      "catbird_mls_web_bg.wasm": "99d67db17800240167f1221087e149ac87b2615f378e347e785a2aa7f2c31642",
+      "catbird_mls_web.js": "c3d0fda9177fb0965f0226a9e8f1cc8e028f48e497b4b73617e197c355ddec9a",
+      "catbird_mls_web_bg.wasm": "81a064d2509ab9171e7c0db31c4cab80bdded73695b96df6c8a140722c5ebae5",
       "catbird_mls_web_bg.wasm.d.ts": "ee1c5357e64bfa8595d869919f1193c5f72bfd0435b81211d84fd9e8aae702fe",
       "package.json": "fa88791e5183c2a8f0dde22906d45d34bed0e89568491e8e7feda183d50fbba3"
     }

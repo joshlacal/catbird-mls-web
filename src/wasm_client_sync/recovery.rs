@@ -271,47 +271,62 @@ impl WasmMlsClient {
         &self,
         session: &SyncSessionContext<'_>,
         inventory_session_id: Option<&str>,
+        subscription: Option<&mut SubscriptionSetup>,
         welcomed: &mut BTreeSet<String>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<u32, MLSError> {
-        let SyncSessionContext {
-            session_token,
-            canonical_dev_id,
-            signer,
-            auth_gen,
-        } = *session;
-        let owned_sid = if inventory_session_id.is_none() {
-            self.acquire_inventory_session_id_wasm(session_token, canonical_dev_id, signer)
-                .await?
+        let owned_sid = if inventory_session_id.is_none() && subscription.is_none() {
+            self.acquire_inventory_session_id_wasm(
+                session.session_token,
+                session.canonical_dev_id,
+                session.signer,
+            )
+            .await?
         } else {
             None
         };
-        let mut query_pairs: Vec<(&str, &str)> = vec![("actorDeviceId", canonical_dev_id)];
-        if let Some(sid) = inventory_session_id.or(owned_sid.as_deref()) {
-            query_pairs.push(("inventorySessionId", sid));
+        let mut pages = InventoryPages::new(subscription);
+        let mut joined = 0u32;
+        loop {
+            let resp = pages
+                .read(
+                    self,
+                    session,
+                    "blue.catbird.chat.getPendingWelcomes",
+                    inventory_session_id.or(owned_sid.as_deref()),
+                )
+                .await?;
+            let welcomes = resp
+                .get("items")
+                .or_else(|| resp.get("welcomes"))
+                .or_else(|| resp.get("deliveries"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            joined = joined.saturating_add(
+                self.apply_welcome_page(
+                    session,
+                    welcomes,
+                    pages.for_subscription(),
+                    welcomed,
+                    failures,
+                )
+                .await?,
+            );
+            if !pages.has_more() {
+                return Ok(joined);
+            }
         }
-        query_pairs.extend_from_slice(&[
-            ("limit", "100"),
-            ("supportedProtocolVersions", "1"),
-            ("supportedProtocolVersions", "2"),
-        ]);
-        let resp = self
-            .ds_signed_get(
-                session_token,
-                canonical_dev_id,
-                "blue.catbird.chat.getPendingWelcomes",
-                &query_pairs,
-                signer,
-            )
-            .await?;
-        let Some(welcomes) = resp
-            .get("items")
-            .or_else(|| resp.get("welcomes"))
-            .or_else(|| resp.get("deliveries"))
-            .and_then(|v| v.as_array())
-        else {
-            return Ok(0);
-        };
+    }
+
+    async fn apply_welcome_page(
+        &self,
+        session: &SyncSessionContext<'_>,
+        welcomes: &[Value],
+        subscribing: bool,
+        welcomed: &mut BTreeSet<String>,
+        failures: &mut Vec<ConversationSyncFailure>,
+    ) -> Result<u32, MLSError> {
         let welcome_targets: Vec<(&str, &Value)> = welcomes
             .iter()
             .filter_map(|raw_item| {
@@ -331,20 +346,19 @@ impl WasmMlsClient {
                 Some((cid, raw_item))
             })
             .collect();
+        if subscribing
+            && (welcome_targets.len() != welcomes.len()
+                || welcome_targets.iter().any(|(cid, _)| cid.is_empty()))
+        {
+            return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+        }
         for &(cid, _) in &welcome_targets {
             welcomed.insert(cid.to_owned());
         }
         let results: Vec<(String, Result<bool, MLSError>)> = stream::iter(welcome_targets)
             .map(|(cid, raw_item)| async move {
                 let res = self
-                    .join_pending_welcome(
-                        session_token,
-                        canonical_dev_id,
-                        signer,
-                        auth_gen,
-                        raw_item,
-                        cid,
-                    )
+                    .join_pending_welcome(session, raw_item, cid, subscribing)
                     .await;
                 (cid.to_owned(), res)
             })
@@ -371,13 +385,17 @@ impl WasmMlsClient {
     /// a reset retired joins only as such a verified Welcome.
     async fn join_pending_welcome(
         &self,
-        session_token: &str,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
-        auth_gen: i64,
+        session: &SyncSessionContext<'_>,
         raw_item: &Value,
         cid: &str,
+        subscribing: bool,
     ) -> Result<bool, MLSError> {
+        let SyncSessionContext {
+            session_token,
+            canonical_dev_id,
+            signer,
+            auth_gen,
+        } = *session;
         let _guard = self.room_sync.acquire(cid).await;
         let w_env = raw_item
             .get("welcome")
@@ -388,6 +406,9 @@ impl WasmMlsClient {
             .or_else(|| raw_item.get("welcomeId"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if subscribing && welcome_id.is_empty() {
+            return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+        }
         let coords = w_env
             .get("coordinates")
             .or_else(|| raw_item.get("coordinates"))
@@ -433,7 +454,7 @@ impl WasmMlsClient {
                         "idempotencyKey": uuid::Uuid::new_v4().to_string(),
                         "signedAt": chat_wire::now_rfc3339_millis(),
                     });
-                    let _ = self
+                    let ack = self
                         .submit_signed_chat_op(
                             session_token,
                             canonical_dev_id,
@@ -443,6 +464,9 @@ impl WasmMlsClient {
                             signer,
                         )
                         .await;
+                    if subscribing {
+                        ack?;
+                    }
                 }
                 return Ok(false);
             }
@@ -462,12 +486,24 @@ impl WasmMlsClient {
             .ok_or_else(|| MLSError::invalid_input("missing opaqueWelcome"))
             .and_then(chat_wire::json_bytes)
         else {
+            if subscribing {
+                return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+            }
             return Ok(false);
         };
         // A direct-request Welcome joins only through the checked `C33` import (signed
         // publication, coordinator outcome and `I13` receipt), never here: the DS's direct view
         // is refused and not acknowledged.
         if is_dr_welcome {
+            if subscribing
+                && !db
+                    .backend()
+                    .list_requests(None)?
+                    .iter()
+                    .any(|row| row.conversation_id == cid)
+            {
+                return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+            }
             return Ok(false);
         }
         let recovery_session = SyncSessionContext {
@@ -491,6 +527,7 @@ impl WasmMlsClient {
             .await
         {
             Ok(next) => next,
+            Err(error) if subscribing => return Err(error),
             Err(error) => {
                 // Neither joined nor acknowledged: a later sync retries it.
                 tracing::warn!(conversation_id = cid, %error, "Welcome not joined");
@@ -512,7 +549,7 @@ impl WasmMlsClient {
                 "idempotencyKey": uuid::Uuid::new_v4().to_string(),
                 "signedAt": chat_wire::now_rfc3339_millis(),
             });
-            let _ = self
+            let ack = self
                 .submit_signed_chat_op(
                     session_token,
                     canonical_dev_id,
@@ -522,6 +559,9 @@ impl WasmMlsClient {
                     signer,
                 )
                 .await;
+            if subscribing {
+                ack?;
+            }
         }
         Ok(true)
     }

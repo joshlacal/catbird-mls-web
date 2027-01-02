@@ -70,6 +70,23 @@ where
     }
 }
 
+/// Only a failure to get an answer counts as an outage. A refusal or a malformed answer is not one,
+/// so it gets no grace.
+fn classify(error: MLSError) -> CheckFailure {
+    tracing::debug!(%error, "workspace member check failed");
+    let throttled = |message: &str| {
+        matches!(
+            crate::wasm_error::extract_http_status(message),
+            Some(408 | 429)
+        )
+    };
+    match &error {
+        MLSError::Transport { .. } => CheckFailure::Unreachable,
+        MLSError::InvalidState(message) if throttled(message) => CheckFailure::Unreachable,
+        _ => CheckFailure::Unverified,
+    }
+}
+
 impl WasmMlsClient {
     /// Fails when a message to this conversation must not be sent yet. Conversations that are not
     /// workspace channels always pass.
@@ -127,20 +144,16 @@ impl WasmMlsClient {
         role_at_origin: Option<&str>,
         sequencer_did: &str,
     ) -> Result<Vec<String>, CheckFailure> {
-        let unreachable = |error: MLSError| {
-            tracing::debug!(%error, "workspace member check failed");
-            CheckFailure::Unreachable
-        };
         let (host_origin, host_did) = match self
             .load_workspace_host_hint(&binding.group_did)
-            .map_err(unreachable)?
+            .map_err(classify)?
         {
             Some(host) => host,
             None => {
                 let host = self
                     .ws_resolve_group_host(&binding.group_did)
                     .await
-                    .map_err(unreachable)?;
+                    .map_err(classify)?;
                 // Only a cache: failing to store it costs one more lookup.
                 let _ = self.store_workspace_host_hint(
                     &binding.group_did,
@@ -159,7 +172,7 @@ impl WasmMlsClient {
                     std::slice::from_ref(&binding.channel_space_uri),
                 )
                 .await
-                .map_err(unreachable)?;
+                .map_err(classify)?;
             // Read after the request, so that a change that arrived meanwhile counts.
             let roster = self
                 .active_mls_role_map(conversation_id)
@@ -173,10 +186,7 @@ impl WasmMlsClient {
                     sequencer_did,
                     &roster,
                 )
-                .map_err(|error| {
-                    tracing::debug!(%error, "workspace channel could not be verified");
-                    CheckFailure::Unverified
-                })?;
+                .map_err(classify)?;
             match report.binding_status {
                 WorkspaceBindingStatus::Verified => Ok((
                     report.members_to_remove,
@@ -278,6 +288,21 @@ mod tests {
         assert!(check(&mut last_clean, MINUTE, unverified).await.is_err());
         assert_eq!(last_clean, None);
         assert!(check(&mut Some(MINUTE), 0, gone()).await.is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn only_a_missing_answer_counts_as_an_outage() {
+        let refused = |status| classify(map_status_error("listMembers", status, b"{}"));
+        for status in [408, 429, 500, 503] {
+            assert_eq!(refused(status), CheckFailure::Unreachable, "{status}");
+        }
+        for status in [400, 401, 403, 404] {
+            assert_eq!(refused(status), CheckFailure::Unverified, "{status}");
+        }
+        assert_eq!(
+            classify(MLSError::Cryptography("host mismatch".into())),
+            CheckFailure::Unverified
+        );
     }
 
     #[wasm_bindgen_test]

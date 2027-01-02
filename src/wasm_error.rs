@@ -225,6 +225,8 @@ pub fn extract_protocol_code(text: &str) -> Option<String> {
     }
 
     const KNOWN_CODES: &[&str] = &[
+        "ChannelHasDepartedMember",
+        "ChannelMembersUnchecked",
         "NotAllowedByInviteLink",
         "BlockedRelationship",
         "RemovedFromConversation",
@@ -278,6 +280,15 @@ pub fn payload_for_protocol_code(
         | "ServiceUnavailable" => WasmErrorPayload::new(
             code,
             WasmErrorCategory::Network,
+            WasmRecoveryAction::Retry,
+            true,
+            http_status,
+            diagnostic,
+        ),
+        // Nothing was sent; the same message can go out once the member list is right.
+        "ChannelHasDepartedMember" | "ChannelMembersUnchecked" => WasmErrorPayload::new(
+            code,
+            WasmErrorCategory::Protocol,
             WasmRecoveryAction::Retry,
             true,
             http_status,

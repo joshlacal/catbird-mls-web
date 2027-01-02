@@ -6324,6 +6324,7 @@ impl WasmMlsClient {
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
             session_member_did: Rc::clone(&self.session_member_did),
+            channel_send_holds: self.channel_send_holds.clone(),
         }
     }
 }

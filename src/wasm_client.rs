@@ -420,6 +420,7 @@ pub struct WasmMlsClient {
     pub(crate) local_state_was_reset: bool,
     pub(crate) pending_erasure_db_path: Option<String>,
     pub(crate) session_member_did: Rc<RefCell<Option<String>>>,
+    pub(crate) channel_send_holds: crate::wasm_workspaces::ChannelSendHolds,
 }
 
 #[wasm_bindgen]
@@ -1364,6 +1365,9 @@ impl WasmMlsClient {
         message_id: String,
         text: String,
     ) -> Result<JsValue, JsValue> {
+        self.require_no_departed_members(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)?;
         let row = self
             .send_message_impl(&conversation_id, &message_id, &text)
             .await
@@ -1380,6 +1384,9 @@ impl WasmMlsClient {
         emoji: String,
         action: String,
     ) -> Result<JsValue, JsValue> {
+        self.require_no_departed_members(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)?;
         let row = self
             .send_reaction_impl(
                 &conversation_id,
@@ -1402,6 +1409,9 @@ impl WasmMlsClient {
         replacement_text: String,
         target_seq: Option<u64>,
     ) -> Result<JsValue, JsValue> {
+        self.require_no_departed_members(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)?;
         let row = self
             .send_edit_impl(
                 &conversation_id,
@@ -1516,6 +1526,9 @@ impl WasmMlsClient {
         plaintext: &[u8],
         mime_type: String,
     ) -> Result<JsValue, JsValue> {
+        self.require_no_departed_members(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)?;
         let uploaded = self
             .upload_conversation_attachment_impl(&conversation_id, plaintext, mime_type)
             .await
@@ -1574,6 +1587,9 @@ impl WasmMlsClient {
             ),
             _ => None,
         };
+        self.require_no_departed_members(&conversation_id)
+            .await
+            .map_err(mls_to_js_err)?;
         let row = self
             .send_media_attachment_message_impl(
                 crate::wasm_client_mutations::MediaAttachmentRequest {
@@ -2404,6 +2420,7 @@ impl WasmMlsClient {
             local_state_was_reset,
             pending_erasure_db_path: None,
             session_member_did: Rc::new(RefCell::new(None)),
+            channel_send_holds: Default::default(),
         })
     }
 
@@ -3010,6 +3027,7 @@ mod tests {
             local_state_was_reset: false,
             pending_erasure_db_path: None,
             session_member_did: Rc::new(RefCell::new(None)),
+            channel_send_holds: Default::default(),
         };
 
         // Initial bind attaches the handle.

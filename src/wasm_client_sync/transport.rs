@@ -942,58 +942,6 @@ impl WasmMlsClient {
         Ok((out.status, out.headers, out.body))
     }
 
-    /// Mint a `blue.catbird.chat.getSubscriptionTicket` ticket bound to the current account/device.
-    pub(crate) async fn prepare_subscription_ticket_impl(&self) -> Result<Value, MLSError> {
-        let (session_token, canonical_dev_id) = self.require_live_session()?;
-        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
-        let inv = self
-            .ds_signed_get(
-                &session_token,
-                &canonical_dev_id,
-                "blue.catbird.chat.getConversations",
-                &[
-                    ("actorDeviceId", &canonical_dev_id),
-                    ("limit", "1"),
-                    ("supportedProtocolVersions", "1"),
-                    ("supportedProtocolVersions", "2"),
-                ],
-                &signer,
-            )
-            .await?;
-        let sid = inv
-            .get("inventorySessionId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                MLSError::Internal("getConversations missing inventorySessionId".into())
-            })?;
-        let event_cursor = inv
-            .get("snapshotEventCursor")
-            .and_then(Value::as_str)
-            .unwrap_or("0")
-            .to_owned();
-        let req_body = serde_json::to_vec(&json!({
-            "actorDeviceId": canonical_dev_id,
-            "inventorySessionId": sid,
-            "supportedProtocolVersions": ["1", "2"],
-        }))
-        .map_err(|e| MLSError::Internal(e.to_string()))?;
-        let resp_bytes = self
-            .ds_post_json(
-                &session_token,
-                "blue.catbird.chat.getSubscriptionTicket",
-                req_body,
-            )
-            .await?;
-        let mut out: Value = serde_json::from_slice(&resp_bytes)
-            .map_err(|e| MLSError::Internal(format!("parse getSubscriptionTicket: {e}")))?;
-        if let Some(obj) = out.as_object_mut() {
-            obj.entry("eventCursor")
-                .or_insert_with(|| Value::String(event_cursor));
-        }
-        Ok(out)
-    }
-
     /// Consume a live `subscribeEvents` frame (`WP-1` 0-RTT inline `messageAvailableEvent.entry`
     /// with gap/omitted fallback to `sync_conversation_impl`).
     pub(crate) async fn ingest_live_event_impl(&self, raw_json: &str) -> Result<Value, MLSError> {

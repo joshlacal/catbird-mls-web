@@ -84,6 +84,11 @@ pub(crate) struct ServiceAuthTokenPool {
 }
 
 impl ServiceAuthTokenPool {
+    /// Changes when a session is cleared or rebound, including a rebind during a page read.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn evict_expired(&mut self, now: i64, max_age_ms: i64) {
         self.queued.retain(|_, queue| {
             queue.retain(|entry| {

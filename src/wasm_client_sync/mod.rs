@@ -8,6 +8,7 @@ mod direct_requests;
 mod entry_pipeline;
 mod pds;
 mod recovery;
+mod subscription;
 mod transport;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +86,7 @@ pub(crate) use recovery::AdmissionProofCheck;
 use recovery::{build_join_config, require_browser_welcome_receipt_inputs};
 #[cfg(test)]
 use recovery::{leaf_recovery_requests, stage_welcome};
+use subscription::{InventoryPages, SubscriptionSetup};
 pub(crate) use transport::{
     check_ds_post_json_status, send_bounded_http, send_bounded_http_typed, BoundedHttpError,
     BoundedHttpOutput, DsResponse,
@@ -1017,6 +1019,16 @@ impl WasmMlsClient {
         inventory_read: &std::cell::Cell<bool>,
         clear_device_key_cache: bool,
     ) -> Result<u32, MLSError> {
+        self.sync_pass(inventory_read, clear_device_key_cache, None)
+            .await
+    }
+
+    async fn sync_pass(
+        &self,
+        inventory_read: &std::cell::Cell<bool>,
+        clear_device_key_cache: bool,
+        mut subscription: Option<&mut SubscriptionSetup>,
+    ) -> Result<u32, MLSError> {
         let Some((session_token, canonical_dev_id)) = self.live_session() else {
             return Ok(0);
         };
@@ -1042,13 +1054,18 @@ impl WasmMlsClient {
                 Err(MLSError::SyncIncomplete { applied, failures })
             };
         };
+        let session = SyncSessionContext {
+            session_token: &session_token,
+            canonical_dev_id: &canonical_dev_id,
+            signer: &signer,
+            auth_gen,
+        };
+        let subscribing = subscription.is_some();
         let mut owed = Vec::new();
         let inventory = self
             .sync_conversations_list(
-                &session_token,
-                &canonical_dev_id,
-                &signer,
-                auth_gen,
+                &session,
+                subscription.as_deref_mut(),
                 &mut owed,
                 &mut failures,
             )
@@ -1076,16 +1093,11 @@ impl WasmMlsClient {
         };
         applied = applied.saturating_add(inventory_applied);
         let mut welcomed = BTreeSet::new();
-        let session = SyncSessionContext {
-            session_token: &session_token,
-            canonical_dev_id: &canonical_dev_id,
-            signer: &signer,
-            auth_gen,
-        };
         applied = applied.saturating_add(
             self.sync_pending_welcomes(
                 &session,
                 inventory_session_id.as_deref(),
+                subscription,
                 &mut welcomed,
                 &mut failures,
             )
@@ -1122,10 +1134,19 @@ impl WasmMlsClient {
                 .await;
         failures.extend(owed_results.into_iter().flatten());
 
+        // Never claim the event fence after sweeping only the ordinary foreground window.
+        let limit = if subscribing {
+            subscription::MAX_ROOMS + 1
+        } else {
+            200
+        };
         let convos = self
             .require_db_mls()?
             .backend()
-            .list_conversations(None, 200)?;
+            .list_conversations(None, limit)?;
+        if subscribing && convos.len() > subscription::MAX_ROOMS {
+            return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+        }
         let convos_to_sync: Vec<_> = convos
             .into_iter()
             .filter(|convo| {
@@ -1587,40 +1608,52 @@ impl WasmMlsClient {
     /// `(cid, state)` whose leaf recovery this device owes.
     async fn sync_conversations_list(
         &self,
-        session_token: &str,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
-        auth_gen: i64,
+        session: &SyncSessionContext<'_>,
+        subscription: Option<&mut SubscriptionSetup>,
         owed: &mut Vec<(String, Value)>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<(u32, Option<String>), MLSError> {
-        let resp = self
-            .ds_signed_get(
-                session_token,
-                canonical_dev_id,
-                "blue.catbird.chat.getConversations",
-                &[
-                    ("actorDeviceId", canonical_dev_id),
-                    ("limit", "100"),
-                    ("supportedProtocolVersions", "1"),
-                    ("supportedProtocolVersions", "2"),
-                ],
-                signer,
-            )
-            .await?;
-        let inventory_session_id = resp
-            .get("inventorySessionId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let Some(items) = resp
-            .get("items")
-            .or_else(|| resp.get("conversations"))
-            .or_else(|| resp.get("states"))
-            .and_then(|v| v.as_array())
-        else {
-            return Ok((0, inventory_session_id));
-        };
+        let mut pages = InventoryPages::new(subscription);
+        let mut count = 0u32;
+        loop {
+            let resp = pages
+                .read(self, session, "blue.catbird.chat.getConversations", None)
+                .await?;
+            let items = resp
+                .get("items")
+                .or_else(|| resp.get("conversations"))
+                .or_else(|| resp.get("states"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            count = count.saturating_add(
+                self.apply_conversation_page(
+                    session,
+                    items,
+                    pages.for_subscription(),
+                    owed,
+                    failures,
+                )
+                .await?,
+            );
+            if !pages.has_more() {
+                let id = resp["inventorySessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                return Ok((count, id));
+            }
+        }
+    }
+
+    async fn apply_conversation_page(
+        &self,
+        session: &SyncSessionContext<'_>,
+        items: &[Value],
+        subscribing: bool,
+        owed: &mut Vec<(String, Value)>,
+        failures: &mut Vec<ConversationSyncFailure>,
+    ) -> Result<u32, MLSError> {
         let targets: Vec<(&str, &Value)> = items
             .iter()
             .filter_map(|item| {
@@ -1633,18 +1666,15 @@ impl WasmMlsClient {
                 Some((cid, state))
             })
             .collect();
-        let inventory_session = SyncSessionContext {
-            session_token,
-            canonical_dev_id,
-            signer,
-            auth_gen,
-        };
+        if subscribing
+            && (targets.len() != items.len() || targets.iter().any(|(cid, _)| cid.is_empty()))
+        {
+            return Err(MLSError::InvalidState("InventoryIncomplete".into()));
+        }
         let results: Vec<(String, Result<(u32, Option<(String, Value)>), MLSError>)> =
             stream::iter(targets)
                 .map(|(cid, state)| async move {
-                    let res = self
-                        .sync_inventory_item(&inventory_session, cid, state)
-                        .await;
+                    let res = self.sync_inventory_item(session, cid, state).await;
                     (cid.to_owned(), res)
                 })
                 .buffer_unordered(MAX_CONCURRENT_ROOM_TASKS)
@@ -1665,7 +1695,7 @@ impl WasmMlsClient {
                 }),
             }
         }
-        Ok((count, inventory_session_id))
+        Ok(count)
     }
 
     /// One inventory conversation: import an incoming `C33` direct request, or act on this

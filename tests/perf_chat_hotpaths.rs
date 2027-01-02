@@ -25,6 +25,9 @@ use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[path = "perf_chat_hotpaths/subscription_setup.rs"]
+mod subscription_setup;
+
 const SEQUENCER: &str = common::DEFAULT_SEQUENCER;
 const CIPHERSUITE: Ciphersuite = common::CIPHERSUITE;
 const ALICE_DEVICE: &str = "11111111-1111-4111-8111-111111111111";

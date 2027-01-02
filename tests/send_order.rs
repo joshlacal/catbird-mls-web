@@ -4524,3 +4524,344 @@ async fn promote_and_demote_member_sign_policy_transition_retry_stale_and_guard_
     assert_eq!(role_of(&bob_client, &alice), "member");
     assert_eq!(role_of(&bob_client, &bob), "admin");
 }
+
+#[wasm_bindgen_test]
+async fn edit_tombstone_and_local_delete_round_trip_and_persist_across_reopen() {
+    let _restore = install_ds();
+    let (alice, bob) = (did("mutflowalice"), did("mutflowbob"));
+    let cid = "00000000-0000-4000-8000-0000000d0904";
+    let (alice_client, bob_client) = conversation(&alice, &bob, cid).await;
+
+    let target_row = send(&alice_client, cid, 1, "original secret text")
+        .await
+        .expect("alice sends original message");
+    let target_id = message_id(1);
+    let target_seq = u64::try_from(target_row.seq).expect("positive original seq");
+    assert!(target_seq >= 1);
+    let expected_target_b64 =
+        STANDARD.encode(uuid::Uuid::parse_str(&target_id).unwrap().as_bytes());
+    bob_client.sync().await.expect("bob syncs original message");
+
+    // Unavailable / invalid target checks must fail closed before sending with structured WasmErrorPayload.
+    let assert_invalid_input = |err: wasm_bindgen::JsValue, expected_diag: &str| {
+        let payload: catbird_mls_web::wasm_error::WasmErrorPayload =
+            serde_wasm_bindgen::from_value(err)
+                .expect("mls_to_js_err must return structured WasmErrorPayload");
+        assert_eq!(payload.code, "InvalidInput");
+        assert_eq!(
+            payload.category,
+            catbird_mls_web::wasm_error::WasmErrorCategory::Validation
+        );
+        assert!(
+            payload.diagnostic.contains(expected_diag),
+            "expected diagnostic containing `{expected_diag}`, got: {}",
+            payload.diagnostic
+        );
+    };
+
+    let missing_err = alice_client
+        .send_edit(
+            cid.into(),
+            message_id(90),
+            message_id(99),
+            "nope".into(),
+            None,
+        )
+        .await
+        .expect_err("unknown target must fail");
+    assert_invalid_input(missing_err, "unavailable target");
+
+    let zero_seq_err = alice_client
+        .send_edit(
+            cid.into(),
+            message_id(91),
+            target_id.clone(),
+            "nope".into(),
+            Some(0),
+        )
+        .await
+        .expect_err("targetSeq=0 must be rejected");
+    assert_invalid_input(zero_seq_err, "out of range");
+
+    let oversized_seq_err = alice_client
+        .send_tombstone(
+            cid.into(),
+            message_id(92),
+            target_id.clone(),
+            Some(9_007_199_254_740_992),
+        )
+        .await
+        .expect_err("oversized targetSeq must be rejected");
+    assert_invalid_input(oversized_seq_err, "out of range");
+
+    let mismatched_seq_err = alice_client
+        .send_edit(
+            cid.into(),
+            message_id(93),
+            target_id.clone(),
+            "nope".into(),
+            Some(target_seq + 10),
+        )
+        .await
+        .expect_err("mismatched targetSeq must be rejected");
+    assert_invalid_input(mismatched_seq_err, "unavailable target");
+
+    // Send edit with target_seq = None: WasmMlsClient resolves target_row.seq from SQLite.
+    let edit_id = message_id(2);
+    let edit_js = alice_client
+        .send_edit(
+            cid.into(),
+            edit_id.clone(),
+            target_id.clone(),
+            "updated beacon text".into(),
+            None,
+        )
+        .await
+        .expect("alice sends edit resolving original row");
+    let edit_row: MessageRow = serde_wasm_bindgen::from_value(edit_js).unwrap();
+    let assert_edit_frame = |label: &str, plaintext_json: &str, expected_text: &str| {
+        let parsed: Value = serde_json::from_str(plaintext_json).unwrap();
+        assert_eq!(parsed["version"], 1, "{label}");
+        assert_eq!(parsed["messageType"], "edit", "{label}");
+        assert!(parsed.get("text").is_none(), "{label}");
+        assert_eq!(
+            parsed["edit"]["$type"], "blue.catbird.chat.defs#editFrameBody",
+            "{label}"
+        );
+        assert!(parsed["edit"].get("messageId").is_none(), "{label}");
+        assert_eq!(parsed["edit"]["target"]["targetSeq"], target_seq, "{label}");
+        assert_eq!(
+            parsed["edit"]["target"]["targetMessageId"],
+            json!({ "$bytes": expected_target_b64 }),
+            "{label}"
+        );
+        assert_eq!(parsed["edit"]["replacementText"], expected_text, "{label}");
+    };
+    assert_edit_frame(
+        "alice edit row",
+        &edit_row.plaintext_json,
+        "updated beacon text",
+    );
+
+    // Targeting an edit row (mutation) must fail closed.
+    assert!(
+        alice_client
+            .send_edit(
+                cid.into(),
+                message_id(94),
+                edit_id.clone(),
+                "nested edit".into(),
+                None,
+            )
+            .await
+            .is_err(),
+        "mutation row must not be editable"
+    );
+
+    bob_client.sync().await.expect("bob syncs edit");
+    let bob_rows: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(bob_client.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    let bob_edit = bob_rows
+        .iter()
+        .find(|r| r.message_id == edit_id)
+        .expect("bob timeline contains edit row");
+    assert_edit_frame(
+        "bob edit row",
+        &bob_edit.plaintext_json,
+        "updated beacon text",
+    );
+
+    let search_ids = |client: &WasmMlsClient, q: &str| -> Vec<String> {
+        let hits: Vec<Value> =
+            serde_wasm_bindgen::from_value(client.search_messages(q.into()).unwrap()).unwrap();
+        hits.into_iter()
+            .filter_map(|h| h["messageId"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        search_ids(&bob_client, "updated beacon"),
+        vec![target_id.clone()]
+    );
+    assert!(search_ids(&bob_client, "original secret").is_empty());
+
+    // Non-author tombstone from Bob must NOT dominate Alice's message.
+    let spoof_tomb_id = message_id(3);
+    bob_client
+        .send_tombstone(
+            cid.into(),
+            spoof_tomb_id.clone(),
+            target_id.clone(),
+            Some(target_seq),
+        )
+        .await
+        .expect("bob sends non-author tombstone");
+    alice_client
+        .sync()
+        .await
+        .expect("alice syncs non-author tombstone");
+    assert_eq!(
+        search_ids(&alice_client, "updated beacon"),
+        vec![target_id.clone()],
+        "non-author tombstone must not suppress target"
+    );
+
+    // Author tombstone from Alice permanently dominates earlier and later edits.
+    let tomb_id = message_id(4);
+    let tomb_js = alice_client
+        .send_tombstone(
+            cid.into(),
+            tomb_id.clone(),
+            target_id.clone(),
+            Some(target_seq),
+        )
+        .await
+        .expect("alice sends author tombstone");
+    let tomb_row: MessageRow = serde_wasm_bindgen::from_value(tomb_js).unwrap();
+    let tomb_parsed: Value = serde_json::from_str(&tomb_row.plaintext_json).unwrap();
+    assert_eq!(tomb_parsed["messageType"], "tombstone");
+    assert_eq!(
+        tomb_parsed["tombstone"]["$type"],
+        "blue.catbird.chat.defs#tombstoneFrameBody"
+    );
+    assert!(tomb_parsed["tombstone"].get("messageId").is_none());
+    assert_eq!(tomb_parsed["tombstone"]["target"]["targetSeq"], target_seq);
+    assert_eq!(
+        tomb_parsed["tombstone"]["target"]["targetMessageId"],
+        json!({ "$bytes": expected_target_b64 })
+    );
+
+    // Later edit after tombstone must not resurrect the message.
+    alice_client
+        .send_edit(
+            cid.into(),
+            message_id(5),
+            target_id.clone(),
+            "attempt resurrect text".into(),
+            Some(target_seq),
+        )
+        .await
+        .expect("alice sends post-tombstone edit");
+    bob_client
+        .sync()
+        .await
+        .expect("bob syncs tombstone and later edit");
+    assert!(search_ids(&alice_client, "updated beacon").is_empty());
+    assert!(search_ids(&alice_client, "attempt resurrect").is_empty());
+    assert!(search_ids(&bob_client, "updated beacon").is_empty());
+    assert!(search_ids(&bob_client, "attempt resurrect").is_empty());
+
+    // Local delete ("Delete for me") must reject unsupported identifiers before writing any marker.
+    let bad_local_del_err = alice_client
+        .delete_local_message(cid.into(), "not-a-uuid".into())
+        .expect_err("non-UUID messageId must be rejected by delete_local_message");
+    assert_invalid_input(bad_local_del_err, "valid UUID");
+
+    // Local delete ("Delete for me") removes the row and stays deleted across DB reopen,
+    // including when called with an uppercase UUID variant (e.g. trailing uppercase `A`).
+    let local_del_id = message_id(10);
+    let local_del_id_upper = local_del_id.to_ascii_uppercase();
+    assert!(
+        local_del_id_upper.ends_with('A'),
+        "message_id(10) uppercase variant must exercise trailing uppercase hex digit"
+    );
+    send(&bob_client, cid, 10, "local delete uppercase target")
+        .await
+        .expect("bob sends second message");
+
+    let local_del_lower_id = message_id(11);
+    send(&bob_client, cid, 11, "local delete canonical target")
+        .await
+        .expect("bob sends third message");
+
+    alice_client
+        .sync()
+        .await
+        .expect("alice syncs local delete target messages");
+    assert_eq!(
+        search_ids(&alice_client, "local delete uppercase target"),
+        vec![local_del_id.clone()]
+    );
+    assert_eq!(
+        search_ids(&alice_client, "local delete canonical target"),
+        vec![local_del_lower_id.clone()]
+    );
+
+    alice_client
+        .delete_local_message(cid.into(), local_del_id_upper)
+        .expect("alice deletes message locally using uppercase UUID");
+    alice_client
+        .delete_local_message(cid.into(), local_del_lower_id.clone())
+        .expect("alice deletes message locally using canonical lowercase UUID");
+    let alice_after_del: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_client.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    assert!(
+        !alice_after_del.iter().any(|r| r.message_id == local_del_id),
+        "uppercase local delete must remove row from list_messages"
+    );
+    assert!(
+        !alice_after_del
+            .iter()
+            .any(|r| r.message_id == local_del_lower_id),
+        "canonical local delete must remove row from list_messages"
+    );
+    assert!(search_ids(&alice_client, "local delete uppercase target").is_empty());
+    assert!(search_ids(&alice_client, "local delete canonical target").is_empty());
+
+    // Close and reopen Alice's OPFS SQLite database to confirm durability.
+    drop(alice_client);
+    drop(bob_client);
+    let alice_reopened = open(&alice, ALICE_DEVICE).await;
+    let alice_reopened_rows: Vec<MessageRow> =
+        serde_wasm_bindgen::from_value(alice_reopened.list_messages(cid.into(), None, 50).unwrap())
+            .unwrap();
+    assert!(
+        !alice_reopened_rows
+            .iter()
+            .any(|r| r.message_id == local_del_id),
+        "uppercase-deleted message must stay absent after reopen"
+    );
+    assert!(
+        !alice_reopened_rows
+            .iter()
+            .any(|r| r.message_id == local_del_lower_id),
+        "locally deleted message must stay absent after reopen"
+    );
+    assert!(
+        search_ids(&alice_reopened, "local delete uppercase target").is_empty(),
+        "uppercase-deleted message must stay absent from search after reopen"
+    );
+    assert!(
+        search_ids(&alice_reopened, "local delete canonical target").is_empty(),
+        "locally deleted message must stay absent from search after reopen"
+    );
+    drop(alice_reopened);
+
+    let db = account_db(&alice);
+    assert_eq!(
+        db.backend()
+            .get_account_meta(&format!("local_deleted_message:{cid}:not-a-uuid"))
+            .unwrap(),
+        None,
+        "rejected local delete must not write an account_meta marker"
+    );
+    let marker_key = format!("local_deleted_message:{cid}:{local_del_id}");
+    assert_eq!(
+        db.backend()
+            .get_account_meta(&marker_key)
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "uppercase local delete must persist canonical lowercase marker in account_meta"
+    );
+    let lower_marker_key = format!("local_deleted_message:{cid}:{local_del_lower_id}");
+    assert_eq!(
+        db.backend()
+            .get_account_meta(&lower_marker_key)
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "canonical local delete marker must persist in account_meta"
+    );
+}

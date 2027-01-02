@@ -1149,9 +1149,8 @@ impl WasmMlsClient {
     /// matching case-insensitively, and retaining at most the 100 newest hits while scanning.
     #[wasm_bindgen(js_name = searchMessages)]
     pub fn search_messages(&self, query: String) -> Result<JsValue, JsValue> {
-        use crate::message_search::{
-            extract_searchable_message_text, RankedSearchHit, TopSearchHits,
-        };
+        use crate::interaction_wire::{parse_mutation_row, resolve_message_mutations};
+        use crate::message_search::{RankedSearchHit, TopSearchHits};
 
         const SEARCH_CONVERSATIONS_LIMIT: usize = 200;
         const SEARCH_MESSAGES_PER_CONVO_LIMIT: usize = 500;
@@ -1231,23 +1230,41 @@ impl WasmMlsClient {
                 resolved
             };
 
+            let mut row_by_id = std::collections::HashMap::with_capacity(msgs.len());
+            let mut mutation_rows = Vec::with_capacity(msgs.len());
             for msg in &msgs {
-                if !top_hits.would_retain(msg.created_at_ms, msg.seq, &msg.message_id) {
+                row_by_id.insert(msg.message_id.to_ascii_lowercase(), msg);
+                let seq_u64 = u64::try_from(msg.seq).unwrap_or(0);
+                if let Some(parsed) = parse_mutation_row(
+                    &msg.message_id,
+                    seq_u64,
+                    &msg.sender_did,
+                    &msg.plaintext_json,
+                ) {
+                    mutation_rows.push(parsed);
+                }
+            }
+
+            for resolved in resolve_message_mutations(&mutation_rows) {
+                if resolved.deleted || resolved.text.is_empty() {
                     continue;
                 }
-                let Some(content) = extract_searchable_message_text(&msg.plaintext_json) else {
+                let Some(orig) = row_by_id.get(&resolved.id.to_ascii_lowercase()) else {
                     continue;
                 };
-                if content.to_lowercase().contains(&lower_query) {
+                if !top_hits.would_retain(orig.created_at_ms, orig.seq, &orig.message_id) {
+                    continue;
+                }
+                if resolved.text.to_lowercase().contains(&lower_query) {
                     let conversation_name = resolve_convo_name(&mut convo_name);
                     top_hits.push(RankedSearchHit {
-                        created_at_ms: msg.created_at_ms,
-                        seq: msg.seq,
-                        message_id: msg.message_id.clone(),
-                        conversation_id: msg.conversation_id.clone(),
+                        created_at_ms: orig.created_at_ms,
+                        seq: orig.seq,
+                        message_id: orig.message_id.clone(),
+                        conversation_id: orig.conversation_id.clone(),
                         conversation_name,
-                        sender_did: msg.sender_did.clone(),
-                        content,
+                        sender_did: orig.sender_did.clone(),
+                        content: resolved.text,
                     });
                 }
             }
@@ -1374,6 +1391,58 @@ impl WasmMlsClient {
             .await
             .map_err(mls_to_js_err)?;
         to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = sendEdit)]
+    pub async fn send_edit(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        replacement_text: String,
+        target_seq: Option<u64>,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_edit_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                target_seq,
+                &replacement_text,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = sendTombstone)]
+    pub async fn send_tombstone(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        target_seq: Option<u64>,
+    ) -> Result<JsValue, JsValue> {
+        let row = self
+            .send_tombstone_impl(
+                &conversation_id,
+                &message_id,
+                &target_message_id,
+                target_seq,
+            )
+            .await
+            .map_err(mls_to_js_err)?;
+        to_js_val(&row)
+    }
+
+    #[wasm_bindgen(js_name = deleteLocalMessage)]
+    pub fn delete_local_message(
+        &self,
+        conversation_id: String,
+        message_id: String,
+    ) -> Result<(), JsValue> {
+        self.delete_local_message_impl(&conversation_id, &message_id)
+            .map_err(mls_to_js_err)
     }
 
     #[wasm_bindgen(js_name = sendTyping)]

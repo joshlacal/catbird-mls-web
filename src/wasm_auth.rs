@@ -95,6 +95,21 @@ struct WebCryptoKeyStore {
     dispatch: Function,
 }
 
+fn describe_js_storage_error(err: &JsValue) -> String {
+    let prop = |key: &str| {
+        Reflect::get(err, &JsValue::from_str(key))
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.trim().is_empty())
+    };
+    match (prop("name"), prop("message")) {
+        (Some(name), Some(msg)) if !msg.contains(&name) => format!("{name}: {msg}"),
+        (_, Some(msg)) => msg,
+        (Some(name), None) => name,
+        (None, None) => crate::wasm_error::js_error_diagnostic(err),
+    }
+}
+
 impl WebCryptoKeyStore {
     fn new(dispatch: Function) -> Self {
         Self { dispatch }
@@ -109,10 +124,20 @@ impl WebCryptoKeyStore {
                 &JsValue::from_str(id),
                 &value,
             )
-            .map_err(|_| StoreError::Unavailable("WebCrypto DPoP key store threw".into()))?;
+            .map_err(|err| {
+                StoreError::Unavailable(format!(
+                    "WebCrypto DPoP key store threw: {}",
+                    describe_js_storage_error(&err)
+                ))
+            })?;
         JsFuture::from(Promise::resolve(&result))
             .await
-            .map_err(|_| StoreError::Unavailable("WebCrypto DPoP key store rejected".into()))
+            .map_err(|err| {
+                StoreError::Unavailable(format!(
+                    "WebCrypto DPoP key store rejected: {}",
+                    describe_js_storage_error(&err)
+                ))
+            })
     }
 }
 

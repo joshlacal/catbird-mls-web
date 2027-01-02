@@ -45,6 +45,10 @@ pub enum OpfsErrorKind {
     OpfsLockContention,
     /// OPFS SAH pool installation, resume, capacity expansion, or VFS registration failed.
     OpfsPoolInitFailed,
+    /// Browser storage quota or OPFS SAH pool capacity was exhausted (`QuotaExceededError` / `SQLITE_FULL`).
+    OpfsQuotaExceeded,
+    /// An OPFS synchronous file write, truncate, or flush failed (`SQLITE_IOERR_WRITE` / `TRUNCATE` / `FSYNC`).
+    OpfsWriteFailed,
 }
 
 /// Typed error payload serialized across the WASM boundary instead of plain `JsValue::from_str`.
@@ -114,6 +118,22 @@ impl WasmErrorPayload {
                 None,
                 diag,
             ),
+            OpfsErrorKind::OpfsQuotaExceeded => Self::new(
+                "OpfsQuotaExceeded",
+                WasmErrorCategory::Storage,
+                WasmRecoveryAction::CheckStorage,
+                false,
+                None,
+                diag,
+            ),
+            OpfsErrorKind::OpfsWriteFailed => Self::new(
+                "OpfsWriteFailed",
+                WasmErrorCategory::Storage,
+                WasmRecoveryAction::CheckStorage,
+                false,
+                None,
+                diag,
+            ),
         }
     }
 
@@ -123,19 +143,12 @@ impl WasmErrorPayload {
         opfs_kind: Option<OpfsErrorKind>,
         diagnostic: impl Into<String>,
     ) -> Self {
+        let diag = diagnostic.into();
         if let Some(kind) = opfs_kind {
-            return Self::from_opfs_kind(kind, diagnostic);
+            return Self::from_opfs_kind(kind, diag);
         }
-        // SQLITE_BUSY = 5, SQLITE_LOCKED = 6
-        if sqlite_code == 5 || sqlite_code == 6 {
-            return Self::new(
-                "OpfsLockContention",
-                WasmErrorCategory::Storage,
-                WasmRecoveryAction::CloseDuplicateTabs,
-                true,
-                None,
-                diagnostic,
-            );
+        if let Some(inferred) = infer_opfs_kind_from_sqlite(sqlite_code, &diag) {
+            return Self::from_opfs_kind(inferred, diag);
         }
         Self::new(
             "SqliteError",
@@ -143,7 +156,7 @@ impl WasmErrorPayload {
             WasmRecoveryAction::CheckStorage,
             true,
             None,
-            diagnostic,
+            diag,
         )
     }
 
@@ -176,6 +189,70 @@ pub fn js_error_diagnostic(err: &wasm_bindgen::JsValue) -> String {
         }
     }
     format!("{err:?}")
+}
+
+/// Return `true` when `text` indicates browser storage quota or OPFS pool slot exhaustion.
+pub fn is_quota_exceeded_diagnostic(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("quotaexceedederror")
+        || lower.contains("quota exceeded")
+        || lower.contains("database or disk is full")
+        || lower.contains("disk is full")
+        || lower.contains("no space left")
+        || lower.contains("sqlite_full")
+        || lower.contains("no unused file slots")
+        || lower.contains("unable to allocate memory for file data or pool capacity")
+        || lower.contains("opfsquotaexceeded")
+        || extract_sqlite_error_code(text).is_some_and(|code| (code & 0xff) == 13)
+}
+
+/// Return `true` when `text` indicates a concrete OPFS synchronous write/truncate/fsync failure.
+pub fn is_opfs_write_failed_diagnostic(text: &str) -> bool {
+    if is_quota_exceeded_diagnostic(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("sqlite_ioerr_write")
+        || lower.contains("sqlite_ioerr_fsync")
+        || lower.contains("sqlite_ioerr_dir_fsync")
+        || lower.contains("sqlite_ioerr_truncate")
+        || lower.contains("opfswritefailed")
+        || lower.contains("write file:")
+        || lower.contains("truncate file:")
+        || lower.contains("flush file:")
+        || extract_sqlite_error_code(text)
+            .is_some_and(|code| matches!(code, 778 | 1034 | 1290 | 1546))
+}
+
+/// Extract the numeric SQLite result code from a `WasmSqliteError` message (`SQLite error (<code>): ...`).
+pub fn extract_sqlite_error_code(text: &str) -> Option<i32> {
+    let marker = "SQLite error (";
+    let start = text.find(marker)? + marker.len();
+    let tail = &text[start..];
+    let end = tail.find("):")?;
+    tail[..end].trim().parse::<i32>().ok()
+}
+
+/// Infer a specific [`OpfsErrorKind`] from a raw SQLite primary/extended code and diagnostic string.
+pub fn infer_opfs_kind_from_sqlite(sqlite_code: i32, diagnostic: &str) -> Option<OpfsErrorKind> {
+    let primary = sqlite_code & 0xff;
+    // SQLITE_FULL = 13 (also emitted by sqlite-wasm-vfs when OPFS throws QuotaExceededError).
+    if primary == 13 || is_quota_exceeded_diagnostic(diagnostic) {
+        return Some(OpfsErrorKind::OpfsQuotaExceeded);
+    }
+    // SQLITE_BUSY = 5, SQLITE_LOCKED = 6.
+    if primary == 5 || primary == 6 {
+        return Some(OpfsErrorKind::OpfsLockContention);
+    }
+    // Extended VFS write/sync/truncate codes:
+    // SQLITE_IOERR_WRITE = 778, SQLITE_IOERR_FSYNC = 1034,
+    // SQLITE_IOERR_DIR_FSYNC = 1290, SQLITE_IOERR_TRUNCATE = 1546.
+    if matches!(sqlite_code, 778 | 1034 | 1290 | 1546)
+        || is_opfs_write_failed_diagnostic(diagnostic)
+    {
+        return Some(OpfsErrorKind::OpfsWriteFailed);
+    }
+    None
 }
 
 /// Extract an HTTP status code from a diagnostic message like `returned HTTP 503: ...`.
@@ -403,7 +480,20 @@ pub fn classify_diagnostic_message(
         );
     }
 
-    // 4. HTTP status classification.
+    // 4. Explicit OPFS quota / SQLite write failures (must run before loose substring
+    // heuristics such as "signer" or "binding" so e.g. "persist signer: SQLite error (13)"
+    // surfaces as OpfsQuotaExceeded rather than DeviceBindingError).
+    if is_quota_exceeded_diagnostic(&diagnostic) {
+        return WasmErrorPayload::from_opfs_kind(OpfsErrorKind::OpfsQuotaExceeded, diagnostic);
+    }
+    if let Some(sqlite_code) = extract_sqlite_error_code(&diagnostic) {
+        return WasmErrorPayload::from_sqlite_code(sqlite_code, None, diagnostic);
+    }
+    if is_opfs_write_failed_diagnostic(&diagnostic) {
+        return WasmErrorPayload::from_opfs_kind(OpfsErrorKind::OpfsWriteFailed, diagnostic);
+    }
+
+    // 5. HTTP status classification.
     if let Some(status) = http_status {
         return match status {
             401 => WasmErrorPayload::new(
@@ -680,7 +770,7 @@ impl From<&catbird_mls::MLSError> for WasmErrorPayload {
                 None,
                 diagnostic,
             ),
-            MLSError::OpenMLSError | MLSError::OpenMLS(_) => Self::new(
+            MLSError::OpenMLSError => Self::new(
                 "OpenMlsError",
                 WasmErrorCategory::Protocol,
                 WasmRecoveryAction::Retry,
@@ -688,6 +778,27 @@ impl From<&catbird_mls::MLSError> for WasmErrorPayload {
                 None,
                 diagnostic,
             ),
+            MLSError::OpenMLS(_) => {
+                if is_quota_exceeded_diagnostic(&diagnostic)
+                    || extract_sqlite_error_code(&diagnostic).is_some()
+                    || is_opfs_write_failed_diagnostic(&diagnostic)
+                {
+                    classify_diagnostic_message(
+                        diagnostic,
+                        "OpenMlsError",
+                        WasmErrorCategory::Protocol,
+                    )
+                } else {
+                    Self::new(
+                        "OpenMlsError",
+                        WasmErrorCategory::Protocol,
+                        WasmRecoveryAction::Retry,
+                        true,
+                        None,
+                        diagnostic,
+                    )
+                }
+            }
             MLSError::SecretExportFailed => Self::new(
                 "SecretExportFailed",
                 WasmErrorCategory::Internal,
@@ -1211,6 +1322,67 @@ mod tests {
         assert_eq!(ioerr.code, "SqliteError");
         assert_eq!(ioerr.category, WasmErrorCategory::Storage);
         assert_eq!(ioerr.recovery_action, WasmRecoveryAction::CheckStorage);
+
+        let full = WasmErrorPayload::from_sqlite_code(
+            13,
+            None,
+            "SQLite error (13): database or disk is full",
+        );
+        assert_eq!(full.code, "OpfsQuotaExceeded");
+        assert_eq!(full.category, WasmErrorCategory::Storage);
+        assert_eq!(full.recovery_action, WasmRecoveryAction::CheckStorage);
+        assert!(!full.retryable);
+
+        let ext_full = WasmErrorPayload::from_sqlite_code(
+            13 | (1 << 8),
+            None,
+            "SQLite error (269): QuotaExceededError",
+        );
+        assert_eq!(ext_full.code, "OpfsQuotaExceeded");
+        assert!(!ext_full.retryable);
+
+        let write_err =
+            WasmErrorPayload::from_sqlite_code(778, None, "SQLite error (778): disk I/O error");
+        assert_eq!(write_err.code, "OpfsWriteFailed");
+        assert_eq!(write_err.category, WasmErrorCategory::Storage);
+        assert_eq!(write_err.recovery_action, WasmRecoveryAction::CheckStorage);
+        assert!(!write_err.retryable);
+    }
+
+    #[test]
+    fn quota_exceeded_and_opfs_write_diagnostics_surface_typed_non_retryable_errors() {
+        for diag in [
+            "OPFS initialization failed: write file: QuotaExceededError: The quota has been exceeded.",
+            "Protected OPFS capacity unavailable: no unused file slots; increase the pool capacity",
+            "persist enrolled signer: SQLite error (13): database or disk is full",
+            "WebCrypto DPoP key store rejected: QuotaExceededError: IndexedDB full",
+        ] {
+            let payload = classify_diagnostic_message(
+                diag.to_string(),
+                "InternalError",
+                WasmErrorCategory::Internal,
+            );
+            assert_eq!(payload.code, "OpfsQuotaExceeded", "diag={diag}");
+            assert_eq!(payload.category, WasmErrorCategory::Storage);
+            assert_eq!(payload.recovery_action, WasmRecoveryAction::CheckStorage);
+            assert!(!payload.retryable, "quota exhaustion must not blind-retry: {diag}");
+        }
+
+        for diag in [
+            "commit staged welcome: SQLite error (778): disk I/O error",
+            "SQLite error (1546): truncate file: NoModificationAllowedError",
+            "SQLite error (1034): fsync failed",
+        ] {
+            let payload = classify_diagnostic_message(
+                diag.to_string(),
+                "InternalError",
+                WasmErrorCategory::Internal,
+            );
+            assert_eq!(payload.code, "OpfsWriteFailed", "diag={diag}");
+            assert_eq!(payload.category, WasmErrorCategory::Storage);
+            assert_eq!(payload.recovery_action, WasmRecoveryAction::CheckStorage);
+            assert!(!payload.retryable);
+        }
     }
 
     #[test]

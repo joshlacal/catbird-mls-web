@@ -2353,6 +2353,7 @@ export function restoreInviteFetchMock() {
             local_state_was_reset: false,
             pending_erasure_db_path: None,
             session_member_did: Rc::new(RefCell::new(None)),
+            channel_send_holds: Default::default(),
         }
     }
 

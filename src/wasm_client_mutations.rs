@@ -2382,6 +2382,127 @@ impl WasmMlsClient {
             .await
     }
 
+    fn resolve_mutation_target(
+        &self,
+        conversation_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+    ) -> Result<(String, u64), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let target_uuid = crate::interaction_wire::parse_target_message_uuid(target_message_id)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let canonical_target_id = target_uuid.hyphenated().to_string();
+        if let Some(seq) = target_seq {
+            crate::interaction_wire::validate_target_seq(Some(seq))
+                .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        }
+        let db = self.require_db_mls()?;
+        let target_row = db
+            .backend()
+            .get_message(&canonical_target_id)?
+            .ok_or_else(|| {
+                MLSError::invalid_input(
+                    crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                        "target message {canonical_target_id} not found locally"
+                    ))
+                    .to_string(),
+                )
+            })?;
+        if !target_row.conversation_id.eq_ignore_ascii_case(&cid) {
+            return Err(MLSError::invalid_input(
+                crate::interaction_wire::InteractionFrameError::UnavailableTarget(
+                    "target message belongs to a different conversation".to_string(),
+                )
+                .to_string(),
+            ));
+        }
+        if !crate::interaction_wire::is_original_message_body(&target_row.plaintext_json) {
+            return Err(MLSError::invalid_input(
+                crate::interaction_wire::InteractionFrameError::UnavailableTarget(
+                    "target row is not an original message body".to_string(),
+                )
+                .to_string(),
+            ));
+        }
+        let resolved_seq =
+            crate::interaction_wire::validate_target_seq(u64::try_from(target_row.seq).ok())
+                .map_err(|e| {
+                    MLSError::invalid_input(
+                        crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                            "original message has invalid seq: {e}"
+                        ))
+                        .to_string(),
+                    )
+                })?;
+        if let Some(caller_seq) = target_seq {
+            if caller_seq != resolved_seq {
+                return Err(MLSError::invalid_input(
+                    crate::interaction_wire::InteractionFrameError::UnavailableTarget(format!(
+                        "targetSeq {caller_seq} does not match original message seq {resolved_seq}"
+                    ))
+                    .to_string(),
+                ));
+            }
+        }
+        Ok((canonical_target_id, resolved_seq))
+    }
+
+    pub(crate) async fn send_edit_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+        replacement_text: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (resolved_target_id, resolved_seq) =
+            self.resolve_mutation_target(conversation_id, target_message_id, target_seq)?;
+        let (display_json, frame_json) =
+            canonical_edit_frame(&resolved_target_id, Some(resolved_seq), replacement_text)?;
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    pub(crate) async fn send_tombstone_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        target_message_id: &str,
+        target_seq: Option<u64>,
+    ) -> Result<MessageRow, MLSError> {
+        let _ = uuid_v4(conversation_id, "conversationId")?;
+        let _ = uuid_v4(message_id, "messageId")?;
+        let (resolved_target_id, resolved_seq) =
+            self.resolve_mutation_target(conversation_id, target_message_id, target_seq)?;
+        let (display_json, frame_json) =
+            canonical_tombstone_frame(&resolved_target_id, Some(resolved_seq))?;
+        self.send_canonical_frame_impl(conversation_id, message_id, display_json, frame_json)
+            .await
+    }
+
+    pub(crate) fn delete_local_message_impl(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<(), MLSError> {
+        let convo_uuid = uuid_v4(conversation_id, "conversationId")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let message_uuid = crate::interaction_wire::parse_target_message_uuid(message_id)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let canonical_mid = message_uuid.hyphenated().to_string();
+        let db = self.require_db_mls()?;
+        let marker_key = crate::interaction_wire::local_deleted_message_key(&cid, &canonical_mid);
+        let ts = now_ms();
+        db.write_tx(|tx| {
+            tx.delete_message(&cid, &canonical_mid)?;
+            tx.put_account_meta(&marker_key, "1", ts)?;
+            Ok(())
+        })
+    }
+
     /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`,
     /// `signedClearEphemeral1` profile). Never writes to the message timeline or Labyrinth
     /// history backup queue, and performs all network I/O outside any SQLite transaction.
@@ -5347,6 +5468,34 @@ pub(crate) fn canonical_reaction_frame(
     let payload = MLSMessagePayload::reaction(trimmed_target, trimmed_emoji, reaction_action);
     let display_json = serde_json::to_string(&payload)
         .map_err(|e| MLSError::Internal(format!("serialize reaction payload: {e}")))?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed edit payload.
+pub(crate) fn canonical_edit_frame(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+    replacement_text: &str,
+) -> Result<(String, String), MLSError> {
+    let display_json = crate::interaction_wire::canonical_edit_frame_json(
+        target_message_id,
+        target_seq,
+        replacement_text,
+    )
+    .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+    let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
+    Ok((display_json, frame_json))
+}
+
+/// Build the serialized display and canonical Labyrinth frame JSON for a typed tombstone payload.
+pub(crate) fn canonical_tombstone_frame(
+    target_message_id: &str,
+    target_seq: Option<u64>,
+) -> Result<(String, String), MLSError> {
+    let display_json =
+        crate::interaction_wire::canonical_tombstone_frame_json(target_message_id, target_seq)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
     let frame_json = chat_wire::canonical_labyrinth_frame_json(&display_json);
     Ok((display_json, frame_json))
 }

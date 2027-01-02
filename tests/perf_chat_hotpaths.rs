@@ -252,6 +252,35 @@ export function perfNowMs() {
   return globalThis.performance.now();
 }
 
+// The workspace a channel is linked to, with a member list that matches the channel.
+export function installPerfWorkspace(group, space, rkey, members, record) {
+  const service = globalThis.fetch;
+  globalThis.fetch = async (request) => {
+    const url = new URL(request.url);
+    const name = url.pathname.replace('/xrpc/', '');
+    const reply = (body) => globalThis.__catbirdTestFetch.jsonReply(request.url, body, 200);
+    if (name === 'com.atproto.server.getServiceAuth' &&
+        url.searchParams.get('lxm')?.startsWith('org.atgrp.')) {
+      return reply({token: 'fixture.workspace.service'});
+    }
+    switch (name) {
+      case 'org.atgrp.internal.listMembers':
+        return reply({members: JSON.parse(members).map((did) => ({actor: {did}, roles: [{role: 'member'}]}))});
+      case 'org.atgrp.internal.getGroup':
+        return reply({group: {did: group, handle: 'group.example.com'},
+          spaces: [{uri: space, spaceType: 'blue.catbird.chat.channels',
+            policy: {$type: 'org.atgrp.policy', grants: [{role: 'member', read: true}]}}]});
+      case 'org.atgrp.internal.listSpaceRecords': {
+        const collection = url.searchParams.get('collection');
+        if (collection !== 'blue.catbird.chat.channel') return reply({records: []});
+        return reply({records: [{uri: `at://${group}/${collection}/${rkey}`, repo: group,
+          cid: 'bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
+          value: JSON.parse(record), createdAt: '2026-12-28T00:00:00.000Z'}]});
+      }
+      default: return service(request);
+    }
+  };
+}
 export function plainRoundtrip(v) {
   return v === undefined || v === null ? v : JSON.parse(JSON.stringify(v, (_k, val) => {
     if (typeof val === 'bigint') return Number(val);
@@ -262,6 +291,7 @@ export function plainRoundtrip(v) {
 "#)]
 extern "C" {
     fn installPerfDs(receipt: &js_sys::Function, repo_op: &js_sys::Function, did_doc: &str);
+    fn installPerfWorkspace(group: &str, space: &str, rkey: &str, members: &str, record: &str);
     fn restorePerfClock();
     fn openPerfConvo(cid: &str, coords_json: &str);
     fn resetPerfCounts();
@@ -811,6 +841,36 @@ async fn inventory_retry_after_is_scoped_to_signed_discovery() {
     }
 }
 
+/// Serve a workspace whose members are `members`, and link the channel `cid` to it.
+fn link_to_workspace(cid: &str, members: &[&str]) -> catbird_mls::metadata::WorkspaceBinding {
+    const GROUP: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const RKEY: &str = "3m2a4b5c6d7e8";
+    let space = catbird_mls_web::channels_space_uri_js(GROUP.into(), "default".into());
+    installPerfWorkspace(
+        GROUP,
+        &space,
+        RKEY,
+        &json!(members).to_string(),
+        &json!({
+            "$type": "blue.catbird.chat.channel", "channelMode": "mls", "conversationId": cid,
+            "sequencerDid": SEQUENCER, "name": "Policy", "order": 1, "postPolicy": "allMembers",
+            "historyVisibility": {"$type": "blue.catbird.chat.channel#historyFromJoin"},
+            "createdAt": "2026-12-31T00:00:00.000Z"
+        })
+        .to_string(),
+    );
+    catbird_mls::metadata::WorkspaceBinding {
+        group_did: GROUP.into(),
+        channel_space_uri: space,
+        channel_rkey: RKEY.into(),
+        channel_mode: "mls".into(),
+        history_policy: catbird_mls::metadata::ChannelHistoryPolicy::FromJoin,
+        post_policy: catbird_mls::metadata::ChannelPostPolicy::AllMembers,
+        predecessor_conversation_id: None,
+        history_rolling_days: None,
+    }
+}
+
 /// A channel client without a complete witness lookback abstains from copying
 /// peer traffic. It still has to honor a sequenced opt-out before the next send.
 #[wasm_bindgen_test]
@@ -821,6 +881,7 @@ async fn channel_non_witness_honors_peer_opt_out_after_reopen() {
     enroll(&alice_did, ALICE_DEVICE).await;
     enroll(&bob_did, BOB_DEVICE).await;
     let cid = uuid::Uuid::new_v4().to_string();
+    let binding = link_to_workspace(&cid, &[&alice_did, &bob_did]);
     {
         let alice_db = account_db(&alice_did);
         let bob_db = account_db(&bob_did);
@@ -830,6 +891,21 @@ async fn channel_non_witness_honors_peer_opt_out_after_reopen() {
                 tx.put_account_meta(
                     &catbird_mls_web::security_policy::conversation_kind_key(&cid),
                     "channel",
+                    1,
+                )?;
+                tx.put_account_meta(
+                    &catbird_mls::workspaces::channel_workspace_binding_meta_key(&cid),
+                    &serde_json::to_string(&binding)?,
+                    1,
+                )?;
+                tx.put_account_meta(
+                    &format!("workspace_host_hint:{}", binding.group_did),
+                    &json!({
+                        "hostOrigin": "https://groups.example.com",
+                        "hostDid": "did:web:groups.example.com",
+                        "cachedAtMs": js_sys::Date::now() as i64,
+                    })
+                    .to_string(),
                     1,
                 )
             })

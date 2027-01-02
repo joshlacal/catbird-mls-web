@@ -3796,6 +3796,13 @@ impl WasmMlsClient {
             };
             let mut count = 0u32;
             for (row, evidence, _) in chosen_by_id.into_values() {
+                let local_deleted_key = crate::interaction_wire::local_deleted_message_key(
+                    conversation_id,
+                    &row.message_id,
+                );
+                if tx.get_account_meta(&local_deleted_key)?.is_some() {
+                    continue;
+                }
                 if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
                 {
                     let fallback_role =
@@ -4044,6 +4051,13 @@ impl WasmMlsClient {
             };
             let mut count = 0u32;
             for ((row, evidence, _), write, gap_key) in &chosen {
+                let local_deleted_key = crate::interaction_wire::local_deleted_message_key(
+                    conversation_id,
+                    &row.message_id,
+                );
+                if tx.get_account_meta(&local_deleted_key)?.is_some() {
+                    continue;
+                }
                 if let Some((ref timeline, fallback_policy, ref stored_roster)) = channel_policy_ctx
                 {
                     let fallback_role =
@@ -6310,6 +6324,7 @@ impl WasmMlsClient {
             local_state_was_reset: self.local_state_was_reset,
             pending_erasure_db_path: None,
             session_member_did: Rc::clone(&self.session_member_did),
+            channel_send_holds: self.channel_send_holds.clone(),
         }
     }
 }

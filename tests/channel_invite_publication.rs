@@ -672,3 +672,88 @@ async fn a_revoked_replacement_does_not_block_later_rotations() {
     assert_eq!(state()["grants"], 1);
     assert_eq!(state()["value"]["joinAccess"]["inviteLinkId"], OLD);
 }
+
+/// Each way of sending content to a channel waits while someone who left the workspace can read it.
+#[wasm_bindgen_test]
+async fn sends_to_a_channel_are_held_while_a_departed_member_can_read() {
+    let _guard = RestoreFetch::capture();
+    let space = channels_space_uri_js(GROUP.into(), "default".into());
+    install_channel(&space, OWNER);
+    publicationRole("member");
+    SqliteConn::initialize_opfs().await.unwrap();
+    seed_channel(&space, OWNER, PublicationState::BeforeRotation(0));
+    let set_roster = |roster: Value| {
+        account_db(OWNER)
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &catbird_mls::client::chat_wire::conversation_roster_key(CID),
+                    &roster.to_string(),
+                    0,
+                )
+            })
+            .unwrap();
+    };
+    let member = json!({"role": "member", "status": "active"});
+    let mut roster = json!({(OWNER): member.clone()});
+    roster["did:plc:departedmemberaaaaaaaaaa"] = member;
+    set_roster(roster);
+
+    let code = |error: JsValue| {
+        js_sys::Reflect::get(&error, &"code".into())
+            .unwrap()
+            .as_string()
+    };
+    let id = || "44444444-4444-4444-8444-444444444444".to_owned();
+    let hint = |client: &catbird_mls_web::WasmMlsClient| {
+        client
+            .cache_workspace_host_hint(
+                GROUP.into(),
+                "https://groups.example.com".into(),
+                "did:web:groups.example.com".into(),
+            )
+            .unwrap();
+    };
+    {
+        let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+        hint(&client);
+        let held = [
+            client.send_message(CID.into(), id(), "hi".into()).await,
+            client
+                .send_reaction(CID.into(), id(), NEW.into(), "👍".into(), "add".into())
+                .await,
+            client
+                .send_edit(CID.into(), id(), NEW.into(), "hi again".into(), None)
+                .await,
+            client
+                .upload_conversation_attachment(CID.into(), &[1, 2, 3], "image/png".into())
+                .await,
+        ];
+        for result in held {
+            assert_eq!(
+                code(result.unwrap_err()).as_deref(),
+                Some("ChannelHasDepartedMember")
+            );
+        }
+        client.close();
+    }
+
+    set_roster(json!({(OWNER): {"role": "member", "status": "active"}}));
+    let mut client = open_client_at_home(OWNER, DEVICE, DS).await;
+    hint(&client);
+    let before = serde_json::from_str::<Value>(&publicationFixtureState()).unwrap()["reads"]
+        .as_u64()
+        .unwrap();
+    for _ in 0..2 {
+        // This fixture has no encrypted group, so the send fails later, past the member check.
+        let error = client
+            .send_message(CID.into(), id(), "hi".into())
+            .await
+            .unwrap_err();
+        assert!(!code(error).is_some_and(|code| code.starts_with("Channel")));
+    }
+    let after = serde_json::from_str::<Value>(&publicationFixtureState()).unwrap()["reads"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(after - before, 1, "a clean check is reused");
+    client.close();
+}

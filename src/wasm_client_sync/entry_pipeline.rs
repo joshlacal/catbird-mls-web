@@ -487,10 +487,11 @@ pub(super) fn verify_and_persist_application_entry<K: catbird_mls::storage::KvBa
     result.map_err(|err| (err, undecryptable))
 }
 
-/// Preserve an authenticated, schema-valid structured `MLSMessagePayload::reaction` frame on the
-/// receive path when pinned `catbird-mls::messaging::receive::parse_canonical_message_body` wraps
-/// JSON without top-level `text`/`content` as `{"text": ...}`. Normal text (including JSON-looking
-/// text) remains wrapped as text.
+/// Preserve an authenticated, schema-valid structured `MLSMessagePayload::reaction`, `edit`, or
+/// `tombstone` frame on the receive path when pinned
+/// `catbird-mls::messaging::receive::parse_canonical_message_body` wraps JSON without top-level
+/// `text`/`content` as `{"text": ...}`. Normal text (including JSON-looking text) remains wrapped
+/// as text.
 pub(super) fn received_plaintext_json(labyrinth_frame_json: &str, parsed_json: String) -> String {
     if let Ok(payload) = MLSMessagePayload::decode(labyrinth_frame_json.as_bytes()) {
         if payload.version == 1
@@ -502,6 +503,9 @@ pub(super) fn received_plaintext_json(labyrinth_frame_json: &str, parsed_json: S
         {
             return labyrinth_frame_json.to_string();
         }
+    }
+    if crate::interaction_wire::is_structured_mutation_frame(labyrinth_frame_json) {
+        return labyrinth_frame_json.to_string();
     }
     parsed_json
 }
